@@ -184,6 +184,7 @@ namespace AlfaSubMod.Modules
             // USER-FIX-24 & USER-FIX-26: Hide ANY opaque legacy NoiseRadar_Acoustic_Sphere mesh anywhere in the hierarchy
             // and tune our 1:64 ALFA-705 Status Hologram meshes for ultra-crisp translucent Fresnel contour contrast!
             _hologramMaterials.Clear();
+            _lastHealthTint = null;
             Color crispCyanHolo = new Color(0.05f, 0.78f, 0.98f, 0.50f);
             Renderer[] allSubRenderers = GetComponentsInChildren<Renderer>(true);
             for (int i = 0; i < allSubRenderers.Length; i++)
@@ -198,6 +199,58 @@ namespace AlfaSubMod.Modules
                 {
                     r.enabled = false;
                     continue;
+                }
+
+                // NEXT-05: Hide legacy static hazard-yellow blips & fake Cyclops_NoiseRadar_* threat markers inside the
+                // Right Bridge Noise Sphere (strictly preserving Pedestal, Center_Sub / MiniCore, Wireframe_Rings, and runtime _threatBlipPool!).
+                bool isRuntimeRadarOrHoloChild = (_noiseRadarRoot != null && r.transform.IsChildOf(_noiseRadarRoot)) ||
+                                                 (_holoRoot != null && r.transform.IsChildOf(_holoRoot));
+                bool isProtectedNoisePart = rName.IndexOf("Pedestal", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("Center_Sub", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("MiniSub", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("MiniAlfaCore", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("MiniCore", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("Wireframe_Rings", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                            rName.IndexOf("Beam_Lens", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (!isRuntimeRadarOrHoloChild && !isProtectedNoisePart)
+                {
+                    bool isLegacyNoiseBlipByName =
+                        rName.IndexOf("NoiseRadar_Fauna", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        rName.IndexOf("NoiseRadar_Leviathan", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        rName.IndexOf("NoiseRadar_Slow_Indicator", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        rName.IndexOf("NoiseRadar_Threat", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        rName.IndexOf("NoiseRadar_Blip", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        rName.StartsWith("Cyclops_NoiseRadar_", StringComparison.OrdinalIgnoreCase);
+
+                    bool isHazardBlipInNoiseSphere = false;
+                    if (!isLegacyNoiseBlipByName)
+                    {
+                        Vector3 rcSub = transform.InverseTransformPoint(r.bounds.center);
+                        if (rcSub.x > 1.85f && rcSub.x < 3.55f &&
+                            rcSub.y > 1.05f && rcSub.y < 2.35f &&
+                            rcSub.z > 19.00f && rcSub.z < 22.15f)
+                        {
+                            Material[] sMats = r.sharedMaterials;
+                            if (sMats != null)
+                            {
+                                for (int mIdx = 0; mIdx < sMats.Length; mIdx++)
+                                {
+                                    if (sMats[mIdx] != null &&
+                                        sMats[mIdx].name.IndexOf("Hazard_Yellow", StringComparison.OrdinalIgnoreCase) >= 0)
+                                    {
+                                        isHazardBlipInNoiseSphere = true;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (isLegacyNoiseBlipByName || isHazardBlipInNoiseSphere)
+                    {
+                        r.enabled = false;
+                        continue;
+                    }
                 }
 
                 bool isHoloSub = rName.IndexOf("HoloStatus_MiniSub", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -333,15 +386,23 @@ namespace AlfaSubMod.Modules
             InitializeThreatBlipPool();
             SetupHologramCompartmentInteractables();
 
-            // USER-FIX-87: Ensure C-03 desktop mini-sub hologram sits cleanly at (+2.64, +1.10, +19.65) and is rotated 90 deg
-            // so its hull length runs longitudinally along Z (parallel to the 3 monitors, unobstructed)!
+            // NEXT-04: Dynamically read the actual cyan holographic emitter ring stack ("圈圈", MAT_Emissive_Hologram_Blue)
+            // on Cinema_C03_Bridge_Tactical_Desk so Tactical_Holo_MiniSub_Alfa705_Replica hovers coaxially right above the top ring
+            // without hardcoding tabletop coordinates or clipping into any of the 3 curved tactical monitors!
+            Vector3 c03RingTopSub = ResolveC03HologramRingTopSubLocal(out float clearMonitorSpanZ);
+            StartCoroutine(Assets.AlfaWorkshop.Mount(transform, c03RingTopSub));
             for (int i = 0; i < allSubRenderers.Length; i++)
             {
                 Renderer r = allSubRenderers[i];
                 if (r == null || !r.enabled) continue;
+                if ((_noiseRadarRoot != null && r.transform.IsChildOf(_noiseRadarRoot)) ||
+                    (_holoRoot != null && r.transform.IsChildOf(_holoRoot)))
+                {
+                    continue;
+                }
                 bool isTacReplica = r.gameObject.name.IndexOf("Tactical_Holo_MiniSub", StringComparison.OrdinalIgnoreCase) >= 0;
                 Vector3 cSub = transform.InverseTransformPoint(r.bounds.center);
-                bool inOldDeskHoloZone = cSub.x > 1.75f && cSub.x < 3.45f && cSub.y > 0.85f && cSub.y < 1.55f && cSub.z > 18.00f && cSub.z < 20.30f;
+                bool inOldDeskHoloZone = cSub.x > 1.75f && cSub.x < 3.45f && cSub.y > 0.85f && cSub.y < 1.55f && cSub.z > 18.80f && cSub.z < 20.40f;
                 if (!isTacReplica && !inOldDeskHoloZone) continue;
                 bool isHoloMat = r.sharedMaterial != null && r.sharedMaterial.name.IndexOf("Holo", StringComparison.OrdinalIgnoreCase) >= 0;
                 bool isSmallMesh = r.bounds.size.magnitude < 1.35f;
@@ -353,13 +414,79 @@ namespace AlfaSubMod.Modules
                     {
                         r.transform.RotateAround(r.bounds.center, transform.up, 90f);
                     }
-                    cSub = transform.InverseTransformPoint(r.bounds.center);
-                    Vector3 targetSub = new Vector3(2.64f, 1.10f, 19.65f);
-                    if ((cSub - targetSub).sqrMagnitude > 0.0025f)
+
+                    // Measure exact submarine-local bounds of the mini-sub mesh
+                    Vector3 bMinSub, bMaxSub;
+                    MeshFilter mf = r.GetComponent<MeshFilter>();
+                    if (mf != null && mf.sharedMesh != null && mf.sharedMesh.isReadable)
                     {
-                        r.transform.position += transform.TransformVector(targetSub - cSub);
+                        Matrix4x4 toSub = transform.worldToLocalMatrix * r.transform.localToWorldMatrix;
+                        Vector3[] mv = mf.sharedMesh.vertices;
+                        if (mv != null && mv.Length > 0)
+                        {
+                            bMinSub = toSub.MultiplyPoint3x4(mv[0]);
+                            bMaxSub = bMinSub;
+                            for (int vi = 1; vi < mv.Length; vi++)
+                            {
+                                Vector3 sp = toSub.MultiplyPoint3x4(mv[vi]);
+                                if (sp.x < bMinSub.x) bMinSub.x = sp.x;
+                                if (sp.y < bMinSub.y) bMinSub.y = sp.y;
+                                if (sp.z < bMinSub.z) bMinSub.z = sp.z;
+                                if (sp.x > bMaxSub.x) bMaxSub.x = sp.x;
+                                if (sp.y > bMaxSub.y) bMaxSub.y = sp.y;
+                                if (sp.z > bMaxSub.z) bMaxSub.z = sp.z;
+                            }
+                        }
+                        else
+                        {
+                            bMinSub = transform.InverseTransformPoint(r.bounds.min);
+                            bMaxSub = transform.InverseTransformPoint(r.bounds.max);
+                        }
                     }
-                    Debug.Log($"[AlfaDiagnostics] USER-FIX-87 aligned C-03 desktop hologram '{r.gameObject.name}' longitudinally at (+2.64, +1.10, +19.65).");
+                    else
+                    {
+                        bMinSub = transform.InverseTransformPoint(r.bounds.min);
+                        bMaxSub = transform.InverseTransformPoint(r.bounds.max);
+                    }
+
+                    Vector3 origCenterSub = 0.5f * (bMinSub + bMaxSub);
+                    float curLenZ = Mathf.Abs(bMaxSub.z - bMinSub.z);
+                    float curHeightY = Mathf.Abs(bMaxSub.y - bMinSub.y);
+
+                    // Proportionally fit within the clear central monitor span (~0.51m) so bow/stern tips never clip the side wing monitors
+                    float fitScale = 1.0f;
+                    if (curLenZ > clearMonitorSpanZ && curLenZ > 0.05f)
+                    {
+                        fitScale = Mathf.Clamp(clearMonitorSpanZ / curLenZ, 0.42f, 1.0f);
+                    }
+
+                    const float hoverGapAboveTopRing = 0.014f; // 14mm crisp悬浮间隙 directly above top cyan ring
+                    float scaledHalfHeight = 0.5f * curHeightY * fitScale;
+                    Vector3 targetSub = new Vector3(
+                        c03RingTopSub.x,
+                        c03RingTopSub.y + hoverGapAboveTopRing + scaledHalfHeight,
+                        c03RingTopSub.z);
+
+                    Transform c03Pivot = transform.Find("Alfa_C03_TacticalHolo_Pivot");
+                    if (c03Pivot == null)
+                    {
+                        var pivGo = new GameObject("Alfa_C03_TacticalHolo_Pivot");
+                        pivGo.transform.SetParent(transform, false);
+                        pivGo.transform.localPosition = origCenterSub;
+                        pivGo.transform.localRotation = Quaternion.identity;
+                        pivGo.transform.localScale = Vector3.one;
+                        c03Pivot = pivGo.transform;
+                    }
+                    if (r.transform.parent != c03Pivot)
+                    {
+                        c03Pivot.localScale = Vector3.one;
+                        c03Pivot.localPosition = origCenterSub;
+                        r.transform.SetParent(c03Pivot, worldPositionStays: true);
+                    }
+                    c03Pivot.localScale = Vector3.one * fitScale;
+                    c03Pivot.localPosition = targetSub;
+
+                    Debug.Log($"[AlfaDiagnostics] NEXT-04 aligned C-03 hologram '{r.gameObject.name}' coaxially above cyan rings at {targetSub:F3} (ringTop={c03RingTopSub:F3}, scale={fitScale:F2}).");
                 }
             }
 
@@ -369,6 +496,125 @@ namespace AlfaSubMod.Modules
             }
 
             _initialized = true;
+        }
+
+        /// <summary>
+        /// NEXT-04: Dynamically resolves the top-ring center (X, Y_top, Z) of the cyan holographic projector ring stack
+        /// (`MAT_Emissive_Hologram_Blue`) on `Cinema_C03_Bridge_Tactical_Desk` in submarine-local space, plus the clear Z span
+        /// between the Left and Right wing monitors so the hovering mini-sub never clips any screen bezel.
+        /// </summary>
+        private Vector3 ResolveC03HologramRingTopSubLocal(out float clearMonitorSpanZ)
+        {
+            // Verified baseline fallback from Cinema_C03_Bridge_Tactical_Desk submesh[9] MAT_Emissive_Hologram_Blue
+            Vector3 fallbackRingTop = new Vector3(2.8251f, 1.2810f, 19.6500f);
+            clearMonitorSpanZ = 0.515f;
+
+            try
+            {
+                Transform c03Tf = FindDeepChild(transform, "Cinema_C03_Bridge_Tactical_Desk")
+                               ?? FindDeepChild(transform, "Cinema_C03_Tactical_Desk");
+                if (c03Tf == null) return fallbackRingTop;
+
+                MeshFilter mf = c03Tf.GetComponent<MeshFilter>() ?? c03Tf.GetComponentInChildren<MeshFilter>(true);
+                MeshRenderer mr = mf != null ? mf.GetComponent<MeshRenderer>() : null;
+                if (mf == null || mr == null || mf.sharedMesh == null || !mf.sharedMesh.isReadable)
+                {
+                    return fallbackRingTop;
+                }
+
+                Mesh m = mf.sharedMesh;
+                Vector3[] verts = m.vertices;
+                Material[] mats = mr.sharedMaterials;
+                if (verts == null || verts.Length == 0 || mats == null || mats.Length == 0)
+                {
+                    return fallbackRingTop;
+                }
+
+                Matrix4x4 toSub = transform.worldToLocalMatrix * mf.transform.localToWorldMatrix;
+                int subCount = Mathf.Min(m.subMeshCount, mats.Length);
+
+                float ringMaxY = float.MinValue;
+                int holoSubIdx = -1;
+                float leftWingMaxZ = float.MinValue;
+                float rightWingMinZ = float.MaxValue;
+
+                for (int s = 0; s < subCount; s++)
+                {
+                    Material sm = mats[s];
+                    if (sm == null) continue;
+                    string mn = sm.name;
+
+                    if (mn.IndexOf("Hologram_Blue", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        int[] tris = m.GetTriangles(s);
+                        if (tris != null && tris.Length >= 3)
+                        {
+                            holoSubIdx = s;
+                            for (int ti = 0; ti < tris.Length; ti++)
+                            {
+                                Vector3 sp = toSub.MultiplyPoint3x4(verts[tris[ti]]);
+                                if (sp.y > ringMaxY) ringMaxY = sp.y;
+                            }
+                        }
+                    }
+                    else if (mn.IndexOf("Tactical_Left", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        int[] tris = m.GetTriangles(s);
+                        if (tris != null)
+                        {
+                            for (int ti = 0; ti < tris.Length; ti++)
+                            {
+                                Vector3 sp = toSub.MultiplyPoint3x4(verts[tris[ti]]);
+                                if (sp.z > leftWingMaxZ) leftWingMaxZ = sp.z;
+                            }
+                        }
+                    }
+                    else if (mn.IndexOf("Tactical_Right", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        int[] tris = m.GetTriangles(s);
+                        if (tris != null)
+                        {
+                            for (int ti = 0; ti < tris.Length; ti++)
+                            {
+                                Vector3 sp = toSub.MultiplyPoint3x4(verts[tris[ti]]);
+                                if (sp.z < rightWingMinZ) rightWingMinZ = sp.z;
+                            }
+                        }
+                    }
+                }
+
+                if (rightWingMinZ > leftWingMaxZ + 0.25f && rightWingMinZ < 999f && leftWingMaxZ > -999f)
+                {
+                    clearMonitorSpanZ = Mathf.Clamp((rightWingMinZ - leftWingMaxZ) - 0.025f, 0.38f, 0.90f);
+                }
+
+                if (holoSubIdx >= 0 && ringMaxY > -999f)
+                {
+                    int[] tris = m.GetTriangles(holoSubIdx);
+                    float minX = float.MaxValue, maxX = float.MinValue;
+                    float minZ = float.MaxValue, maxZ = float.MinValue;
+                    int topVertCount = 0;
+                    for (int ti = 0; ti < tris.Length; ti++)
+                    {
+                        Vector3 sp = toSub.MultiplyPoint3x4(verts[tris[ti]]);
+                        if (sp.y >= ringMaxY - 0.025f)
+                        {
+                            if (sp.x < minX) minX = sp.x;
+                            if (sp.x > maxX) maxX = sp.x;
+                            if (sp.z < minZ) minZ = sp.z;
+                            if (sp.z > maxZ) maxZ = sp.z;
+                            topVertCount++;
+                        }
+                    }
+                    if (topVertCount > 0)
+                    {
+                        return new Vector3(0.5f * (minX + maxX), ringMaxY, 0.5f * (minZ + maxZ));
+                    }
+                }
+            }
+            catch { }
+
+            return fallbackRingTop;
         }
 
         private Material RegisterOwnedMaterial(Material mat)
@@ -541,6 +787,7 @@ namespace AlfaSubMod.Modules
             }
             _ownedMaterials.Clear();
             _hologramMaterials.Clear();
+            _lastHealthTint = null;
         }
 
         private void Update()
@@ -604,6 +851,8 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        private Color? _lastHealthTint;
+
         private void UpdateHologramHealthTint()
         {
             if (_hologramMaterials.Count == 0) return;
@@ -616,6 +865,9 @@ namespace AlfaSubMod.Modules
                 : hpPct < 0.65f
                     ? new Color(1.0f, 0.70f, 0.10f, 0.52f)
                     : new Color(0.05f, 0.78f, 0.98f, 0.50f);
+
+            if (_lastHealthTint.HasValue && _lastHealthTint.Value == holoCol) return;
+            _lastHealthTint = holoCol;
 
             for (int i = 0; i < _hologramMaterials.Count; i++)
             {
@@ -885,6 +1137,7 @@ namespace AlfaSubMod.Modules
         private struct HoloZoneSpec
         {
             public string enTitle;
+            public string ruTitle;
             public string zhTitle;
             public Vector3 holoLocalCenter;
             public Vector3 holoLocalSize;
@@ -895,12 +1148,12 @@ namespace AlfaSubMod.Modules
 
         private static readonly HoloZoneSpec[] HoloZoneSpecs =
         {
-            new HoloZoneSpec { enTitle = "Sec 1: AR Bridge & Bow",     zhTitle = "1号舱：全景舰桥与艏部",   holoLocalCenter = new Vector3(0f,  0.00f,  0.34f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.14f), doorIndices = new[] { 0, 1 },       fireNodeStart = 0, fireNodeEnd = 0 },
-            new HoloZoneSpec { enTitle = "Sec 2: Scanner & Torpedoes", zhTitle = "2号舱：扫描室与鱼雷舱",   holoLocalCenter = new Vector3(0f,  0.00f,  0.20f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.13f), doorIndices = new[] { 0, 1 },       fireNodeStart = 0, fireNodeEnd = 0 },
-            new HoloZoneSpec { enTitle = "Sec 3: 20m Upper Crew Hall", zhTitle = "3号舱：20m 上层生活大厅", holoLocalCenter = new Vector3(0f,  0.03f,  0.00f), holoLocalSize = new Vector3(0.13f, 0.06f, 0.24f), doorIndices = new[] { 2 },          fireNodeStart = 1, fireNodeEnd = 2 },
-            new HoloZoneSpec { enTitle = "Sec 4: 20m KUKA Warehouse",  zhTitle = "4号舱：20m 智能物流仓",   holoLocalCenter = new Vector3(0f, -0.03f,  0.00f), holoLocalSize = new Vector3(0.13f, 0.06f, 0.24f), doorIndices = new[] { 3 },          fireNodeStart = 1, fireNodeEnd = 2 },
-            new HoloZoneSpec { enTitle = "Sec 5: Nuclear Reactor",     zhTitle = "5号舱：液态金属核反应堆", holoLocalCenter = new Vector3(0f,  0.00f, -0.24f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.14f), doorIndices = new[] { 4, 5, 6, 7 }, fireNodeStart = 3, fireNodeEnd = 4 },
-            new HoloZoneSpec { enTitle = "Sec 6: Prawn Spherical Bay", zhTitle = "6号舱：海虾球形机库",     holoLocalCenter = new Vector3(0f,  0.00f, -0.37f), holoLocalSize = new Vector3(0.12f, 0.11f, 0.12f), doorIndices = Array.Empty<int>(),   fireNodeStart = 5, fireNodeEnd = 5 }
+            new HoloZoneSpec { ruTitle = "Отсек 1: Мостик и носовой отсек", enTitle = "Sec 1: AR Bridge & Bow",     zhTitle = "1号舱：全景舰桥与艏部",   holoLocalCenter = new Vector3(0f,  0.00f,  0.34f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.14f), doorIndices = new[] { 0, 1 },       fireNodeStart = 0, fireNodeEnd = 0 },
+            new HoloZoneSpec { ruTitle = "Отсек 2: Сканерная и торпедный отсек", enTitle = "Sec 2: Scanner & Torpedoes", zhTitle = "2号舱：扫描室与鱼雷舱",   holoLocalCenter = new Vector3(0f,  0.00f,  0.20f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.13f), doorIndices = new[] { 0, 1 },       fireNodeStart = 0, fireNodeEnd = 0 },
+            new HoloZoneSpec { ruTitle = "Отсек 3: Верхняя жилая палуба", enTitle = "Sec 3: 20m Upper Crew Hall", zhTitle = "3号舱：20m 上层生活大厅", holoLocalCenter = new Vector3(0f,  0.03f,  0.00f), holoLocalSize = new Vector3(0.13f, 0.06f, 0.24f), doorIndices = new[] { 2 },          fireNodeStart = 1, fireNodeEnd = 2 },
+            new HoloZoneSpec { ruTitle = "Отсек 4: Склад KUKA", enTitle = "Sec 4: 20m KUKA Warehouse",  zhTitle = "4号舱：20m 智能物流仓",   holoLocalCenter = new Vector3(0f, -0.03f,  0.00f), holoLocalSize = new Vector3(0.13f, 0.06f, 0.24f), doorIndices = new[] { 3 },          fireNodeStart = 1, fireNodeEnd = 2 },
+            new HoloZoneSpec { ruTitle = "Отсек 5: Реакторный отсек", enTitle = "Sec 5: Nuclear Reactor",     zhTitle = "5号舱：液态金属核反应堆", holoLocalCenter = new Vector3(0f,  0.00f, -0.24f), holoLocalSize = new Vector3(0.13f, 0.12f, 0.14f), doorIndices = new[] { 4, 5, 6, 7 }, fireNodeStart = 3, fireNodeEnd = 4 },
+            new HoloZoneSpec { ruTitle = "Отсек 6: Сферический док «КРАБа»", enTitle = "Sec 6: Prawn Spherical Bay", zhTitle = "6号舱：海虾球形机库",     holoLocalCenter = new Vector3(0f,  0.00f, -0.37f), holoLocalSize = new Vector3(0.12f, 0.11f, 0.12f), doorIndices = Array.Empty<int>(),   fireNodeStart = 5, fireNodeEnd = 5 }
         };
 
         private void SetupHologramCompartmentInteractables()
@@ -926,9 +1179,9 @@ namespace AlfaSubMod.Modules
 
         internal string GetHoloZoneHoverText(int zoneIdx)
         {
-            if (zoneIdx < 0 || zoneIdx >= HoloZoneSpecs.Length) return "Ship Diagnostics";
+            if (zoneIdx < 0 || zoneIdx >= HoloZoneSpecs.Length) return AlfaLoc.Pick("Ship Diagnostics", "全舰损管诊断", "Диагностика корабля");
             var spec = HoloZoneSpecs[zoneIdx];
-            string title = AlfaLoc.Pick(spec.enTitle, spec.zhTitle);
+            string title = AlfaLoc.Pick(spec.enTitle, spec.zhTitle, spec.ruTitle);
 
             int zoneFires = 0;
             int totalBreaches = 0;
@@ -953,19 +1206,28 @@ namespace AlfaSubMod.Modules
             }
 
             string status = zoneFires > 0
-                ? AlfaLoc.Pick($"FIRE ({zoneFires})!", $"火情告警({zoneFires})!")
-                : (anyOpen ? AlfaLoc.Pick("Doors Open", "水密门开启") : AlfaLoc.Pick("Bulkhead Sealed", "水密隔离闭锁"));
+                ? AlfaLoc.Pick($"FIRE ({zoneFires})!", $"火情告警({zoneFires})!", $"ПОЖАР! Очагов: {zoneFires}")
+                : (anyOpen ? AlfaLoc.Pick("Doors Open", "水密门开启", "Двери открыты") : AlfaLoc.Pick("Bulkhead Sealed", "水密隔离闭锁", "Отсек герметичен"));
             string breachHint = totalBreaches > 0
-                ? AlfaLoc.Pick($" | [F] Mark {totalBreaches} Breaches", $" | 按[F]标出 {totalBreaches} 处裂口")
-                : AlfaLoc.Pick(" | [F] Breach HUD", " | 按[F]裂口导航");
-            return $"{title} ({status}{breachHint})";
+                ? AlfaLoc.Pick($" | [F] Mark {totalBreaches} Breaches", $" | 按[F]标出 {totalBreaches} 处裂口", $" | [F] Отметить пробоины: {totalBreaches}")
+                : AlfaLoc.Pick(" | [F] Breach HUD", " | 按[F]裂口导航", " | [F] Метки пробоин");
+            string suppression = zoneFires > 0 && GetComponent<UpgradeConsoleSystem>()?.HasFireSuppression == true
+                ? AlfaLoc.Pick(" | [Shift+click] Suppress fire", " | [Shift+点击] 分舱灭火", " | [Shift+ЛКМ] Потушить отсек") : "";
+            return $"{title} ({status}{breachHint}){suppression}";
+        }
+
+        internal void SuppressHoloZoneFire(int zoneIdx)
+        {
+            if (zoneIdx < 0 || zoneIdx >= HoloZoneSpecs.Length) return;
+            var spec = HoloZoneSpecs[zoneIdx];
+            GetComponent<UpgradeConsoleSystem>()?.SuppressCompartment(spec.fireNodeStart, spec.fireNodeEnd);
         }
 
         internal void ToggleHoloZoneBulkheads(int zoneIdx)
         {
             if (zoneIdx < 0 || zoneIdx >= HoloZoneSpecs.Length) return;
             var spec = HoloZoneSpecs[zoneIdx];
-            string title = AlfaLoc.Pick(spec.enTitle, spec.zhTitle);
+            string title = AlfaLoc.Pick(spec.enTitle, spec.zhTitle, spec.ruTitle);
 
             if (spec.doorIndices.Length == 0)
             {
@@ -977,7 +1239,7 @@ namespace AlfaSubMod.Modules
                     AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.position);
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         $"[ALFA-705] {title}: C-09 Airlock {(openNow ? "ISOLATED" : "OPENED")}.",
-                        $"[阿尔法-705] {title}：C-09 过渡气闸已{(openNow ? "远程闭锁隔离" : "远程开启")}。"));
+                        $"[阿尔法-705] {title}：C-09 过渡气闸已{(openNow ? "远程闭锁隔离" : "远程开启")}。", $"[АЛЬФА-705] {title}: шлюз C-09 {(openNow ? "изолирован" : "открыт")}."));
                 }
                 return;
             }
@@ -998,7 +1260,7 @@ namespace AlfaSubMod.Modules
             AlfaSoundscapeHarvester.PlayUiClick(transform.position);
             ErrorMessage.AddMessage(AlfaLoc.Pick(
                 $"[ALFA-705] {title}: Watertight doors {(targetOpen ? "OPENED" : "SEALED FOR ISOLATION")}.",
-                $"[阿尔法-705] {title}：水密隔舱门已{(targetOpen ? "远程开启" : "远程闭锁隔离")}。"));
+                $"[阿尔法-705] {title}：水密隔舱门已{(targetOpen ? "远程开启" : "远程闭锁隔离")}。", $"[АЛЬФА-705] {title}: гермодвери {(targetOpen ? "открыты" : "задраены")}."));
         }
 
         public void ToggleBreachRepairHudPinned()
@@ -1006,8 +1268,8 @@ namespace AlfaSubMod.Modules
             IsBreachRepairHudPinned = !IsBreachRepairHudPinned;
             AlfaSoundscapeHarvester.PlaySonarPingUi(transform.position);
             ErrorMessage.AddMessage(IsBreachRepairHudPinned
-                ? AlfaLoc.Pick("[ALFA-705] Exterior hull breach HUD markers ENABLED.", "[阿尔法-705] 船体外部裂口维修 HUD 导航已开启。")
-                : AlfaLoc.Pick("[ALFA-705] Exterior hull breach HUD markers HIDDEN.", "[阿尔法-705] 船体外部裂口维修 HUD 导航已关闭。"));
+                ? AlfaLoc.Pick("[ALFA-705] Exterior hull breach HUD markers ENABLED.", "[阿尔法-705] 船体外部裂口维修 HUD 导航已开启。", "Метки наружных пробоин включены.")
+                : AlfaLoc.Pick("[ALFA-705] Exterior hull breach HUD markers HIDDEN.", "[阿尔法-705] 船体外部裂口维修 HUD 导航已关闭。", "Метки наружных пробоин скрыты."));
         }
 
         internal string GetRadarBlipHoverText(int blipIdx)
@@ -1016,8 +1278,8 @@ namespace AlfaSubMod.Modules
             var tc = _threatContacts[blipIdx];
             string cleanName = tc.CreatureName.Replace("(Clone)", "").Trim();
             string sevTag = tc.Severity == ThreatSeverity.HostileLeviathan
-                ? AlfaLoc.Pick("LEVIATHAN THREAT", "高危利维坦")
-                : AlfaLoc.Pick("ACOUSTIC CONTACT", "声学接触");
+                ? AlfaLoc.Pick("LEVIATHAN THREAT", "高危利维坦", "ОПАСНОСТЬ: ЛЕВИАФАН")
+                : AlfaLoc.Pick("ACOUSTIC CONTACT", "声学接触", "АКУСТИЧЕСКИЙ КОНТАКТ");
             return $"{sevTag}: {cleanName} • {tc.DistanceMeters:0}m";
         }
 
@@ -1135,7 +1397,7 @@ namespace AlfaSubMod.Modules
                     if (!w.Root.activeSelf) w.Root.SetActive(true);
                     w.Rt.anchoredPosition = localPt;
                     float dist = Vector3.Distance(Player.main.transform.position, bp.transform.position);
-                    w.LabelText.text = AlfaLoc.Pick($"HULL BREACH • {dist:0}m", $"船体裂口 • {dist:0}m");
+                    w.LabelText.text = AlfaLoc.Pick($"HULL BREACH • {dist:0}m", $"船体裂口 • {dist:0}m", $"ПРОБОИНА • {dist:0} м");
                 }
             }
 
@@ -1172,7 +1434,9 @@ namespace AlfaSubMod.Modules
 
         public void OnHandClick(GUIHand hand)
         {
-            Owner?.ToggleHoloZoneBulkheads(ZoneIndex);
+            if (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift))
+                Owner?.SuppressHoloZoneFire(ZoneIndex);
+            else Owner?.ToggleHoloZoneBulkheads(ZoneIndex);
         }
     }
 

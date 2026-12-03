@@ -59,6 +59,7 @@ namespace AlfaSubMod.Assets
             public Vector2 Tiling = Vector2.one;
             public bool IsDecalCutout;
             public bool IsEmissive;
+            public bool DisableEmission;
             public Color GlowColor = Color.black;
             public float GlowStrength = 1.5f;
             public bool IsTransparentHologram;
@@ -125,7 +126,9 @@ namespace AlfaSubMod.Assets
                 var mats = new Material[names.Length];
                 for (int i = 0; i < names.Length; i++)
                 {
-                    mats[i] = sharedMaterials.TryGetValue(names[i], out var m) ? m : sharedMaterials["MAT_Alterra_Hull_White"];
+                    string materialName = r.name == "Bow_Sonar_Optical_Lenses" && names[i] == "MAT_Emissive_Cyan_Accent"
+                        ? "MAT_AESA_Sonar_Ceramic" : names[i];
+                    mats[i] = sharedMaterials.TryGetValue(materialName, out var m) ? m : sharedMaterials["MAT_Alterra_Hull_White"];
                 }
                 r.sharedMaterials = mats;
                 allRenderers.Add(r);
@@ -349,7 +352,7 @@ namespace AlfaSubMod.Assets
                     mat.EnableKeyword("MARMO_NORMALMAP");
                 }
 
-                bool hasEmission = (ov != null && ov.IsEmissive) || (illumTex != null && glowStr > 0.01f);
+                bool hasEmission = ov?.DisableEmission != true && ((ov != null && ov.IsEmissive) || (illumTex != null && glowStr > 0.01f));
                 if (hasEmission)
                 {
                     mat.EnableKeyword("MARMO_EMISSION");
@@ -382,6 +385,14 @@ namespace AlfaSubMod.Assets
                 }
             }
 
+            if (ov?.DisableEmission == true)
+            {
+                mat.DisableKeyword("MARMO_EMISSION");
+                mat.DisableKeyword("_EMISSION");
+                if (mat.HasProperty(EnableGlowId)) mat.SetFloat(EnableGlowId, 0f);
+                if (mat.HasProperty(GlowStrengthId)) mat.SetFloat(GlowStrengthId, 0f);
+                if (mat.HasProperty(GlowStrengthNightId)) mat.SetFloat(GlowStrengthNightId, 0f);
+            }
             // Apply UV tiling scale matching V4 lookdev renders
             if (ov != null && ov.Tiling != Vector2.one)
             {
@@ -523,7 +534,7 @@ namespace AlfaSubMod.Assets
                 ["MAT_Anodized_Charcoal"] = new VisualOverride { BaseColor = new Color(0.44f, 0.50f, 0.58f, 1f), Tiling = new Vector2(0.75f, 0.75f), ShininessOverride = 4.4f, SpecIntOverride = 0.95f, FresnelOverride = 0.22f },
                 ["MAT_Scratched_Steel"] = new VisualOverride { BaseColor = new Color(0.68f, 0.72f, 0.77f, 1f), Tiling = new Vector2(0.60f, 0.60f) },
                 ["MAT_Deck_Grating_Antislip"] = new VisualOverride { BaseColor = new Color(0.58f, 0.63f, 0.68f, 1f), Tiling = new Vector2(0.75f, 0.75f), ShininessOverride = 3.2f, SpecIntOverride = 0.95f },
-                ["MAT_Copper_Alloy"] = new VisualOverride { BaseColor = new Color(0.84f, 0.45f, 0.22f, 1f), Tiling = new Vector2(0.80f, 0.80f), ShininessOverride = 5.8f, SpecIntOverride = 1.45f },
+                ["MAT_Copper_Alloy"] = new VisualOverride { BaseColor = new Color(0.85f, 0.77f, 0.65f, 1f), Tiling = new Vector2(0.80f, 0.80f), ShininessOverride = 6.0f, SpecIntOverride = 1.45f, FresnelOverride = 0.28f },
                 ["MAT_Torpedo_Red"] = new VisualOverride { BaseColor = new Color(0.80f, 0.11f, 0.10f, 1f), Tiling = new Vector2(0.60f, 0.60f), ShininessOverride = 5.4f },
 
                 // USER-FIX-23: Dedicated realistic dark gunmetal bolted flanges & polished chrome-steel bolts on Torpedo Launch Tubes!
@@ -554,7 +565,7 @@ namespace AlfaSubMod.Assets
                 ["MAT_AR_Dome_Hairline_Seam"] = new VisualOverride { BaseColor = new Color(0.08f, 0.18f, 0.26f, 0.32f), UseSolidWhiteTexture = true, IsTransparentHologram = true, ShininessOverride = 2.0f, SpecIntOverride = 0.25f },
 
                 // AESA Bow Sonar Array (GI1-13: crisp dark gunmetal ceramic hexes + subtle 0.22 glow so ALL 410 hexes & center pupil stay razor-sharp!)
-                ["MAT_AESA_Sonar_Ceramic"] = new VisualOverride { BaseColor = new Color(0.14f, 0.18f, 0.24f, 1f), Tiling = new Vector2(1.6f, 1.6f), IsEmissive = true, GlowColor = new Color(0.10f, 0.68f, 0.92f), GlowStrength = 0.22f, SpecIntOverride = 0.32f, FresnelOverride = 0.14f },
+                ["MAT_AESA_Sonar_Ceramic"] = new VisualOverride { BaseColor = new Color(0.14f, 0.18f, 0.24f, 1f), Tiling = new Vector2(1.6f, 1.6f), DisableEmission = true, GlowStrength = 0f, SpecIntOverride = 0.32f, FresnelOverride = 0.14f },
                 ["MAT_AESA_Sonar_Bezel"] = new VisualOverride { BaseColor = new Color(0.12f, 0.15f, 0.20f, 1f), Tiling = new Vector2(1.2f, 1.2f) },
                 ["MAT_AESA_Sonar_Transducer"] = new VisualOverride { BaseColor = new Color(0.72f, 0.78f, 0.86f, 1f), Tiling = new Vector2(1.6f, 1.6f) },
 
@@ -580,7 +591,8 @@ namespace AlfaSubMod.Assets
                 ["MAT_Hologram_Sub_Core"] = new VisualOverride { BaseColor = new Color(0.04f, 0.32f, 0.52f, 0.56f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(0.08f, 0.84f, 1.0f), GlowStrength = 0.72f, IsTransparentHologram = true, FresnelOverride = 0.92f, ShininessOverride = 7.2f, SpecIntOverride = 1.55f },
                 // VIS5-05c: Ultra-soft ethereal holographic projector light cone under 3D mini-sub (NO opaque teal bucket!)
                 ["MAT_Holo_Beam_Cone"] = new VisualOverride { BaseColor = new Color(0.04f, 0.72f, 0.96f, 0.14f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(0.08f, 0.88f, 1.0f), GlowStrength = 0.75f, IsTransparentHologram = true, FresnelOverride = 0.40f, ShininessOverride = 4.0f },
-                ["MAT_Emissive_Interior_Cove"] = new VisualOverride { BaseColor = new Color(0.76f, 0.92f, 0.98f, 1f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(0.82f, 0.95f, 1.0f), GlowStrength = 0.72f, ShininessOverride = 2.0f, SpecIntOverride = 0.22f },
+                // NEXT-17: Cozy ~3350K warm-white / warm-gold interior ceiling luminaires & cove lighting across all compartments!
+                ["MAT_Emissive_Interior_Cove"] = new VisualOverride { BaseColor = new Color(1.00f, 0.90f, 0.74f, 1f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(1.00f, 0.87f, 0.66f), GlowStrength = 0.80f, ShininessOverride = 2.0f, SpecIntOverride = 0.22f },
                 ["MAT_Emissive_Cyan_Accent"] = new VisualOverride { BaseColor = new Color(0.12f, 0.78f, 0.96f, 1f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(0.14f, 0.86f, 1.0f), GlowStrength = 1.45f },
                 ["MAT_Emissive_Floodlight"] = new VisualOverride { BaseColor = new Color(0.95f, 0.98f, 1.0f, 1f), UseSolidWhiteTexture = true, IsEmissive = true, GlowColor = new Color(0.92f, 0.98f, 1.0f), GlowStrength = 1.65f },
                 ["MAT_Emissive_SilentRunning_Red"] = new VisualOverride { BaseColor = new Color(0.22f, 0.02f, 0.02f, 1f), UseSolidWhiteTexture = true, IsEmissive = false, GlowColor = new Color(0.92f, 0.05f, 0.04f), GlowStrength = 0.0f },

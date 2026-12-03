@@ -21,7 +21,7 @@ namespace AlfaSubMod.Testing
     public partial class InGameTestHarness
     {
         private const int TotalRealPlaySubjects = 26;
-        private const string DefaultRealPlayDir = @"C:\gemini2\AlfaSubMod\test_runs\iter1_realplay";
+        private const string DefaultRealPlayDir = @"C:\gemini2\AlfaSubMod_Next\test_runs\iter1_realplay";
         private const float HumanLookSpeedDegPerSec = 140f;
 
         private bool _liveAuditMode;
@@ -1609,7 +1609,7 @@ namespace AlfaSubMod.Testing
             // =====================================================================
             {
                 float t0 = Time.realtimeSinceStartup;
-                SetRealPlaySubjectBanner(8, "球幕驾驶席实操：前进加速 -> 松油门滑行测试 -> 左右零半径转向 -> 潜浮 -> [G]声呐 -> [J]诱饵 -> 齐射鱼雷 -> 1.05s 升座");
+                SetRealPlaySubjectBanner(8, "球幕驾驶席实操：前进加速 -> 松油门滑行测试 -> 左右零半径转向 -> 潜浮 -> [G]声呐 -> [J]诱饵 -> [T]单发鱼雷 -> 1.05s 升座");
                 var subRb = sub.GetComponent<Rigidbody>();
                 float peakFwdSpeed = 0f;
                 float speedAtRelease = 0f;
@@ -1703,15 +1703,15 @@ namespace AlfaSubMod.Testing
                 }
                 pumpJet?.ClearControlInputs();
 
-                // 5. [G] AESA Sonar + [J] Creature Decoy + Twin Revolver Torpedo Salvo!
+                // Exercise sonar, the decoy launcher, and one torpedo shot.
                 int sonarContacts = arDome != null ? arDome.TriggerAesaSonarPulse() : 0;
                 yield return new WaitForSeconds(0.55f);
                 bool decoyLaunched = decoys != null && decoys.LaunchDecoy(ignoreCooldown: true);
                 if (decoyLaunched) subCtrl?.PlayVoiceAlert(AlfaVoiceAlert.DecoyDeployed);
                 yield return new WaitForSeconds(0.45f);
-                bool torpFired = torpedoes != null && torpedoes.FireNext(salvo: true, ignoreCooldown: true);
+                bool torpFired = torpedoes != null && torpedoes.FireNext();
                 yield return new WaitForSeconds(1.10f);
-                yield return CaptureFirstPersonShot(shotsDir, "s08_ar_dome_helm_sonar_torpedoes.png", "Subject 08: Seated AR Dome piloting, AESA sonar & torpedo salvo");
+                yield return CaptureFirstPersonShot(shotsDir, "s08_ar_dome_helm_sonar_torpedoes.png", "Subject 08: Seated AR Dome piloting, sonar and a single torpedo launch");
 
                 // 6. Smooth 1.05s Chair Ascent Exit back to Upper Bridge!
                 arDome?.RequestExitPilotSeat(PilotChairDeckMode.UpperDeck);
@@ -2078,7 +2078,7 @@ namespace AlfaSubMod.Testing
 
                 bool termClicked = false;
                 yield return AimHoverAndClickSubTarget(
-                    sub, new Vector3(-1.35f, -1.50f, 7.30f), "LogisticsTerminal_Fwd", r => termClicked = r, 0.70f, "Interact_LogisticsTerminalFwd");
+                    sub, new Vector3(-1.60f, -1.50f, 7.30f), "LogisticsTerminal_Fwd", r => termClicked = r, 0.70f, "Interact_LogisticsTerminalFwd");
 
                 if (logSys != null && !logSys.IsUIOpen)
                 {

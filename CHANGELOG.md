@@ -1,5 +1,12 @@
 # Changelog
 
+## Changes in 1.2.0
+
+- Reduced shipboard frame-time spikes by cutting repeated work on the bridge, storage cabinets and interior displays.
+- Improved exterior hull contact handling near terrain and reduced the cost of checking surrounding obstacles.
+- Adjusted the upper reactor-room stair collision so the landing lines up better with the stairs.
+- Reduced rendering work for the live bridge view while preserving the sonar image.
+
 ## [1.0.0] - 2026-12-02 — Initial Open-Source & Community Release
 
 ### Added

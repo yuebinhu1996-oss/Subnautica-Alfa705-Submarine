@@ -119,13 +119,15 @@ namespace AlfaSubMod.Modules
             _storageRoot = rootObj.transform;
 
             // 6-slot Reactor Rod container
-            ReactorRodContainer = new ItemsContainer(MaxReactorRods, 1, _storageRoot, "Alfa Nuclear Reactor (6 Fuel Rods)", null);
+            AlfaLoc.Reg("Alfa_ReactorFuelStorage", "Alfa Nuclear Reactor (6 Fuel Rods)", "阿尔法核反应堆（6 根燃料棒）", "Реактор «Альфы» (6 стержней)");
+            ReactorRodContainer = new ItemsContainer(MaxReactorRods, 1, _storageRoot, "Alfa_ReactorFuelStorage", null);
             ReactorRodContainer.SetAllowedTechTypes(new[] { TechType.ReactorRod, TechType.DepletedReactorRod });
             ReactorRodContainer.onAddItem += OnReactorRodAdded;
             ReactorRodContainer.onRemoveItem += OnReactorRodRemoved;
 
             // 6-slot Backup PowerCell container
-            BackupPowerCellContainer = new ItemsContainer(MaxBackupPowerCells, 1, _storageRoot, "Alfa Backup Power Cell Rack (6x)", null);
+            AlfaLoc.Reg("Alfa_BackupCellStorage", "Alfa Backup Power Cell Rack (6x)", "阿尔法备用动力电池柜（6 槽）", "Резервные энергоячейки «Альфы» (6 гнёзд)");
+            BackupPowerCellContainer = new ItemsContainer(MaxBackupPowerCells, 1, _storageRoot, "Alfa_BackupCellStorage", null);
             BackupPowerCellContainer.SetAllowedTechTypes(new[] { TechType.PowerCell, TechType.PrecursorIonPowerCell });
             BackupPowerCellContainer.onAddItem += OnBackupCellAdded;
             BackupPowerCellContainer.onRemoveItem += OnBackupCellRemoved;
@@ -182,7 +184,8 @@ namespace AlfaSubMod.Modules
             main.playOnAwake = true;
             main.maxParticles = 48;
             main.startLifetime = new ParticleSystem.MinMaxCurve(1.6f, 2.6f);
-            main.startSpeed = new ParticleSystem.MinMaxCurve(0.45f, 0.95f);
+            // Keep the ion effects inside the core instead of shooting up through the shroud.
+            main.startSpeed = new ParticleSystem.MinMaxCurve(0.12f, 0.25f);
             main.startSize = new ParticleSystem.MinMaxCurve(0.025f, 0.058f);
             main.startColor = new ParticleSystem.MinMaxGradient(
                 new Color(0.35f, 0.85f, 1.0f, 0.72f),
@@ -496,23 +499,76 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        private TMPro.TextMeshProUGUI _reactorPanelText;
+        private ARDomeCockpitController _panelCockpit;
+        private float _nextPanelRefresh;
+        private int _shownOutputTenths = int.MinValue, _shownPowerPercent, _shownRodCount;
+        private bool _shownRepair;
+        private string _shownPanelLanguage;
+
+        private void CreateReactorPanel()
+        {
+            var go = new GameObject("ReactorServicePanel", typeof(RectTransform), typeof(Canvas), typeof(UnityEngine.UI.Image));
+            var canvas = go.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            var panel = go.GetComponent<RectTransform>();
+            panel.SetParent(transform, false);
+            panel.localPosition = ShipToUnityLocal(42.96f, -0.40f, 0f);
+            panel.localRotation = Quaternion.identity;
+            panel.localScale = Vector3.one * 0.002f;
+            panel.sizeDelta = new Vector2(440f, 240f);
+            var background = go.GetComponent<UnityEngine.UI.Image>();
+            background.color = new Color(0.02f, 0.12f, 0.18f, 1f);
+            background.raycastTarget = false;
+            _reactorPanelText = AlfaVanillaUiTheme.CreateTmpText(panel, "ReactorReadout", "", 26f, Color.white);
+
+            SpawnInteractTrigger("Interact_ReactorServiceFuel", panel.localPosition + new Vector3(0f, 0.09f, -0.04f),
+                new Vector3(0.88f, 0.28f, 0.045f), () => AlfaLoc.Pick("Service reactor fuel rods", "维护反应堆燃料棒", "Обслужить стержни реактора"), OpenReactorUI);
+            SpawnInteractTrigger("Interact_ReactorServiceRepair", panel.localPosition + new Vector3(0f, -0.16f, -0.04f),
+                new Vector3(0.88f, 0.18f, 0.045f), () => AlfaLoc.Pick("Toggle hull damage control", "切换舰体自动维修", "Переключить автоматический ремонт корпуса"),
+                () => { var cockpit = GetComponent<ARDomeCockpitController>(); if (cockpit != null) cockpit.ToggleAutoRepair(); });
+        }
+
+        private void RefreshReactorPanel()
+        {
+            if (_reactorPanelText == null || Time.unscaledTime < _nextPanelRefresh) return;
+            _nextPanelRefresh = Time.unscaledTime + 0.5f;
+            if (_panelCockpit == null) _panelCockpit = GetComponent<ARDomeCockpitController>();
+            bool repair = _panelCockpit != null && _panelCockpit.IsAutoRepairActive;
+            int outputTenths = Mathf.RoundToInt(ReactorOutputPerSec * 10f);
+            int powerPercent = Mathf.RoundToInt(PowerPercent * 100f);
+            string language = Language.main?.GetCurrentLanguage();
+            if (_shownOutputTenths == outputTenths && _shownPowerPercent == powerPercent &&
+                _shownRodCount == ActiveRodCount && _shownRepair == repair && _shownPanelLanguage == language) return;
+            _shownOutputTenths = outputTenths;
+            _shownPowerPercent = powerPercent;
+            _shownRodCount = ActiveRodCount;
+            _shownRepair = repair;
+            _shownPanelLanguage = language;
+            _reactorPanelText.text = AlfaLoc.Pick(
+                $"REACTOR   {ReactorOutputPerSec:F1} E/s\nGRID   {PowerPercent:P0}\nFUEL RODS   {ActiveRodCount}/{MaxReactorRods}\n\nHULL REPAIR   {(repair ? "ON" : "OFF")}",
+                $"反应堆   {ReactorOutputPerSec:F1} 电/秒\n电网   {PowerPercent:P0}\n燃料棒   {ActiveRodCount}/{MaxReactorRods}\n\n舰体自动维修   {(repair ? "开启" : "关闭")}", $"РЕАКТОР   {ReactorOutputPerSec:F1} ед./с\nЭНЕРГИЯ   {PowerPercent:P0}\nСТЕРЖНИ   {ActiveRodCount}/{MaxReactorRods}\n\nРЕМОНТ КОРПУСА   {(repair ? "ВКЛ." : "ВЫКЛ.")}");
+        }
+
         private void CreateInteractiveConsoles()
         {
             // P0-06 + Iter 27: Span Reactor Fuel Console across both Lower (-1.8m) & Upper (+0.9m) approach heights at X=43.25m
             // so crew & REAL-04 can access the 6 Fuel Rod Slots effortlessly from BOTH Upper EntryBridge AND Lower Reactor Deck!
-            Vector3 fuelLocalPos = ShipToUnityLocal(43.25f, 0.05f, 0f);
-            SpawnInteractTrigger("Interact_NuclearReactorConsole", fuelLocalPos, new Vector3(2.30f, 2.50f, 0.90f),
+            Vector3 fuelLocalPos = ShipToUnityLocal(43.45f, 1.19f, 0f);
+            SpawnInteractTrigger("Interact_NuclearReactorConsole", fuelLocalPos, new Vector3(1.00f, 0.36f, 0.35f),
                 () => AlfaLoc.Pick(
                     $"Nuclear Reactor Core ({ActiveRodCount}/{MaxReactorRods} Fuel Rods | {ReactorOutputPerSec:F0} E/s)",
-                    $"液态金属核反应堆 ({ActiveRodCount}/{MaxReactorRods} 核燃料棒 | {ReactorOutputPerSec:F0} 电/秒)"),
+                    $"液态金属核反应堆 ({ActiveRodCount}/{MaxReactorRods} 核燃料棒 | {ReactorOutputPerSec:F0} 电/秒)", $"Активная зона реактора • стержни {ActiveRodCount}/{MaxReactorRods} • {ReactorOutputPerSec:F0} ед./с"),
                 OpenReactorUI);
 
+            CreateReactorPanel();
+
             // Backup PowerCell Rack interactable (proud of aft face of Bulkhead_X42 at X=42.80m)
-            Vector3 cellLocalPos = ShipToUnityLocal(42.80f, -1.15f, 0.70f);
-            SpawnInteractTrigger("Interact_BackupPowerCellRack", cellLocalPos, new Vector3(1.3f, 1.7f, 1.0f),
+            Vector3 cellLocalPos = ShipToUnityLocal(42.84f, -1.49f, -0.46f);
+            SpawnInteractTrigger("Interact_BackupPowerCellRack", cellLocalPos, new Vector3(0.75f, 0.68f, 0.10f),
                 () => AlfaLoc.Pick(
                     $"Backup Power Cell Rack ({BackupCellCount}/{MaxBackupPowerCells} Cells)",
-                    $"6 槽备用动力电池柜 ({BackupCellCount}/{MaxBackupPowerCells} 块)"),
+                    $"6 槽备用动力电池柜 ({BackupCellCount}/{MaxBackupPowerCells} 块)", $"Резервные энергоячейки ({BackupCellCount}/{MaxBackupPowerCells})"),
                 OpenBackupPowerCellsUI);
         }
 
@@ -587,6 +643,8 @@ namespace AlfaSubMod.Modules
 
             float dt = Time.deltaTime;
             if (dt <= 0f || dt > 0.5f) return;
+
+            RefreshReactorPanel();
 
             // 1. Nuclear Reactor continuous power generation
             RecalculateCounts();

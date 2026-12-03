@@ -7,7 +7,7 @@ using AlfaSubMod.Assets;
 namespace AlfaSubMod.Core
 {
     /// <summary>
-    /// Interactive bridge terminal target for Submarine Nameplate & Color Customizer (REAL-04 / PLAYER-LIVE-01 compatible).
+    /// Interactive bridge terminal target for Submarine Nameplate &amp; Color Customizer (NEXT-03 / REAL-04 / PLAYER-LIVE-01 compatible).
     /// </summary>
     public class AlfaCustomizationTerminalTarget : HandTarget, IHandTarget
     {
@@ -15,10 +15,15 @@ namespace AlfaSubMod.Core
 
         public void OnHandHover(GUIHand hand)
         {
-            if (Customization == null) return;
+            if (Customization == null || Customization.IsUIOpen) return;
             try
             {
-                HandReticle.main.SetText(HandReticle.TextType.Hand, "Customize Submarine Name & Colors", false, GameInput.Button.LeftHand);
+                HandReticle.main.SetText(
+                    HandReticle.TextType.Hand,
+                    AlfaLoc.Pick("Alfa-Class Customization", "阿尔法级自定义", "Настройка подлодки «Альфа»"),
+                    false,
+                    GameInput.Button.LeftHand);
+                HandReticle.main.SetText(HandReticle.TextType.HandSubscript, string.Empty, false);
                 HandReticle.main.SetIcon(HandReticle.IconType.Rename, 1f);
             }
             catch { }
@@ -26,7 +31,13 @@ namespace AlfaSubMod.Core
 
         public void OnHandClick(GUIHand hand)
         {
-            Customization?.ToggleCustomizationUI();
+            if (Customization == null) return;
+            AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+            // NEXT-03: Strictly OPEN (never accidentally toggle-close on the same click frame as FPSInputModule!)
+            if (!Customization.IsUIOpen)
+            {
+                Customization.OpenCustomizationUI();
+            }
         }
     }
 
@@ -130,12 +141,32 @@ namespace AlfaSubMod.Core
         {
             if (_boundSubNameInput != null)
             {
+                // NEXT-03: Keep custom bilingual reticle key & generous 6.0m interaction radius enforced every frame
+                if (_boundSubNameInput.hoverTextKey != "Alfa_SubNameConsole")
+                {
+                    _boundSubNameInput.hoverTextKey = "Alfa_SubNameConsole";
+                }
+                if (_boundSubNameInput.terminationSqrDistance < 36f)
+                {
+                    _boundSubNameInput.terminationSqrDistance = 36f;
+                }
+
                 bool nowSelected = _boundSubNameInput.selected;
-                if (_wasBoundSelected && !nowSelected)
+                if (nowSelected && !_wasBoundSelected)
+                {
+                    _uiOpen = true;
+                }
+                else if (_wasBoundSelected && !nowSelected)
                 {
                     _uiOpen = false;
                 }
                 _wasBoundSelected = nowSelected;
+            }
+
+            // Allow crisp Escape or Right-Mouse exit whenever customization screen is open
+            if (IsUIOpen && (Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1)))
+            {
+                CloseCustomizationUI();
             }
         }
 
@@ -146,7 +177,7 @@ namespace AlfaSubMod.Core
             // USER-FIX-89 + USER-FIX-110: Sits cleanly proud of Solid_BridgeWallBezel_Port (z=+18.180f) for REAL-04 / PLAYER-LIVE-01
             // Targeting.GetTarget raycasts, while tucked 1.2cm behind the interactive SubNameScreen Canvas (z=+18.214f) so
             // uGUI_GraphicRaycaster receives direct clicks on SubNameInput, uGUI_ColorPicker, and the 4 preset buttons!
-            mount.localPosition = new Vector3(+2.360f, 1.520f, 18.190f);
+            mount.localPosition = new Vector3(-1.22f, 1.520f, 18.190f);
             mount.localRotation = Quaternion.Euler(0f, 180f, 0f);
             AlfaCustomizationTerminalTarget ht = mount.GetComponent<AlfaCustomizationTerminalTarget>()
                                                  ?? mount.gameObject.AddComponent<AlfaCustomizationTerminalTarget>();
@@ -194,12 +225,24 @@ namespace AlfaSubMod.Core
             _syncingBoundUi = true;
             try
             {
+                AlfaLoc.RegisterAll();
+                _boundSubNameInput.hoverTextKey = "Alfa_SubNameConsole";
+                _boundSubNameInput.terminationSqrDistance = 36f;
+                _boundSubNameInput.acceptedMouseButtonsForActivation = new[] { true, false, false };
+                if (_boundSubNameInput.uiActive != null) _boundSubNameInput.uiActive.SetActive(true);
+                if (_boundSubNameInput.uiInactive != null) _boundSubNameInput.uiInactive.SetActive(false);
+
                 if (_boundSubNameInput.inputField != null)
                 {
                     _boundSubNameInput.inputField.characterLimit = 18;
                     _boundSubNameInput.inputField.SetTextWithoutNotify(SubmarineName ?? "ALFA-705");
                 }
                 _boundSubNameInput.SetTarget(_boundAdapter);
+                // Re-assert 6.0m radius & active state after SetTarget()
+                _boundSubNameInput.terminationSqrDistance = 36f;
+                if (_boundSubNameInput.uiActive != null) _boundSubNameInput.uiActive.SetActive(true);
+                if (_boundSubNameInput.uiInactive != null) _boundSubNameInput.uiInactive.SetActive(false);
+
                 // Select Tab 1 (Stripe Accent — vivid 94.5% saturation Alterra Orange) by default without mutating hull colors
                 // so uGUI_ColorPicker displays its full vibrant HSB rainbow spectrum instead of desaturated white Channel 0!
                 _boundSubNameInput.SetSelected(1);
@@ -556,8 +599,17 @@ namespace AlfaSubMod.Core
             {
                 try
                 {
-                    _boundSubNameInput.Select(false);
+                    _boundSubNameInput.terminationSqrDistance = 36f;
+                    // NEXT-03: Pass lockMovement = !Plugin.IsAutomatedTestRunning so live players get full camera lock +
+                    // free WorldSpace cursor over SubNameInput, uGUI_ColorPicker & the 4 preset buttons (disabling GUIHand
+                    // click-stealing while open!), while headless automated bots never freeze their scripted walk!
+                    bool lockMovement = !Plugin.IsAutomatedTestRunning;
+                    _boundSubNameInput.Select(lockMovement);
                     _wasBoundSelected = _boundSubNameInput.selected;
+                    if (lockMovement && _boundSubNameInput.inputField != null)
+                    {
+                        _boundSubNameInput.inputField.ActivateInputField();
+                    }
                 }
                 catch { }
             }
@@ -571,6 +623,10 @@ namespace AlfaSubMod.Core
             {
                 try
                 {
+                    if (_boundSubNameInput.inputField != null && _boundSubNameInput.inputField.isFocused)
+                    {
+                        _boundSubNameInput.inputField.DeactivateInputField();
+                    }
                     _boundSubNameInput.Deselect();
                 }
                 catch { }

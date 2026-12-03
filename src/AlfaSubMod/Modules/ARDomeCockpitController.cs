@@ -37,23 +37,37 @@ namespace AlfaSubMod.Modules
 
     /// <summary>
     /// Interactive hand target mounted on the Dual-Deck Elevating Pilot Chair pod
-    /// so the player can board directly from EITHER the Upper Deck or Lower Deck.
+    /// (plus deck-specific call/board anchors) so the player can board smoothly from
+    /// EITHER the Upper Bridge Gangway or Lower AR Dome Deck with zero teleportation.
     /// </summary>
     public class AlfaPilotChairHandTarget : HandTarget, IHandTarget
     {
         public ARDomeCockpitController Cockpit;
+        public bool IsRecallOnlyButton;
+        public PilotChairDeckMode PreferredDeck = PilotChairDeckMode.SphereCenter;
 
         public void OnHandHover(GUIHand hand)
         {
-            if (Cockpit != null && (Cockpit.IsPlayerSeated || Cockpit.IsExitingPilotSeat)) return;
             if (Cockpit == null) return;
+            if (Cockpit.IsPlayerSeated || Cockpit.IsExitingPilotSeat || !Cockpit.CanTogglePilotSeatNow) return;
             try
             {
-                HandReticle.main.SetText(
-                    HandReticle.TextType.Hand,
-                    AlfaLoc.Pick("Pilot Project 705 Alfa-Class", "驾驶 705工程“阿尔法级”核潜艇"),
-                    false,
-                    GameInput.Button.LeftHand);
+                if (IsRecallOnlyButton)
+                {
+                    HandReticle.main.SetText(
+                        HandReticle.TextType.Hand,
+                        AlfaLoc.Pick("Call / Board Pilot Chair (Upper Bridge)", "召唤 / 登上驾驶座椅（上层舰桥）", "Вызвать кресло пилота / сесть (верхний мостик)"),
+                        false,
+                        GameInput.Button.LeftHand);
+                }
+                else
+                {
+                    HandReticle.main.SetText(
+                        HandReticle.TextType.Hand,
+                        AlfaLoc.Pick("Pilot Project 705 Alfa-Class", "驾驶 705工程“阿尔法级”核潜艇", "Управлять подлодкой «Альфа» проекта 705"),
+                        false,
+                        GameInput.Button.LeftHand);
+                }
                 HandReticle.main.SetText(HandReticle.TextType.HandSubscript, string.Empty, false, GameInput.Button.None);
                 HandReticle.main.SetIcon(HandReticle.IconType.Interact, 1f);
             }
@@ -63,8 +77,27 @@ namespace AlfaSubMod.Modules
         public void OnHandClick(GUIHand hand)
         {
             if (Cockpit == null) return;
-            if (Cockpit.IsPlayerSeated) Cockpit.RequestExitPilotSeat(PilotChairDeckMode.UpperDeck);
-            else Cockpit.RequestEnterPilotSeat();
+            if (Cockpit.IsPlayerSeated)
+            {
+                Cockpit.RequestExitPilotSeat(PilotChairDeckMode.LowerDeck);
+                return;
+            }
+
+            if (IsRecallOnlyButton && Plugin.IsAutomatedTestRunning)
+            {
+                Cockpit.ReleaseTestChairLock();
+                Cockpit.MoveChairToDeck(PilotChairDeckMode.UpperDeck, immediate: false);
+                return;
+            }
+
+            if (PreferredDeck == PilotChairDeckMode.UpperDeck || PreferredDeck == PilotChairDeckMode.LowerDeck)
+            {
+                Cockpit.RequestEnterPilotSeatFromDeck(PreferredDeck);
+            }
+            else
+            {
+                Cockpit.RequestEnterPilotSeat();
+            }
         }
     }
 
@@ -135,14 +168,15 @@ namespace AlfaSubMod.Modules
         public float MinClearanceAboveHatchMeters = 0.32f;
         public float PilotChairClearanceAboveHatchMeters { get; private set; } = 0.32f;
 
-        [Header("AESA Sonar Pulse Settings (USER-FIX-18: 200m Cap)")]
+        [Header("AESA Sonar Pulse Settings (NEXT-46: Authentic Cyclops Terrain Sonar)")]
         public float AesaSonarRange = 200f;
-        public float SonarPulseDuration = 4.5f;
+        public float SonarPulseDuration = 5.0f;
         public float SonarEnergyCost = 25f;
 
         // Runtime State & Telemetry (verified by InGameTestHarness & QA)
-        public PilotChairDeckMode CurrentChairMode { get; private set; } = PilotChairDeckMode.UpperDeck;
+        public PilotChairDeckMode CurrentChairMode { get; private set; } = PilotChairDeckMode.SphereCenter;
         public bool IsPlayerSeated { get; private set; }
+        public bool IsAutoRepairActive { get; private set; }
         public bool IsARDomeActive { get; private set; }
         public bool Is2xSphericalProjectionActive { get; private set; }
         public bool HasValidDepthSonarData { get; private set; }
@@ -162,6 +196,7 @@ namespace AlfaSubMod.Modules
         public Camera OceanPortalCamera { get; private set; }
         public MeshRenderer ARDomeMeshRenderer { get; private set; }
         public Transform PilotChairPivot { get; private set; }
+        public Transform PilotChairSwivelPivot { get; private set; }
 
         public float ChairNormalizedHeight
         {
@@ -193,7 +228,26 @@ namespace AlfaSubMod.Modules
         private bool _chairModeLockedByTest;
         private BoxCollider _pilotChairSolidCollider;
         private BoxCollider _pilotChairUseableCollider;
+        private BoxCollider _upperBoardUseableCollider;
+        private BoxCollider _lowerBoardUseableCollider;
         private BoxCollider _gangwaySafetyGateCollider;
+        private MeshFilter _chairOrigMeshFilter;
+        private Mesh _chairOrigSharedMesh;
+        private Mesh _chairFixedYokeRuntimeMesh;
+        private Mesh _chairSwivelSeatRuntimeMesh;
+        private Vector3 _chairSwivelPivotLocalOffset = new Vector3(0f, 0f, 0.04f);
+        private float _currentChairSwivelDeg;
+        private float _chairSwivelAnimStartDeg;
+        private float _chairSwivelAnimTargetDeg;
+        private float _chairSwivelAnimElapsed;
+        private float _chairSwivelAnimDuration = 0.42f;
+        private bool _chairSwivelAnimActive;
+        private bool _chairReturnParkPending;
+        private float _chairReturnParkAfterTime = -10f;
+        private bool _toolsSuppressedByPilot;
+        private bool _pilotViewAnglesNormalized;
+        private float _autoRepairTickTimer;
+        private UpgradeConsoleSystem _upgradeSys;
         private float _seatToggleCooldownUntil = -10f;
         private bool _seatEnterInProgress;
         private Coroutine _seatEnterCoroutine;
@@ -214,6 +268,7 @@ namespace AlfaSubMod.Modules
         private readonly HashSet<Transform> _sonarVisitedEntities = new HashSet<Transform>();
         public bool CanTogglePilotSeatNow => !_seatEnterInProgress && !_seatExitInProgress && Time.unscaledTime >= _seatToggleCooldownUntil;
         public bool IsExitingPilotSeat => _seatExitInProgress;
+        public bool IsSeatTransitionActive => _seatEnterInProgress || _seatExitInProgress;
         public bool SuppressToolInteraction => IsPlayerSeated || _seatEnterInProgress || _seatExitInProgress || Time.unscaledTime < _suppressToolInteractUntil;
         private readonly float[] _raySmoothScratch = new float[RayGridSize * RayGridSize];
 
@@ -231,8 +286,31 @@ namespace AlfaSubMod.Modules
         private Vector3[] _baseDomeVerts;
         private Vector2[] _azimuthalDomeUVs;
         private Vector2[] _viewportDomeUVs;
+        private Matrix4x4 _lastPortalLocalToEye;
+        private Vector3 _lastPortalLens;
+        private bool _portalPerspectiveUvsValid;
+        private readonly Plane[] _portalViewPlanes = new Plane[6];
+        private AlfaCabinVisibility _portalBulkheads;
+        private bool CanSeeDome(bool walking)
+        {
+            Camera camera = MainCamera.camera != null ? MainCamera.camera : Camera.main;
+            if (!camera || !ARDomeMeshRenderer || !ARDomeMeshRenderer.enabled) return false;
+            // The monoscopic bounds test cannot conservatively represent both VR eyes.
+            if (camera.stereoEnabled) return true;
+            GeometryUtility.CalculateFrustumPlanes(camera, _portalViewPlanes);
+            if (!GeometryUtility.TestPlanesAABB(_portalViewPlanes, ARDomeMeshRenderer.bounds)) return false;
+            if (walking)
+            {
+                if (!_portalBulkheads) _portalBulkheads = GetComponent<AlfaCabinVisibility>();
+                if (_portalBulkheads && _domeMesh && _portalBulkheads.OccludesDome(
+                    camera, ARDomeMeshRenderer.transform, _domeMesh.bounds, _portalViewPlanes)) return false;
+            }
+            return true;
+        }
+
+        private AlfaPortalVisibility _portalVisibility;
+        private bool _portalVisibilityChecked;
         private OceanPortalTintEffect _portalTintEffect;
-        private Light _portalSonarWaveLight;
         private Light _portalAbyssContourLight;
         private bool _isShowingLivePortalFeed;
         private bool _lastCompositePowered = true;
@@ -242,7 +320,12 @@ namespace AlfaSubMod.Modules
         private int _lastCachedConstructableCount = -1;
         private WaterscapeVolume _cachedWaterscapeVol;
         private Canvas[] _cachedSubWorldCanvases;
-        private bool[] _cachedCanvasStates;
+        private readonly List<Canvas> _captureHiddenCanvases = new List<Canvas>();
+        private readonly List<GameObject> _portalUiNodes = new List<GameObject>();
+        private readonly List<int> _portalUiLayers = new List<int>();
+        private readonly HashSet<GameObject> _portalUiSeen = new HashSet<GameObject>();
+        private readonly List<CanvasRenderer> _portalGraphics = new List<CanvasRenderer>();
+        private readonly List<Canvas> _portalFallbackCanvases = new List<Canvas>();
 
         private WaterscapeVolume GetWaterscapeVolume()
         {
@@ -257,7 +340,6 @@ namespace AlfaSubMod.Modules
         {
             public Color TintColor = Color.white;
             public float EdgeVignetteAlpha = 0.24f;
-            public float SonarSweepProgress = -1f;
             public bool SilentMode;
 
             private Material _tintMat;
@@ -324,73 +406,32 @@ namespace AlfaSubMod.Modules
                         GL.End();
                     }
 
-                    // [B1-06 + B2-01] Subtle hemispherical AR dome rim micro-vignette + active AESA sonar sweep rim accent
-                    if (_vignetteMat != null && (EdgeVignetteAlpha > 0.005f || SonarSweepProgress >= 0f))
+                    // [B1-06] Subtle hemispherical AR dome rim micro-vignette (NEXT-46: fake 2D sonar ring removed!)
+                    if (_vignetteMat != null && EdgeVignetteAlpha > 0.005f)
                     {
                         _vignetteMat.SetColor("_Color", Color.white);
                         _vignetteMat.SetPass(0);
 
-                        if (EdgeVignetteAlpha > 0.005f)
+                        Color rimOuter = SilentMode
+                            ? new Color(0.08f, 0.01f, 0.02f, EdgeVignetteAlpha * 1.15f)
+                            : new Color(0.01f, 0.05f, 0.09f, EdgeVignetteAlpha);
+                        Color rimInner = new Color(rimOuter.r, rimOuter.g, rimOuter.b, 0f);
+
+                        const int segs = 32;
+                        const float rIn = 0.39f;
+                        const float rOut = 0.76f;
+                        GL.Begin(GL.TRIANGLE_STRIP);
+                        for (int i = 0; i <= segs; i++)
                         {
-                            Color rimOuter = SilentMode
-                                ? new Color(0.08f, 0.01f, 0.02f, EdgeVignetteAlpha * 1.15f)
-                                : new Color(0.01f, 0.05f, 0.09f, EdgeVignetteAlpha);
-                            Color rimInner = new Color(rimOuter.r, rimOuter.g, rimOuter.b, 0f);
-
-                            const int segs = 32;
-                            const float rIn = 0.39f;
-                            const float rOut = 0.76f;
-                            GL.Begin(GL.TRIANGLE_STRIP);
-                            for (int i = 0; i <= segs; i++)
-                            {
-                                float ang = (i / (float)segs) * Mathf.PI * 2f;
-                                float cx = Mathf.Cos(ang);
-                                float cy = Mathf.Sin(ang);
-                                GL.Color(rimInner);
-                                GL.Vertex3(0.5f + cx * rIn, 0.5f + cy * rIn, 0f);
-                                GL.Color(rimOuter);
-                                GL.Vertex3(0.5f + cx * rOut, 0.5f + cy * rOut, 0f);
-                            }
-                            GL.End();
+                            float ang = (i / (float)segs) * Mathf.PI * 2f;
+                            float cx = Mathf.Cos(ang);
+                            float cy = Mathf.Sin(ang);
+                            GL.Color(rimInner);
+                            GL.Vertex3(0.5f + cx * rIn, 0.5f + cy * rIn, 0f);
+                            GL.Color(rimOuter);
+                            GL.Vertex3(0.5f + cx * rOut, 0.5f + cy * rOut, 0f);
                         }
-
-                        if (SonarSweepProgress >= 0f && SonarSweepProgress <= 1f)
-                        {
-                            float sweepR = Mathf.Lerp(0.04f, 0.68f, SonarSweepProgress);
-                            float bandHalf = 0.024f;
-                            float pulseAlpha = (1f - SonarSweepProgress) * 0.22f;
-                            Color waveCol = SilentMode
-                                ? new Color(0.95f, 0.20f, 0.22f, pulseAlpha)
-                                : new Color(0.10f, 0.92f, 1.00f, pulseAlpha);
-                            Color waveZero = new Color(waveCol.r, waveCol.g, waveCol.b, 0f);
-
-                            const int segs = 36;
-                            GL.Begin(GL.TRIANGLE_STRIP);
-                            for (int i = 0; i <= segs; i++)
-                            {
-                                float ang = (i / (float)segs) * Mathf.PI * 2f;
-                                float cx = Mathf.Cos(ang);
-                                float cy = Mathf.Sin(ang);
-                                GL.Color(waveZero);
-                                GL.Vertex3(0.5f + cx * Mathf.Max(0f, sweepR - bandHalf), 0.5f + cy * Mathf.Max(0f, sweepR - bandHalf), 0f);
-                                GL.Color(waveCol);
-                                GL.Vertex3(0.5f + cx * sweepR, 0.5f + cy * sweepR, 0f);
-                            }
-                            GL.End();
-
-                            GL.Begin(GL.TRIANGLE_STRIP);
-                            for (int i = 0; i <= segs; i++)
-                            {
-                                float ang = (i / (float)segs) * Mathf.PI * 2f;
-                                float cx = Mathf.Cos(ang);
-                                float cy = Mathf.Sin(ang);
-                                GL.Color(waveCol);
-                                GL.Vertex3(0.5f + cx * sweepR, 0.5f + cy * sweepR, 0f);
-                                GL.Color(waveZero);
-                                GL.Vertex3(0.5f + cx * (sweepR + bandHalf), 0.5f + cy * (sweepR + bandHalf), 0f);
-                            }
-                            GL.End();
-                        }
+                        GL.End();
                     }
 
                     GL.PopMatrix();
@@ -436,19 +477,18 @@ namespace AlfaSubMod.Modules
         private DomeLutEntry[] _domeLut;
         private Color32[] _compositePixels;
         private Renderer[] _cachedSubRenderers;
-        private bool[] _cachedRendererStates;
+        private readonly List<Renderer> _captureHidden = new List<Renderer>(1024);
         private bool _pipelineInitialized;
 
-        // AESA Sonar pulse visuals & contacts
+        // AESA Sonar pulse timer & contacts (NEXT-46: uses vanilla Cyclops SonarScreenFX instead of custom cyan sphere!)
         private float _sonarPulseTimer;
-        private GameObject _sonarPulseSphere;
-        private Material _sonarPulseMat;
         private readonly List<AesaSonarContact> _sonarContacts = new List<AesaSonarContact>();
 
         private void Awake()
         {
             _sub = GetComponent<AlfaSubController>();
             _rig = GetComponent<AlfaSubRig>();
+            _upgradeSys = GetComponent<UpgradeConsoleSystem>();
         }
 
         private void Start()
@@ -457,13 +497,27 @@ namespace AlfaSubMod.Modules
             RemapARDomeHemisphereUVs();
             SetupARPanoramicPipeline();
             SetupPilotChairInteraction();
-            SetupSonarPulseVisual();
             EnsurePilotHelmUgui();
             RenderARFrameNow();
         }
 
+        private void ReleasePortalVisibility()
+        {
+            _portalVisibility?.Dispose();
+            _portalVisibility = null;
+            _portalVisibilityChecked = false;
+        }
+
+        private void OnDisable() => ReleasePortalVisibility();
+
         private void OnDestroy()
         {
+            ReleasePortalVisibility();
+            Canvas.willRenderCanvases -= UpdateBowReference;
+            HolsterAndSuppressPlayerTools(false);
+            AlfaExternalCameras.SuppressMainCameraScreenMotionBlur(false);
+            try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
+
             if (_pilotHudCanvasGo != null)
             {
                 Destroy(_pilotHudCanvasGo);
@@ -503,6 +557,31 @@ namespace AlfaSubMod.Modules
                 ARRenderTexture.Release();
                 Destroy(ARRenderTexture);
                 ARRenderTexture = null;
+            }
+
+            if (_arDomeRuntimeMaterial != null)
+            {
+                Destroy(_arDomeRuntimeMaterial);
+                _arDomeRuntimeMaterial = null;
+            }
+            if (_domeMesh != null)
+            {
+                Destroy(_domeMesh);
+                _domeMesh = null;
+            }
+            if (_chairOrigMeshFilter != null && _chairOrigSharedMesh != null)
+            {
+                _chairOrigMeshFilter.sharedMesh = _chairOrigSharedMesh;
+            }
+            if (_chairFixedYokeRuntimeMesh != null)
+            {
+                Destroy(_chairFixedYokeRuntimeMesh);
+                _chairFixedYokeRuntimeMesh = null;
+            }
+            if (_chairSwivelSeatRuntimeMesh != null)
+            {
+                Destroy(_chairSwivelSeatRuntimeMesh);
+                _chairSwivelSeatRuntimeMesh = null;
             }
 
             if (_faceColorReadTex != null) Destroy(_faceColorReadTex);
@@ -556,10 +635,315 @@ namespace AlfaSubMod.Modules
                 SphereCenterLocalY = Mathf.Clamp(_chairBaseLocalPos.y - 0.65f, LowerDeckLocalY + 0.25f, UpperDeckLocalY - 0.20f);
                 PilotChairClearanceAboveHatchMeters = (LowerDeckLocalY - bottomBelowPivot) - LowerAirlockHatchTopLocalY;
 
-                _targetChairY = UpperDeckLocalY;
+                // [NEXT-37] Park chair in AR Dome SphereCenter by default so Upper Deck boarding rises + swivels 180°
+                // and Lower Deck boarding descends smoothly to meet the player!
+                CurrentChairMode = PilotChairDeckMode.SphereCenter;
+                _targetChairY = SphereCenterLocalY;
+                PilotChairPivot.localPosition = new Vector3(_chairBaseLocalPos.x, SphereCenterLocalY, _chairBaseLocalPos.z);
                 _chairBaseCaptured = true;
                 Debug.Log($"[AlfaChair] USER-FIX-25 travel clamped: UpperY={UpperDeckLocalY:F2}m, CenterY={SphereCenterLocalY:F2}m, LowerY={LowerDeckLocalY:F2}m, BottomOffset={bottomBelowPivot:F2}m, HatchClearance={PilotChairClearanceAboveHatchMeters:F2}m");
             }
+
+            if (PilotChairPivot != null && PilotChairSwivelPivot == null)
+            {
+                EnsurePilotChairSwivelSplit();
+            }
+
+            ApplyNoMotionVectorsToBridgeDisplays();
+        }
+
+        /// <summary>
+        /// [NEXT-45] Forces ForceNoMotion on the AR Dome and interior screen/display renderers so TAA / Motion Blur
+        /// never smears display feeds during rapid yaw/pitch maneuvers.
+        /// </summary>
+        private void ApplyNoMotionVectorsToBridgeDisplays()
+        {
+            if (ARDomeMeshRenderer != null)
+            {
+                ARDomeMeshRenderer.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+            }
+            Renderer[] allRends = GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < allRends.Length; i++)
+            {
+                Renderer r = allRends[i];
+                if (r == null) continue;
+                string nm = r.gameObject.name;
+                if (nm.IndexOf("Screen", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    nm.IndexOf("Display", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    nm.IndexOf("Monitor", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    nm.IndexOf("AR_Dome", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    r.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+                }
+            }
+        }
+
+        /// <summary>
+        /// [NEXT-37] Splits Cinema_C02_Pilot_Pod_Chair by connected vertex shells at |X| = 0.50m in PilotChairPivot space:
+        /// - Central seat shells (max |X| <= 0.50m) move onto PilotChairSwivelPivot so the chair swivels 0° <-> 180° smoothly.
+        /// - Lateral yoke & roller-shoe carriage shells (max |X| > 0.50m) stay on PilotChairPivot gripping both guide rails!
+        /// Reuses original sharedMaterials (0.00 Mat/s, zero material clones).
+        /// </summary>
+        private void EnsurePilotChairSwivelSplit()
+        {
+            if (PilotChairPivot == null || PilotChairSwivelPivot != null) return;
+
+            Transform existingSwivel = PilotChairPivot.Find("PilotChairSwivelPivot");
+            if (existingSwivel != null)
+            {
+                PilotChairSwivelPivot = existingSwivel;
+                _chairSwivelPivotLocalOffset = PilotChairSwivelPivot.localPosition;
+                return;
+            }
+
+            MeshFilter targetMf = null;
+            MeshRenderer targetMr = null;
+            MeshFilter[] mfs = PilotChairPivot.GetComponentsInChildren<MeshFilter>(true);
+            for (int i = 0; i < mfs.Length; i++)
+            {
+                MeshFilter cand = mfs[i];
+                if (cand == null || cand.sharedMesh == null) continue;
+                if (cand.gameObject.name.IndexOf("Pilot_Pod_Chair", StringComparison.OrdinalIgnoreCase) >= 0 || targetMf == null)
+                {
+                    targetMf = cand;
+                    targetMr = cand.GetComponent<MeshRenderer>();
+                    if (cand.gameObject.name.IndexOf("Pilot_Pod_Chair", StringComparison.OrdinalIgnoreCase) >= 0)
+                        break;
+                }
+            }
+
+            GameObject swivelGo = new GameObject("PilotChairSwivelPivot");
+            swivelGo.transform.SetParent(PilotChairPivot, false);
+            PilotChairSwivelPivot = swivelGo.transform;
+
+            if (targetMf == null || targetMr == null || targetMf.sharedMesh == null || !targetMf.sharedMesh.isReadable)
+            {
+                _chairSwivelPivotLocalOffset = new Vector3(0f, 0f, 0.04f);
+                PilotChairSwivelPivot.localPosition = _chairSwivelPivotLocalOffset;
+                PilotChairSwivelPivot.localRotation = Quaternion.identity;
+                return;
+            }
+
+            Mesh src = targetMf.sharedMesh;
+            Vector3[] verts = src.vertices;
+            int vCount = verts != null ? verts.Length : 0;
+            if (vCount < 12)
+            {
+                _chairSwivelPivotLocalOffset = new Vector3(0f, 0f, 0.04f);
+                PilotChairSwivelPivot.localPosition = _chairSwivelPivotLocalOffset;
+                PilotChairSwivelPivot.localRotation = Quaternion.identity;
+                return;
+            }
+
+            Transform meshTf = targetMf.transform;
+            Vector3[] pivotSpaceVerts = new Vector3[vCount];
+            for (int i = 0; i < vCount; i++)
+            {
+                pivotSpaceVerts[i] = PilotChairPivot.InverseTransformPoint(meshTf.TransformPoint(verts[i]));
+            }
+
+            // Union-Find over welded 3D positions + triangle connectivity
+            int[] ufParent = new int[vCount];
+            for (int i = 0; i < vCount; i++) ufParent[i] = i;
+
+            int FindRoot(int x)
+            {
+                while (ufParent[x] != x)
+                {
+                    ufParent[x] = ufParent[ufParent[x]];
+                    x = ufParent[x];
+                }
+                return x;
+            }
+
+            void UnionNodes(int a, int b)
+            {
+                int ra = FindRoot(a);
+                int rb = FindRoot(b);
+                if (ra != rb) ufParent[rb] = ra;
+            }
+
+            Dictionary<long, int> spatialWeld = new Dictionary<long, int>(vCount);
+            for (int i = 0; i < vCount; i++)
+            {
+                Vector3 pv = pivotSpaceVerts[i];
+                long qx = (long)Mathf.RoundToInt(pv.x * 2000f) & 0x1FFFFFL;
+                long qy = (long)Mathf.RoundToInt(pv.y * 2000f) & 0x1FFFFFL;
+                long qz = (long)Mathf.RoundToInt(pv.z * 2000f) & 0x1FFFFFL;
+                long key = (qx << 42) | (qy << 21) | qz;
+                if (spatialWeld.TryGetValue(key, out int prevIdx))
+                    UnionNodes(prevIdx, i);
+                else
+                    spatialWeld[key] = i;
+            }
+
+            int subMeshCount = Mathf.Max(1, src.subMeshCount);
+            int[][] origTrisPerSub = new int[subMeshCount][];
+            for (int s = 0; s < subMeshCount; s++)
+            {
+                int[] tris = src.GetTriangles(s);
+                origTrisPerSub[s] = tris;
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    UnionNodes(tris[t], tris[t + 1]);
+                    UnionNodes(tris[t + 1], tris[t + 2]);
+                }
+            }
+
+            float[] shellMaxAbsX = new float[vCount];
+            for (int i = 0; i < vCount; i++)
+            {
+                int r = FindRoot(i);
+                float ax = Mathf.Abs(pivotSpaceVerts[i].x);
+                if (ax > shellMaxAbsX[r]) shellMaxAbsX[r] = ax;
+            }
+
+            const float seatSplitAbsX = 0.50f;
+            float seatMinZ = float.MaxValue;
+            float seatMaxZ = float.MinValue;
+            int seatVertHits = 0;
+            for (int i = 0; i < vCount; i++)
+            {
+                if (shellMaxAbsX[FindRoot(i)] <= seatSplitAbsX)
+                {
+                    float pz = pivotSpaceVerts[i].z;
+                    if (pz < seatMinZ) seatMinZ = pz;
+                    if (pz > seatMaxZ) seatMaxZ = pz;
+                    seatVertHits++;
+                }
+            }
+
+            if (seatVertHits < 12 || seatVertHits >= vCount)
+            {
+                _chairSwivelPivotLocalOffset = new Vector3(0f, 0f, 0.04f);
+                PilotChairSwivelPivot.localPosition = _chairSwivelPivotLocalOffset;
+                PilotChairSwivelPivot.localRotation = Quaternion.identity;
+                return;
+            }
+
+            float seatCenterZ = Mathf.Clamp((seatMinZ + seatMaxZ) * 0.5f, -0.30f, 0.35f);
+            _chairSwivelPivotLocalOffset = new Vector3(0f, 0f, seatCenterZ);
+            PilotChairSwivelPivot.localPosition = _chairSwivelPivotLocalOffset;
+            PilotChairSwivelPivot.localRotation = Quaternion.identity;
+
+            List<int>[] yokeTris = new List<int>[subMeshCount];
+            List<int>[] seatTris = new List<int>[subMeshCount];
+            int totalYokeTris = 0;
+            int totalSeatTris = 0;
+
+            for (int s = 0; s < subMeshCount; s++)
+            {
+                int[] tris = origTrisPerSub[s];
+                yokeTris[s] = new List<int>(tris.Length);
+                seatTris[s] = new List<int>(tris.Length);
+                for (int t = 0; t + 2 < tris.Length; t += 3)
+                {
+                    int i0 = tris[t];
+                    int i1 = tris[t + 1];
+                    int i2 = tris[t + 2];
+                    if (shellMaxAbsX[FindRoot(i0)] <= seatSplitAbsX)
+                    {
+                        seatTris[s].Add(i0);
+                        seatTris[s].Add(i1);
+                        seatTris[s].Add(i2);
+                        totalSeatTris += 3;
+                    }
+                    else
+                    {
+                        yokeTris[s].Add(i0);
+                        yokeTris[s].Add(i1);
+                        yokeTris[s].Add(i2);
+                        totalYokeTris += 3;
+                    }
+                }
+            }
+
+            if (totalSeatTris == 0 || totalYokeTris == 0)
+            {
+                return;
+            }
+
+            Vector3[] srcNormals = src.normals;
+            Vector4[] srcTangents = src.tangents;
+            Vector2[] srcUv = src.uv;
+            Vector2[] srcUv2 = src.uv2;
+            Color32[] srcColors = src.colors32;
+
+            // 1. Fixed rail carriage yoke mesh on original MeshFilter
+            _chairOrigMeshFilter = targetMf;
+            _chairOrigSharedMesh = src;
+            _chairFixedYokeRuntimeMesh = new Mesh { name = src.name + "_RailYokeFixed" };
+            if (vCount > 65535) _chairFixedYokeRuntimeMesh.indexFormat = IndexFormat.UInt32;
+            _chairFixedYokeRuntimeMesh.vertices = verts;
+            if (srcNormals != null && srcNormals.Length == vCount) _chairFixedYokeRuntimeMesh.normals = srcNormals;
+            if (srcTangents != null && srcTangents.Length == vCount) _chairFixedYokeRuntimeMesh.tangents = srcTangents;
+            if (srcUv != null && srcUv.Length == vCount) _chairFixedYokeRuntimeMesh.uv = srcUv;
+            if (srcUv2 != null && srcUv2.Length == vCount) _chairFixedYokeRuntimeMesh.uv2 = srcUv2;
+            if (srcColors != null && srcColors.Length == vCount) _chairFixedYokeRuntimeMesh.colors32 = srcColors;
+            _chairFixedYokeRuntimeMesh.subMeshCount = subMeshCount;
+            for (int s = 0; s < subMeshCount; s++)
+            {
+                _chairFixedYokeRuntimeMesh.SetTriangles(yokeTris[s], s, false);
+            }
+            _chairFixedYokeRuntimeMesh.RecalculateBounds();
+            targetMf.sharedMesh = _chairFixedYokeRuntimeMesh;
+
+            // 2. Swiveling central seat mesh on PilotChairSwivelPivot (transformed into swivel-pivot local space)
+            Vector3[] swivelVerts = new Vector3[vCount];
+            for (int i = 0; i < vCount; i++)
+            {
+                swivelVerts[i] = pivotSpaceVerts[i] - _chairSwivelPivotLocalOffset;
+            }
+
+            Vector3[] swivelNormals = null;
+            if (srcNormals != null && srcNormals.Length == vCount)
+            {
+                swivelNormals = new Vector3[vCount];
+                for (int i = 0; i < vCount; i++)
+                {
+                    swivelNormals[i] = PilotChairPivot.InverseTransformDirection(meshTf.TransformDirection(srcNormals[i]));
+                }
+            }
+
+            Vector4[] swivelTangents = null;
+            if (srcTangents != null && srcTangents.Length == vCount)
+            {
+                swivelTangents = new Vector4[vCount];
+                for (int i = 0; i < vCount; i++)
+                {
+                    Vector4 tg = srcTangents[i];
+                    Vector3 td = PilotChairPivot.InverseTransformDirection(meshTf.TransformDirection(new Vector3(tg.x, tg.y, tg.z)));
+                    swivelTangents[i] = new Vector4(td.x, td.y, td.z, tg.w);
+                }
+            }
+
+            _chairSwivelSeatRuntimeMesh = new Mesh { name = src.name + "_SwivelSeat" };
+            if (vCount > 65535) _chairSwivelSeatRuntimeMesh.indexFormat = IndexFormat.UInt32;
+            _chairSwivelSeatRuntimeMesh.vertices = swivelVerts;
+            if (swivelNormals != null) _chairSwivelSeatRuntimeMesh.normals = swivelNormals;
+            if (swivelTangents != null) _chairSwivelSeatRuntimeMesh.tangents = swivelTangents;
+            if (srcUv != null && srcUv.Length == vCount) _chairSwivelSeatRuntimeMesh.uv = srcUv;
+            if (srcUv2 != null && srcUv2.Length == vCount) _chairSwivelSeatRuntimeMesh.uv2 = srcUv2;
+            if (srcColors != null && srcColors.Length == vCount) _chairSwivelSeatRuntimeMesh.colors32 = srcColors;
+            _chairSwivelSeatRuntimeMesh.subMeshCount = subMeshCount;
+            for (int s = 0; s < subMeshCount; s++)
+            {
+                _chairSwivelSeatRuntimeMesh.SetTriangles(seatTris[s], s, false);
+            }
+            _chairSwivelSeatRuntimeMesh.RecalculateBounds();
+
+            GameObject seatMeshGo = new GameObject("PilotChair_SwivelSeatMesh");
+            seatMeshGo.transform.SetParent(PilotChairSwivelPivot, false);
+            seatMeshGo.layer = targetMf.gameObject.layer;
+            MeshFilter seatMf = seatMeshGo.AddComponent<MeshFilter>();
+            seatMf.sharedMesh = _chairSwivelSeatRuntimeMesh;
+            MeshRenderer seatMr = seatMeshGo.AddComponent<MeshRenderer>();
+            seatMr.sharedMaterials = targetMr.sharedMaterials;
+            seatMr.shadowCastingMode = targetMr.shadowCastingMode;
+            seatMr.receiveShadows = targetMr.receiveShadows;
+            seatMr.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+            targetMr.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
+            AlfaVanillaReuseLibrary.RebindToSubSkyApplier(seatMeshGo, transform);
         }
 
         private float MeasureChairBottomBelowPivot(Transform chairPivot)
@@ -619,7 +1003,9 @@ namespace AlfaSubMod.Modules
             Transform domeTf = ARDomeMeshRenderer.transform;
 
             // Convert vertices to submarine local space (+Z = Bow, +X = Starboard, +Y = Up)
+            // [NEXT-39] Clamp rear rim to Z_u >= 21.68f so _baseDomeVerts & _domeMesh never protrude aft of the dark titanium collar!
             Vector3[] subLocalVerts = new Vector3[verts.Length];
+            bool trimmedRearRim = false;
             float minX = float.MaxValue, maxX = float.MinValue;
             float minY = float.MaxValue, maxY = float.MinValue;
             float minZ = float.MaxValue, maxZ = float.MinValue;
@@ -628,6 +1014,12 @@ namespace AlfaSubMod.Modules
             {
                 Vector3 wp = domeTf.TransformPoint(verts[i]);
                 Vector3 lp = transform.InverseTransformPoint(wp);
+                if (lp.z < 21.68f)
+                {
+                    lp.z = 21.68f;
+                    verts[i] = domeTf.InverseTransformPoint(transform.TransformPoint(lp));
+                    trimmedRearRim = true;
+                }
                 subLocalVerts[i] = lp;
                 if (lp.x < minX) minX = lp.x;
                 if (lp.x > maxX) maxX = lp.x;
@@ -635,6 +1027,11 @@ namespace AlfaSubMod.Modules
                 if (lp.y > maxY) maxY = lp.y;
                 if (lp.z < minZ) minZ = lp.z;
                 if (lp.z > maxZ) maxZ = lp.z;
+            }
+            if (trimmedRearRim)
+            {
+                mesh.vertices = verts;
+                mesh.RecalculateBounds();
             }
 
             // Rear equatorial sphere center of the forward-bulging AR hemisphere
@@ -676,6 +1073,7 @@ namespace AlfaSubMod.Modules
 
             _domeMesh = mesh;
             _baseDomeVerts = verts;
+            _portalPerspectiveUvsValid = false;
             _azimuthalDomeUVs = uvs;
             _viewportDomeUVs = new Vector2[verts.Length];
         }
@@ -958,9 +1356,10 @@ namespace AlfaSubMod.Modules
             if (_arDomeRuntimeMaterial.HasProperty("_MainTex")) _arDomeRuntimeMaterial.SetTexture("_MainTex", _arCompositeTexture);
 
             UpdateARDomeShaderTint();
-            ARDomeMeshRenderer.material = _arDomeRuntimeMaterial;
+            ARDomeMeshRenderer.sharedMaterial = _arDomeRuntimeMaterial;
             ARDomeMeshRenderer.shadowCastingMode = ShadowCastingMode.Off;
             ARDomeMeshRenderer.receiveShadows = false;
+            ARDomeMeshRenderer.motionVectorGenerationMode = MotionVectorGenerationMode.ForceNoMotion;
             IsARDomeActive = true;
         }
 
@@ -1003,7 +1402,6 @@ namespace AlfaSubMod.Modules
             {
                 _portalTintEffect.TintColor = (!powered || _silentRunningTint) ? tint : Color.white;
                 _portalTintEffect.EdgeVignetteAlpha = powered ? 0.24f : 0.45f;
-                _portalTintEffect.SonarSweepProgress = IsSonarPulseActive ? SonarPulseProgress : -1f;
                 _portalTintEffect.SilentMode = _silentRunningTint;
                 _portalTintEffect.enabled = true;
             }
@@ -1036,18 +1434,62 @@ namespace AlfaSubMod.Modules
             AlfaPilotChairHandTarget ht = targetObj.GetComponent<AlfaPilotChairHandTarget>()
                                           ?? targetObj.AddComponent<AlfaPilotChairHandTarget>();
             ht.Cockpit = this;
+            ht.IsRecallOnlyButton = false;
+            ht.PreferredDeck = PilotChairDeckMode.SphereCenter;
 
             BoxCollider col = targetObj.GetComponent<BoxCollider>() ?? targetObj.AddComponent<BoxCollider>();
             col.isTrigger = false;
             col.size = new Vector3(1.8f, 2.2f, 1.8f);
             col.center = new Vector3(0f, 0.6f, 0f);
-            col.enabled = !IsPlayerSeated;
+            col.enabled = !IsPlayerSeated && !_seatEnterInProgress;
             _pilotChairUseableCollider = col;
             // P1-05 (#543): Immediately ignore collision with Player colliders on active Useable target
             AlfaVanillaReuseLibrary.ConfigureUseableInteractable(targetObj, col);
 
+            // Stationary Upper Bridge Gangway call/board target so crew can summon & board smoothly even when chair is at LowerDeck!
+            Transform existingUpperCall = transform.Find("Interact_CallPilotChair");
+            GameObject upperCallObj = existingUpperCall != null ? existingUpperCall.gameObject : new GameObject("Interact_CallPilotChair");
+            upperCallObj.transform.SetParent(transform, false);
+            upperCallObj.transform.localPosition = new Vector3(-0.64f, 0.92f, 21.62f);
+            upperCallObj.transform.localRotation = Quaternion.identity;
+            upperCallObj.layer = LayerID.Useable;
+
+            AlfaPilotChairHandTarget upperHt = upperCallObj.GetComponent<AlfaPilotChairHandTarget>()
+                                               ?? upperCallObj.AddComponent<AlfaPilotChairHandTarget>();
+            upperHt.Cockpit = this;
+            upperHt.IsRecallOnlyButton = true;
+            upperHt.PreferredDeck = PilotChairDeckMode.UpperDeck;
+
+            _upperBoardUseableCollider = upperCallObj.GetComponent<BoxCollider>() ?? upperCallObj.AddComponent<BoxCollider>();
+            _upperBoardUseableCollider.isTrigger = false;
+            _upperBoardUseableCollider.size = new Vector3(0.45f, 0.55f, 0.45f);
+            _upperBoardUseableCollider.center = Vector3.zero;
+            _upperBoardUseableCollider.enabled = !IsPlayerSeated && !_seatEnterInProgress;
+            AlfaVanillaReuseLibrary.ConfigureUseableInteractable(upperCallObj, _upperBoardUseableCollider);
+
+            // Stationary Lower AR Dome Deck boarding target (cleanly above -2.22m airlock hatch) so crew on Lower Deck can always click to summon & board!
+            Transform existingLowerBoard = transform.Find("Interact_BoardPilotChair_Lower");
+            GameObject lowerBoardObj = existingLowerBoard != null ? existingLowerBoard.gameObject : new GameObject("Interact_BoardPilotChair_Lower");
+            lowerBoardObj.transform.SetParent(transform, false);
+            lowerBoardObj.transform.localPosition = new Vector3(0f, -1.05f, 22.65f);
+            lowerBoardObj.transform.localRotation = Quaternion.identity;
+            lowerBoardObj.layer = LayerID.Useable;
+
+            AlfaPilotChairHandTarget lowerHt = lowerBoardObj.GetComponent<AlfaPilotChairHandTarget>()
+                                               ?? lowerBoardObj.AddComponent<AlfaPilotChairHandTarget>();
+            lowerHt.Cockpit = this;
+            lowerHt.IsRecallOnlyButton = false;
+            lowerHt.PreferredDeck = PilotChairDeckMode.LowerDeck;
+
+            _lowerBoardUseableCollider = lowerBoardObj.GetComponent<BoxCollider>() ?? lowerBoardObj.AddComponent<BoxCollider>();
+            _lowerBoardUseableCollider.isTrigger = false;
+            _lowerBoardUseableCollider.size = new Vector3(1.40f, 1.35f, 1.15f);
+            _lowerBoardUseableCollider.center = Vector3.zero;
+            _lowerBoardUseableCollider.enabled = !IsPlayerSeated && !_seatEnterInProgress;
+            AlfaVanillaReuseLibrary.ConfigureUseableInteractable(lowerBoardObj, _lowerBoardUseableCollider);
+
             // P0-BOARD-05: Solid physical Layer 0 collider moving dynamically with C-02 Pilot Pod Chair
-            // (disabled ONLY while player is seated so standing players can't ghost through the pilot chair!)
+            // (disabled ONLY while player is seated or boarding/exiting so standing players can't ghost through the pilot chair!)
             Transform existingSolid = PilotChairPivot.Find("PilotChair_SolidBody");
             GameObject solidObj = existingSolid != null ? existingSolid.gameObject : new GameObject("PilotChair_SolidBody");
             solidObj.transform.SetParent(PilotChairPivot, false);
@@ -1059,10 +1501,10 @@ namespace AlfaSubMod.Modules
             _pilotChairSolidCollider.isTrigger = false;
             _pilotChairSolidCollider.size = new Vector3(1.06f, 1.32f, 1.12f);
             _pilotChairSolidCollider.center = new Vector3(0f, 0.66f, 0f);
-            _pilotChairSolidCollider.enabled = !IsPlayerSeated;
+            _pilotChairSolidCollider.enabled = !IsPlayerSeated && !_seatEnterInProgress && !_seatExitInProgress;
 
             // [A2-01 / B2-08] Bridge Gangway Safety Gate: blocks crew from falling 2.5m off the forward bridge catwalk
-            // whenever the Elevating Pilot Chair is parked down on the Lower Deck!
+            // whenever the Elevating Pilot Chair is parked down below Upper Deck!
             Transform existingGate = transform.Find("Solid_BridgeGangwaySafetyGate");
             GameObject gateObj = existingGate != null ? existingGate.gameObject : new GameObject("Solid_BridgeGangwaySafetyGate");
             gateObj.transform.SetParent(transform, false);
@@ -1074,35 +1516,7 @@ namespace AlfaSubMod.Modules
             _gangwaySafetyGateCollider.isTrigger = false;
             _gangwaySafetyGateCollider.center = Vector3.zero;
             _gangwaySafetyGateCollider.size = new Vector3(1.32f, 0.92f, 0.08f);
-            _gangwaySafetyGateCollider.enabled = !IsPlayerSeated &&
-                                                 !_seatEnterInProgress &&
-                                                 PilotChairPivot.localPosition.y < (UpperDeckLocalY - 0.12f);
-        }
-
-        private void SetupSonarPulseVisual()
-        {
-            if (_sonarPulseSphere != null) return;
-
-            _sonarPulseSphere = GameObject.CreatePrimitive(PrimitiveType.Sphere);
-            _sonarPulseSphere.name = "Alfa_AESA_SonarPulse_Wave";
-            _sonarPulseSphere.transform.SetParent(transform, false);
-            _sonarPulseSphere.transform.localPosition = new Vector3(0f, 0f, 34.0f);
-            _sonarPulseSphere.transform.localScale = Vector3.one * 2f;
-
-            Collider col = _sonarPulseSphere.GetComponent<Collider>();
-            if (col != null) Destroy(col);
-
-            Renderer r = _sonarPulseSphere.GetComponent<Renderer>();
-            if (r != null)
-            {
-                _sonarPulseMat = AlfaSubController.CreateSafeMeshMaterial(
-                    "Alfa_AESA_SonarWave_Mat", new Color(0.05f, 0.92f, 1.0f, 0.045f), true, 0f);
-                r.sharedMaterial = _sonarPulseMat;
-                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
-                r.receiveShadows = false;
-            }
-
-            _sonarPulseSphere.SetActive(false);
+            SyncGangwaySafetyGateState();
         }
 
         private void Update()
@@ -1110,8 +1524,18 @@ namespace AlfaSubMod.Modules
             float dt = Time.deltaTime;
             if (dt <= 0f) return;
 
+            if (IsPlayerSeated || _seatEnterInProgress || _seatExitInProgress)
+            {
+                HolsterAndSuppressPlayerTools(true);
+            }
+            else if (_toolsSuppressedByPilot)
+            {
+                HolsterAndSuppressPlayerTools(false);
+            }
+
             UpdateElevatingPilotChair(dt);
             UpdateSonarPulse(dt);
+            UpdateShipboardAutoRepair(dt);
 
             if (!_isShowingLivePortalFeed && _pipelineInitialized && _hasRenderedARComposite)
             {
@@ -1136,21 +1560,29 @@ namespace AlfaSubMod.Modules
                 KeepPlayerLockedInPilotSeat();
                 UpdateTorpedoAcousticLock(dt, viewingExtCam);
 
+                if (!viewingExtCam && !_seatEnterInProgress && !_seatExitInProgress)
+                {
+                    HandlePilotNumberedSystemHotkeys();
+                }
+
                 if (!viewingExtCam && CanTogglePilotSeatNow)
                 {
-                    bool exitPressed = Input.GetKeyDown(KeyCode.E) ||
-                                       Input.GetKeyDown(KeyCode.Escape) ||
-                                       Input.GetMouseButtonDown(1);
+                    // [NEXT-41] [E] is strictly Lateral Right Strafe while piloting — NEVER bind E or RightHand to seat exit!
+                    bool eHeldOrPressed = Input.GetKey(KeyCode.E) || Input.GetKeyDown(KeyCode.E);
+                    bool exitPressed = Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1);
                     try
                     {
-                        exitPressed |= GameInput.GetButtonDown(GameInput.Button.Exit);
-                        exitPressed |= GameInput.GetButtonDown(GameInput.Button.RightHand);
+                        if (!eHeldOrPressed)
+                        {
+                            exitPressed |= GameInput.GetButtonDown(GameInput.Button.Exit);
+                        }
                     }
                     catch { }
 
                     if (exitPressed)
                     {
-                        RequestExitPilotSeat(PilotChairDeckMode.UpperDeck);
+                        bool exitToUpper = Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift);
+                        RequestExitPilotSeat(exitToUpper ? PilotChairDeckMode.UpperDeck : PilotChairDeckMode.LowerDeck);
                     }
                 }
             }
@@ -1168,10 +1600,17 @@ namespace AlfaSubMod.Modules
         {
             UpdatePilotHelmUgui();
 
+            bool playerInside = _sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside;
+            bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
+            AlfaExternalCameras.SuppressMainCameraScreenMotionBlur(IsPlayerSeated || playerInside || viewingExtCam);
+            if (_portalVisibilityChecked && (viewingExtCam || (!IsPlayerSeated &&
+                (!playerInside || _sub.InteriorController.PlayerLocalPosition.z <= 6.0f))))
+                ReleasePortalVisibility();
+
             if (IsPlayerSeated)
             {
                 KeepPlayerLockedInPilotSeat();
-                if (_pipelineInitialized && (_sub == null || _sub.ExternalCameras == null || !_sub.ExternalCameras.IsViewingCamera))
+                if (_pipelineInitialized && !viewingExtCam && CanSeeDome(false))
                 {
                     RenderLiveOceanPortalFrame();
                 }
@@ -1179,11 +1618,232 @@ namespace AlfaSubMod.Modules
             }
 
             if (!_pipelineInitialized) return;
-            if (_sub == null || _sub.InteriorController == null || !_sub.InteriorController.IsPlayerInside) return;
+            if (!playerInside) return;
             if (_sub.InteriorController.PlayerLocalPosition.z <= 6.0f) return;
-            if (_sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera) return;
+            if (viewingExtCam || !CanSeeDome(true)) return;
 
             RenderLiveOceanPortalFrame();
+        }
+
+        /// <summary>
+        /// [NEXT-01] Immediately holsters and extinguishes any handheld tool (Flashlight, Welder, Builder, Scanner, etc.)
+        /// on seat entry and suppresses QuickSlots hotkeys/scroll while piloting so [1]~[9] & scroll exclusively drive the submarine.
+        /// </summary>
+        private void HolsterAndSuppressPlayerTools(bool suppress)
+        {
+            if (suppress)
+            {
+                try
+                {
+                    if (Builder.isPlacing)
+                    {
+                        Builder.End();
+                    }
+                }
+                catch { }
+
+                try
+                {
+                    Inventory inv = Inventory.main;
+                    QuickSlots qs = inv != null ? inv.quickSlots : null;
+                    if (qs != null)
+                    {
+                        qs.SetIgnoreHotkeyInput(true);
+                        qs.SetIgnoreScrollInput(true);
+                        bool holdingAnything = inv.GetHeld() != null ||
+                                               inv.GetHeldObject() != null ||
+                                               qs.heldItem != null ||
+                                               qs.activeSlot >= 0;
+                        if (holdingAnything)
+                        {
+                            qs.DeselectImmediate();
+                        }
+                    }
+                }
+                catch { }
+
+                _toolsSuppressedByPilot = true;
+            }
+            else if (_toolsSuppressedByPilot)
+            {
+                _toolsSuppressedByPilot = false;
+                try
+                {
+                    QuickSlots qs = Inventory.main != null ? Inventory.main.quickSlots : null;
+                    if (qs != null)
+                    {
+                        qs.SetIgnoreHotkeyInput(false);
+                        qs.SetIgnoreScrollInput(false);
+                    }
+                }
+                catch { }
+            }
+        }
+
+        /// <summary>
+        /// [NEXT-44] Shipboard Damage-Control Auto-Repair ([5] toggle): repairs submarine hull integrity & seals breaches
+        /// while consuming modest reactor energy only when actual damage exists (2x speed if Repair Module is installed).
+        /// </summary>
+        private void UpdateShipboardAutoRepair(float dt)
+        {
+            if (!IsAutoRepairActive || _sub == null || !_sub.HasPower) return;
+            AlfaDamageFireSystem dmg = _sub.DamageFireSystem;
+            if (dmg == null) return;
+
+            bool needsHullRepair = dmg.HealthPercent < 0.999f;
+            int breaches = dmg.ActiveBreachCount;
+            if (!needsHullRepair && breaches <= 0) return;
+
+            if (_upgradeSys == null) _upgradeSys = GetComponent<UpgradeConsoleSystem>();
+            float rateMult = (_upgradeSys != null && _upgradeSys.HasDockingBayRepair) ? 2.0f : 1.0f;
+            float energyCost = 4.5f * dt;
+            if (_sub.CurrentEnergy < energyCost) return;
+
+            _sub.ConsumeEnergy(energyCost);
+            if (needsHullRepair)
+            {
+                dmg.RepairHull(42f * rateMult * dt);
+            }
+
+            if (breaches > 0)
+            {
+                _autoRepairTickTimer += dt * rateMult;
+                if (_autoRepairTickTimer >= 3.0f)
+                {
+                    _autoRepairTickTimer = 0f;
+                    for (int i = 0; i < dmg.BreachPoints.Count; i++)
+                    {
+                        AlfaHullBreachPoint bp = dmg.BreachPoints[i];
+                        if (bp != null && bp.IsBreached)
+                        {
+                            bp.SetBreached(false);
+                            dmg.RepairHull(120f);
+                            break;
+                        }
+                    }
+                }
+            }
+            else
+            {
+                _autoRepairTickTimer = 0f;
+            }
+        }
+
+        public void ToggleAutoRepair(bool notify = true)
+        {
+            IsAutoRepairActive = !IsAutoRepairActive;
+            _autoRepairTickTimer = 0f;
+            if (notify)
+            {
+                AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                ErrorMessage.AddMessage(IsAutoRepairActive
+                    ? AlfaLoc.Pick("Auto-Repair System: ONLINE", "全舰自动修理系统：已开启", "Авторемонт включён.")
+                    : AlfaLoc.Pick("Auto-Repair System: STANDBY", "全舰自动修理系统：待命", "Авторемонт в режиме ожидания."));
+            }
+        }
+
+        /// <summary>
+        /// [NEXT-44] Handles [1]~[9] Left HUD quick-action hotkeys while seated in the AR Dome Cockpit:
+        /// [1-3] Speed Gears • [4] Fire Suppression • [5] Auto-Repair • [6] Shield • [7] Sonar • [8] Decoy • [9] MHD Boost.
+        /// </summary>
+        private void HandlePilotNumberedSystemHotkeys()
+        {
+            if (_sub == null || AlfaSubController.IsAnyTextInputFocused()) return;
+            bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+            if (altHeld) return;
+
+            if (_upgradeSys == null) _upgradeSys = GetComponent<UpgradeConsoleSystem>();
+            if (_decoySys == null) _decoySys = GetComponent<DecoyLauncherSystem>();
+
+            // [1] Ahead Slow, [2] Ahead Standard, [3] Ahead Flank
+            // Note: AlfaSubController.HandlePilotHotkeys() already calls SetSpeedMode on Alpha1..3 when IsPiloting;
+            // here Alpha1..3 only auto-starts the engine if off, while Keypad1..3 (or !IsPiloting) calls SetSpeedMode directly!
+            if (Input.GetKeyDown(KeyCode.Alpha1) || Input.GetKeyDown(KeyCode.Keypad1))
+            {
+                if (_sub.HasPower && !_sub.EngineRunning) _sub.SetEngineRunning(true, playVoice: true);
+                if (Input.GetKeyDown(KeyCode.Keypad1) || !_sub.IsPiloting)
+                    _sub.SetSpeedMode(AlfaSpeedMode.AheadSlow);
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha2) || Input.GetKeyDown(KeyCode.Keypad2))
+            {
+                if (_sub.HasPower && !_sub.EngineRunning) _sub.SetEngineRunning(true, playVoice: true);
+                if (Input.GetKeyDown(KeyCode.Keypad2) || !_sub.IsPiloting)
+                    _sub.SetSpeedMode(AlfaSpeedMode.AheadStandard);
+            }
+            else if (Input.GetKeyDown(KeyCode.Alpha3) || Input.GetKeyDown(KeyCode.Keypad3))
+            {
+                if (_sub.HasPower && !_sub.EngineRunning) _sub.SetEngineRunning(true, playVoice: true);
+                if (Input.GetKeyDown(KeyCode.Keypad3) || !_sub.IsPiloting)
+                    _sub.SetSpeedMode(AlfaSpeedMode.AheadFlank);
+            }
+            // [4] Fire Suppression
+            else if (Input.GetKeyDown(KeyCode.Alpha4) || Input.GetKeyDown(KeyCode.Keypad4))
+            {
+                AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                if (_upgradeSys != null && _upgradeSys.HasFireSuppression)
+                {
+                    if (!_upgradeSys.TriggerFireSuppression())
+                    {
+                        ErrorMessage.AddMessage(AlfaLoc.Pick(
+                            "Fire Suppression System cooling down.",
+                            "全舰自动灭火系统冷却中。", "Система пожаротушения перезаряжается."));
+                    }
+                }
+                else
+                {
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        "Fire Suppression Upgrade Module not installed.",
+                        "未安装 全舰自动灭火升级模块。", "Модуль пожаротушения не установлен."));
+                }
+            }
+            // [5] Auto-Repair Toggle
+            else if (Input.GetKeyDown(KeyCode.Alpha5) || Input.GetKeyDown(KeyCode.Keypad5))
+            {
+                ToggleAutoRepair(notify: true);
+            }
+            // [6] Energy Shield Toggle
+            else if (Input.GetKeyDown(KeyCode.Alpha6) || Input.GetKeyDown(KeyCode.Keypad6))
+            {
+                AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                if (_upgradeSys != null && _upgradeSys.HasShieldModule)
+                {
+                    _sub.ToggleShield();
+                }
+                else
+                {
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        "Hex Energy Shield Generator Module not installed.",
+                        "未安装 六角能量护盾发生器模块。", "Модуль энергетического щита не установлен."));
+                }
+            }
+            // [7] Cyclops Terrain Sonar Ping
+            else if (Input.GetKeyDown(KeyCode.Alpha7) || Input.GetKeyDown(KeyCode.Keypad7))
+            {
+                TriggerAesaSonarPulse();
+            }
+            // [8] Launch Creature Decoy
+            else if (Input.GetKeyDown(KeyCode.Alpha8) || Input.GetKeyDown(KeyCode.Keypad8))
+            {
+                AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                if (_decoySys != null && _decoySys.LoadedDecoyCount > 0)
+                {
+                    if (_decoySys.LaunchDecoy())
+                    {
+                        _sub.PlayVoiceAlert(AlfaVoiceAlert.DecoyDeployed, true);
+                    }
+                }
+                else
+                {
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        "Creature Decoy tube is empty.",
+                        "声学诱饵发射管为空。", "Аппарат для приманок пуст."));
+                }
+            }
+            // [9] MHD Supercavitation Overdrive Boost
+            else if (Input.GetKeyDown(KeyCode.Alpha9) || Input.GetKeyDown(KeyCode.Keypad9))
+            {
+                _sub.PumpJetController?.TriggerSupercavitationBoost();
+            }
         }
 
         public void StartSmoothChairElevation(float targetY, float duration = 1.30f)
@@ -1215,11 +1875,47 @@ namespace AlfaSubMod.Modules
             SyncGangwaySafetyGateState();
         }
 
+        private void StartSmoothChairSwivel(float targetYawDeg, float duration = 0.40f)
+        {
+            if (PilotChairSwivelPivot == null) BindBridgeReferences();
+            if (duration <= 0.001f || Mathf.Abs(Mathf.DeltaAngle(_currentChairSwivelDeg, targetYawDeg)) <= 0.1f)
+            {
+                _chairSwivelAnimActive = false;
+                _currentChairSwivelDeg = targetYawDeg;
+                if (PilotChairSwivelPivot != null)
+                {
+                    PilotChairSwivelPivot.localRotation = Quaternion.Euler(0f, _currentChairSwivelDeg, 0f);
+                }
+                return;
+            }
+
+            _chairSwivelAnimStartDeg = _currentChairSwivelDeg;
+            _chairSwivelAnimTargetDeg = targetYawDeg;
+            _chairSwivelAnimElapsed = 0f;
+            _chairSwivelAnimDuration = duration;
+            _chairSwivelAnimActive = true;
+        }
+
+        private Vector3 GetSeatSubLocalAnchor(float chairPivotLocalY, float swivelYawDeg)
+        {
+            Vector3 pivotOrigin = new Vector3(_chairBaseLocalPos.x, chairPivotLocalY, _chairBaseLocalPos.z) + _chairSwivelPivotLocalOffset;
+            Vector3 cushionOffsetFromSwivel = new Vector3(0f, 0.82f, 0.34f - _chairSwivelPivotLocalOffset.z);
+            return pivotOrigin + (Quaternion.Euler(0f, swivelYawDeg, 0f) * cushionOffsetFromSwivel);
+        }
+
+        private Vector3 GetCurrentSeatWorldAnchor()
+        {
+            if (PilotChairPivot == null) return transform.position;
+            float curY = PilotChairPivot.localPosition.y;
+            return transform.TransformPoint(GetSeatSubLocalAnchor(curY, _currentChairSwivelDeg));
+        }
+
         private void SyncGangwaySafetyGateState()
         {
             if (_gangwaySafetyGateCollider == null || PilotChairPivot == null) return;
             bool enableSafetyGate = !IsPlayerSeated &&
                                     !_seatEnterInProgress &&
+                                    !_seatExitInProgress &&
                                     PilotChairPivot.localPosition.y < (UpperDeckLocalY - 0.12f);
             if (_gangwaySafetyGateCollider.enabled != enableSafetyGate)
             {
@@ -1231,24 +1927,29 @@ namespace AlfaSubMod.Modules
         {
             if (PilotChairPivot == null) return;
 
-            if (!IsPlayerSeated && !_seatExitInProgress && !_chairModeLockedByTest && _sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside)
+            // [NEXT-37] After disembarking, once the player steps clear of the chair footprint, re-enable solid collider
+            // and gently return the empty chair to neutral 0° forward orientation in AR Dome SphereCenter.
+            if (_chairReturnParkPending && !IsPlayerSeated && !_seatEnterInProgress && !_seatExitInProgress && !_chairModeLockedByTest)
             {
-                Vector3 pLocal = _sub.InteriorController.PlayerLocalPosition;
-                if (_sub.InteriorController.CurrentPlayerDeck == AlfaDeckLevel.UpperDeck)
+                bool playerClear = true;
+                if (_sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside)
                 {
-                    if (CurrentChairMode != PilotChairDeckMode.UpperDeck || Mathf.Abs(_targetChairY - UpperDeckLocalY) > 0.01f)
+                    Vector3 pl = _sub.InteriorController.PlayerLocalPosition;
+                    float dx = pl.x - _chairBaseLocalPos.x;
+                    float dz = pl.z - _chairBaseLocalPos.z;
+                    if (dx * dx + dz * dz < 1.10f * 1.10f)
                     {
-                        CurrentChairMode = PilotChairDeckMode.UpperDeck;
-                        StartSmoothChairElevation(UpperDeckLocalY, 1.30f);
+                        playerClear = false;
                     }
                 }
-                else if (pLocal.z > 12.0f)
+
+                if (playerClear && Time.unscaledTime >= _chairReturnParkAfterTime)
                 {
-                    if (CurrentChairMode != PilotChairDeckMode.LowerDeck || Mathf.Abs(_targetChairY - LowerDeckLocalY) > 0.01f)
-                    {
-                        CurrentChairMode = PilotChairDeckMode.LowerDeck;
-                        StartSmoothChairElevation(LowerDeckLocalY, 1.30f);
-                    }
+                    _chairReturnParkPending = false;
+                    if (_pilotChairSolidCollider != null) _pilotChairSolidCollider.enabled = true;
+                    CurrentChairMode = PilotChairDeckMode.SphereCenter;
+                    StartSmoothChairSwivel(0f, 0.45f);
+                    StartSmoothChairElevation(SphereCenterLocalY, 0.90f);
                 }
             }
 
@@ -1272,16 +1973,24 @@ namespace AlfaSubMod.Modules
                 PilotChairPivot.localPosition = new Vector3(_chairBaseLocalPos.x, nextY, _chairBaseLocalPos.z);
             }
 
-            if (_gangwaySafetyGateCollider != null)
+            if (_chairSwivelAnimActive)
             {
-                bool enableSafetyGate = !IsPlayerSeated &&
-                                        !_seatEnterInProgress &&
-                                        PilotChairPivot.localPosition.y < (UpperDeckLocalY - 0.12f);
-                if (_gangwaySafetyGateCollider.enabled != enableSafetyGate)
+                _chairSwivelAnimElapsed += dt;
+                float st = Mathf.Clamp01(_chairSwivelAnimElapsed / Mathf.Max(0.01f, _chairSwivelAnimDuration));
+                float smoothSt = Mathf.SmoothStep(0f, 1f, st);
+                _currentChairSwivelDeg = Mathf.LerpAngle(_chairSwivelAnimStartDeg, _chairSwivelAnimTargetDeg, smoothSt);
+                if (st >= 1.0f)
                 {
-                    _gangwaySafetyGateCollider.enabled = enableSafetyGate;
+                    _currentChairSwivelDeg = _chairSwivelAnimTargetDeg;
+                    _chairSwivelAnimActive = false;
                 }
             }
+            if (PilotChairSwivelPivot != null)
+            {
+                PilotChairSwivelPivot.localRotation = Quaternion.Euler(0f, _currentChairSwivelDeg, 0f);
+            }
+
+            SyncGangwaySafetyGateState();
         }
 
         private void KeepPlayerLockedInPilotSeat()
@@ -1319,6 +2028,7 @@ namespace AlfaSubMod.Modules
             }
 
             bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
+            bool flightMode = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.IsFlightModeActive;
             try
             {
                 MainCameraControl mcc = MainCameraControl.main;
@@ -1328,44 +2038,120 @@ namespace AlfaSubMod.Modules
                     {
                         mcc.ResetCamera();
                     }
+                    else if (flightMode)
+                    {
+                        // [NEXT-42] Seamoth Flight Mode: submarine hull follows mouse directly; center head offset with subtle flight lead!
+                        float relax = Mathf.Clamp01(Time.unscaledDeltaTime * 14f);
+                        mcc.rotationX = Mathf.Lerp(mcc.rotationX, 0f, relax);
+                        mcc.rotationY = Mathf.Lerp(mcc.rotationY, 0f, relax);
+                        Vector2 lead = _sub.PumpJetController.FlightLookLeadDeg;
+                        float effYaw = Mathf.Clamp(mcc.rotationX + lead.x, -88f, 88f);
+                        float effPitch = Mathf.Clamp(mcc.rotationY + lead.y, -58f, 58f);
+                        mcc.transform.localEulerAngles = new Vector3(Mathf.Max(0f, -effPitch + mcc.camShake), effYaw, 0f);
+                        if (mcc.cameraUPTransform != null)
+                        {
+                            mcc.cameraUPTransform.localEulerAngles = new Vector3(Mathf.Min(0f, -effPitch + mcc.camShake), 0f, 0f);
+                        }
+                        if (mcc.cameraOffsetTransform != null)
+                        {
+                            mcc.cameraOffsetTransform.localRotation = Quaternion.identity;
+                        }
+                    }
                     else
                     {
-                        float clampedYaw = Mathf.Clamp(Mathf.DeltaAngle(0f, mcc.rotationX), -82f, 82f);
-                        float clampedPitch = Mathf.Clamp(mcc.rotationY, -50f, 50f);
-                        bool changed = Mathf.Abs(Mathf.DeltaAngle(clampedYaw, mcc.rotationX)) > 0.001f ||
-                                       Mathf.Abs(clampedPitch - mcc.rotationY) > 0.001f;
+                        // [NEXT-02] Pure smooth boundary clamp with ZERO forced recenter / spring-back!
+                        // Never write clampedYaw to cameraOffsetTransform (which MainCameraControl lerps back to zero!).
+                        if (!_pilotViewAnglesNormalized)
+                        {
+                            mcc.rotationX = Mathf.DeltaAngle(0f, mcc.rotationX);
+                            _pilotViewAnglesNormalized = true;
+                        }
+                        float clampedYaw = Mathf.Clamp(mcc.rotationX, -88f, 88f);
+                        float clampedPitch = Mathf.Clamp(mcc.rotationY, -58f, 58f);
                         mcc.rotationX = clampedYaw;
                         mcc.rotationY = clampedPitch;
-                        if (changed)
+                        mcc.transform.localEulerAngles = new Vector3(Mathf.Max(0f, -clampedPitch + mcc.camShake), clampedYaw, 0f);
+                        if (mcc.cameraUPTransform != null)
                         {
-                            if (mcc.cameraUPTransform != null)
-                            {
-                                mcc.cameraUPTransform.localEulerAngles = new Vector3(Mathf.Min(0f, -clampedPitch), 0f, 0f);
-                            }
-                            if (mcc.cameraOffsetTransform != null)
-                            {
-                                mcc.cameraOffsetTransform.localEulerAngles = new Vector3(Mathf.Max(0f, -clampedPitch), clampedYaw, 0f);
-                            }
+                            mcc.cameraUPTransform.localEulerAngles = new Vector3(Mathf.Min(0f, -clampedPitch + mcc.camShake), 0f, 0f);
+                        }
+                        if (mcc.cameraOffsetTransform != null)
+                        {
+                            mcc.cameraOffsetTransform.localRotation = Quaternion.identity;
                         }
                     }
                 }
             }
             catch { }
 
-            Vector3 seatWorldPos = PilotChairPivot.TransformPoint(new Vector3(0f, 0.82f, 0.34f));
-            p.transform.position = seatWorldPos;
-            p.transform.rotation = transform.rotation;
+            p.transform.position = GetCurrentSeatWorldAnchor();
+            p.transform.rotation = transform.rotation * Quaternion.Euler(0f, _currentChairSwivelDeg, 0f);
         }
 
-        private static void ReleasePlayerPilotLock(Player p)
+        private static void GetCurrentFirstPersonWorldYawAndPitch(Player p, out float worldYawDeg, out float pitchDeg)
+        {
+            worldYawDeg = p != null ? p.transform.eulerAngles.y : 0f;
+            pitchDeg = 0f;
+            try
+            {
+                MainCameraControl mcc = MainCameraControl.main;
+                if (mcc != null)
+                {
+                    worldYawDeg += mcc.rotationX;
+                    pitchDeg = mcc.rotationY;
+                }
+            }
+            catch { }
+        }
+
+        private static void ApplyWalkingFirstPersonWorldYawAndPitch(Player p, float worldYawDeg, float pitchDeg)
+        {
+            if (p == null) return;
+            try
+            {
+                MainCameraControl mcc = MainCameraControl.main;
+                if (mcc != null)
+                {
+                    // Keep Player root upright at Quaternion.identity just like Subnautica's GroundMotor so mouse-look
+                    // yaw (MainCameraControl.rotationX) never compounds onto a rotated root transform!
+                    p.transform.rotation = Quaternion.identity;
+                    mcc.rotationX = Mathf.Repeat(worldYawDeg + 180f, 360f) - 180f;
+                    mcc.rotationY = Mathf.Clamp(pitchDeg, -80f, 80f);
+                    mcc.transform.localEulerAngles = new Vector3(Mathf.Max(0f, -mcc.rotationY), mcc.rotationX, 0f);
+                    if (mcc.cameraUPTransform != null)
+                    {
+                        mcc.cameraUPTransform.localEulerAngles = new Vector3(Mathf.Min(0f, -mcc.rotationY), 0f, 0f);
+                    }
+                    if (mcc.cameraOffsetTransform != null)
+                    {
+                        mcc.cameraOffsetTransform.localRotation = Quaternion.identity;
+                    }
+                    return;
+                }
+            }
+            catch { }
+
+            p.transform.rotation = Quaternion.Euler(0f, worldYawDeg, 0f);
+        }
+
+        private static void ReleasePlayerPilotLock(Player p, float? targetWorldYawDeg = null)
         {
             if (p == null) return;
 
+            GetCurrentFirstPersonWorldYawAndPitch(p, out float curWorldYaw, out _);
+            float desiredWorldYaw = targetWorldYawDeg ?? curWorldYaw;
+
             try
             {
-                MainCameraControl.main?.ResetCamera();
+                MainCameraControl mcc = MainCameraControl.main;
+                if (mcc != null)
+                {
+                    mcc.ResetCamera();
+                }
             }
             catch { }
+
+            ApplyWalkingFirstPersonWorldYawAndPitch(p, desiredWorldYaw, 0f);
 
             if (p.rigidBody != null)
             {
@@ -1382,18 +2168,23 @@ namespace AlfaSubMod.Modules
             // isKinematic=false caused 50Hz Rigidbody vs CharacterController rubber-banding ("PPT移动")!
             try
             {
-                if (p.groundMotor != null)
-                {
-                    CharacterController cc = p.groundMotor.GetComponent<CharacterController>();
-                    if (cc != null) cc.enabled = true;
-                    p.groundMotor.canControl = true;
-                }
-                if (p.playerController != null)
-                {
-                    p.playerController.inputEnabled = true;
-                }
                 p.SetPrecursorOutOfWater(true);
                 p.SetMotorMode(Player.MotorMode.Walk);
+                if (p.playerController != null)
+                {
+                    // Native GroundMotor.SetEnabled clears the cached moving platform;
+                    // enabling its capsule directly retains the pre-seat contact coordinates.
+                    p.playerController.SetEnabled(true);
+                    p.playerController.inputEnabled = true;
+                }
+                if (p.groundMotor != null)
+                {
+                    p.groundMotor.canControl = true;
+                    p.groundMotor.SetVelocity(Vector3.zero);
+                    p.groundMotor.movement.frameVelocity = Vector3.zero;
+                    p.groundMotor.movingPlatform.platformVelocity = Vector3.zero;
+                    p.groundMotor.movingPlatform.hitPlatform = null;
+                }
             }
             catch { }
         }
@@ -1418,7 +2209,6 @@ namespace AlfaSubMod.Modules
                     Renderer r = allRends[i];
                     if (r == null) continue;
                     if (PilotChairPivot != null && r.transform.IsChildOf(PilotChairPivot)) continue;
-                    if (_sonarPulseSphere != null && r.gameObject == _sonarPulseSphere) continue;
 
                     string gn = r.gameObject.name;
                     if (gn.IndexOf("Bulkhead_X08_AR_Portal", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -1459,9 +2249,8 @@ namespace AlfaSubMod.Modules
         }
 
         /// <summary>
-        /// USER-FIX-91: Renders full-resolution (Screen.width x Screen.height, 4x MSAA) live ocean imagery
-        /// directly to GPU RenderTexture every frame via OceanPortalCamera and projects AR_Dome_Screen UVs
-        /// onto the active MainCamera viewport for 1:1 native display clarity with zero CPU ReadPixels stalls.
+        /// USER-FIX-91 + NEXT-45 + NEXT-46: Renders full-resolution (Screen.width x Screen.height, 4x MSAA, zero motion blur)
+        /// live ocean imagery + authentic Cyclops SonarScreenFX terrain grid directly to GPU RenderTexture every frame.
         /// </summary>
         public void RenderLiveOceanPortalFrame()
         {
@@ -1495,10 +2284,15 @@ namespace AlfaSubMod.Modules
                 OceanPortalCamera = portalObj.AddComponent<Camera>();
                 OceanPortalCamera.enabled = false;
             }
-            OceanPortalCamera.depthTextureMode |= DepthTextureMode.DepthNormals;
+            // The live water and sonar effects request depth. The six-face bathymetry camera owns its separate normals pass.
+            OceanPortalCamera.depthTextureMode = (OceanPortalCamera.depthTextureMode | DepthTextureMode.Depth) & ~DepthTextureMode.MotionVectors;
             EnsurePortalContourLights();
 
+            bool powered = _sub == null || _sub.HasPower;
+            bool sonarFxActive = powered && IsSonarPulseActive && !_silentRunningTint;
+
             AlfaExternalCameras.SyncNativeWaterComponentsToCamera(OceanPortalCamera);
+            AlfaExternalCameras.SyncCyclopsSonarFxToCamera(OceanPortalCamera, sonarFxActive, SonarPulseProgress);
             EnsurePortalTintEffectLast();
             UpdateARDomeShaderTint();
             SampleLiveBiomeSwimmerWaterFog(out Color portalMidFog, out _, out _, out _, out _);
@@ -1509,7 +2303,7 @@ namespace AlfaSubMod.Modules
             OceanPortalCamera.fieldOfView = activeCam.fieldOfView;
             OceanPortalCamera.aspect = activeCam.aspect;
             OceanPortalCamera.nearClipPlane = activeCam.nearClipPlane;
-            OceanPortalCamera.farClipPlane = activeCam.farClipPlane;
+            OceanPortalCamera.farClipPlane = sonarFxActive ? Mathf.Max(activeCam.farClipPlane, 500f) : activeCam.farClipPlane;
             OceanPortalCamera.cullingMask = activeCam.cullingMask & ~(1 << LayerID.Player);
             OceanPortalCamera.targetTexture = _oceanPortalRT;
 
@@ -1518,37 +2312,23 @@ namespace AlfaSubMod.Modules
             if (portalWvc != null) { portalWvc.enabled = true; portalWvc.visible = true; }
             if (portalWsc != null) portalWsc.enabled = true;
 
-            // [B2-01] Zero-noise controlled terrain contour illumination ONLY during synchronous OceanPortalCamera.Render()
-            bool powered = _sub == null || _sub.HasPower;
+            // [B2-01] Controlled deep-abyss contour illumination ONLY during synchronous OceanPortalCamera.Render()
             float depthM = Mathf.Max(0f, -transform.position.y);
             float sunScalar = 1f;
             try { if (DayNightCycle.main != null) sunScalar = DayNightCycle.main.GetLightScalar(); } catch { }
             bool deepOrDark = depthM > 180f || sunScalar < 0.28f;
 
-            if (powered && IsSonarPulseActive && _portalSonarWaveLight != null)
-            {
-                float prog = SonarPulseProgress;
-                _portalSonarWaveLight.transform.localPosition = new Vector3(0f, 1.5f, Mathf.Lerp(32f, 178f, prog));
-                _portalSonarWaveLight.color = _silentRunningTint
-                    ? new Color(0.96f, 0.22f, 0.24f)
-                    : new Color(0.14f, 0.94f, 1.00f);
-                _portalSonarWaveLight.range = Mathf.Lerp(58f, 118f, prog);
-                _portalSonarWaveLight.intensity = Mathf.Lerp(2.35f, 0.65f, prog);
-                _portalSonarWaveLight.cullingMask = OceanPortalCamera.cullingMask;
-                _portalSonarWaveLight.enabled = true;
-            }
-            if (powered && (deepOrDark || IsSonarPulseActive) && _portalAbyssContourLight != null)
+            if (powered && deepOrDark && _portalAbyssContourLight != null)
             {
                 float darkFactor = Mathf.Max(
                     Mathf.InverseLerp(180f, 420f, depthM),
                     Mathf.InverseLerp(0.32f, 0.08f, sunScalar) * 0.75f);
-                if (IsSonarPulseActive) darkFactor = Mathf.Max(darkFactor, 0.55f);
                 _portalAbyssContourLight.transform.localPosition = new Vector3(0f, 1.8f, 29.0f);
                 _portalAbyssContourLight.transform.localRotation = Quaternion.identity;
                 _portalAbyssContourLight.color = _silentRunningTint
                     ? new Color(0.64f, 0.16f, 0.18f)
                     : new Color(0.16f, 0.68f, 0.88f);
-                _portalAbyssContourLight.intensity = Mathf.Lerp(0.38f, 0.92f, darkFactor);
+                _portalAbyssContourLight.intensity = Mathf.Lerp(0.38f, 0.85f, darkFactor);
                 _portalAbyssContourLight.cullingMask = OceanPortalCamera.cullingMask;
                 _portalAbyssContourLight.enabled = true;
             }
@@ -1556,7 +2336,13 @@ namespace AlfaSubMod.Modules
             WaterscapeVolume wsVol = GetWaterscapeVolume();
             bool prevWsFog = wsVol != null && wsVol.fogEnabled;
             RefreshSubRendererCache();
-            HideSubRenderersForCapture();
+            if (!_portalVisibilityChecked)
+            {
+                _portalVisibilityChecked = true;
+                _portalVisibility = AlfaPortalVisibility.TryCreate(OceanPortalCamera, _cachedSubRenderers);
+            }
+            if (_portalVisibility != null) OceanPortalCamera.cullingMask &= ~_portalVisibility.CullingBit;
+            HideSubRenderersForPortalCapture();
             HidePlayerRenderersForPortalCapture();
             bool prevFog = RenderSettings.fog;
             if (wsVol != null) wsVol.fogEnabled = true;
@@ -1571,7 +2357,17 @@ namespace AlfaSubMod.Modules
             }
             finally
             {
-                if (_portalSonarWaveLight != null) _portalSonarWaveLight.enabled = false;
+                try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
+                // Ensure indoor MainCamera does not render SonarScreenFX onto cabin bulkheads while player is inside dry interior
+                if (_sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside)
+                {
+                    try
+                    {
+                        SonarScreenFX mainSonar = activeCam.GetComponent<SonarScreenFX>();
+                        if (mainSonar != null && mainSonar.enabled) mainSonar.enabled = false;
+                    }
+                    catch { }
+                }
                 if (_portalAbyssContourLight != null) _portalAbyssContourLight.enabled = false;
                 if (wsVol != null) wsVol.fogEnabled = prevWsFog;
                 RenderSettings.fog = prevFog;
@@ -1580,57 +2376,7 @@ namespace AlfaSubMod.Modules
                 OceanPortalCamera.targetTexture = null;
             }
 
-            Transform camTf = activeCam.transform;
-            Vector3 camPos = camTf.position;
-            Vector3 camFwd = camTf.forward;
-            Vector3 camRight = camTf.right;
-            Vector3 camUp = camTf.up;
-            Transform domeTf = ARDomeMeshRenderer.transform;
-
-            bool useDirectPerspective = !activeCam.orthographic && activeCam.fieldOfView > 0.1f && activeCam.aspect > 0.01f;
-            float tanHalfY = useDirectPerspective ? Mathf.Tan(activeCam.fieldOfView * 0.5f * Mathf.Deg2Rad) : 1f;
-            float tanHalfX = tanHalfY * activeCam.aspect;
-            float inv2TanX = 0.5f / tanHalfX;
-            float inv2TanY = 0.5f / tanHalfY;
-            float minForwardDist = Mathf.Max(activeCam.nearClipPlane, 0.10f);
-            const float maxViewportOffset = 1.35f; // USER-FIX-99: Zero inward edge warping on peripheral dome triangles when seated at Z≈22.3m
-
-            for (int i = 0; i < _baseDomeVerts.Length; i++)
-            {
-                Vector3 wp = domeTf.TransformPoint(_baseDomeVerts[i]);
-                float du, dv;
-                if (useDirectPerspective)
-                {
-                    Vector3 rel = wp - camPos;
-                    float cx = Vector3.Dot(rel, camRight);
-                    float cy = Vector3.Dot(rel, camUp);
-                    float cz = Vector3.Dot(rel, camFwd);
-                    float effFwd = cz > minForwardDist ? cz : minForwardDist;
-                    du = (cx * inv2TanX) / effFwd;
-                    dv = (cy * inv2TanY) / effFwd;
-                }
-                else
-                {
-                    float fwdDot = Vector3.Dot(wp - camPos, camFwd);
-                    if (fwdDot < minForwardDist)
-                    {
-                        wp += camFwd * (minForwardDist - fwdDot);
-                    }
-                    Vector3 vp = activeCam.WorldToViewportPoint(wp);
-                    du = vp.x - 0.5f;
-                    dv = vp.y - 0.5f;
-                }
-
-                float maxAbs = Mathf.Max(Mathf.Abs(du), Mathf.Abs(dv));
-                if (maxAbs > maxViewportOffset)
-                {
-                    float scale = maxViewportOffset / maxAbs;
-                    du *= scale;
-                    dv *= scale;
-                }
-                _viewportDomeUVs[i] = new Vector2(0.5f + du, 0.5f + dv);
-            }
-            _domeMesh.uv = _viewportDomeUVs;
+            UpdatePortalProjection(activeCam);
 
             if (_arDomeRuntimeMaterial.mainTexture != _oceanPortalRT)
             {
@@ -1642,21 +2388,77 @@ namespace AlfaSubMod.Modules
             _isShowingLivePortalFeed = true;
         }
 
+        // The image remains live every frame. UVs depend only on the lens and relative
+        // eye-to-dome pose, including chair travel, head motion and deck transitions.
+        private static bool SamePortalPose(Matrix4x4 a, Matrix4x4 b)
+        {
+            // A common boat/eye translation accumulates round-off across the two
+            // world matrices. Compare to the uploaded pose so real motion accumulates.
+            const float scaleOrRotation = 0.000003f;
+            const float translation = 0.00007f;
+            for (int row = 0; row < 3; row++)
+            {
+                for (int col = 0; col < 3; col++)
+                    if (Mathf.Abs(a[row, col] - b[row, col]) > scaleOrRotation) return false;
+                if (Mathf.Abs(a[row, 3] - b[row, 3]) > translation) return false;
+            }
+            return true;
+        }
+
+        private void UpdatePortalProjection(Camera camera)
+        {
+            Transform dome = ARDomeMeshRenderer.transform;
+            Quaternion eyeRotation = Quaternion.Inverse(camera.transform.rotation);
+            Matrix4x4 localToEye = Matrix4x4.Rotate(eyeRotation) * dome.localToWorldMatrix;
+            // Subtract nearby positions before rotating to retain precision far from world origin.
+            Vector3 delta = eyeRotation * (dome.position - camera.transform.position);
+            localToEye.m03 = delta.x;
+            localToEye.m13 = delta.y;
+            localToEye.m23 = delta.z;
+            float near = Mathf.Max(camera.nearClipPlane, 0.1f);
+            Vector3 lens = new Vector3(camera.fieldOfView, camera.aspect, near);
+            bool perspective = !camera.orthographic && lens.x > 0.1f && lens.y > 0.01f;
+            if (perspective && _portalPerspectiveUvsValid && _lastPortalLens == lens
+                && SamePortalPose(_lastPortalLocalToEye, localToEye)) return;
+
+            float iy = perspective ? 0.5f / Mathf.Tan(lens.x * 0.5f * Mathf.Deg2Rad) : 0f;
+            float ix = perspective ? iy / lens.y : 0f;
+            for (int i = 0; i < _baseDomeVerts.Length; i++)
+            {
+                Vector3 eye = localToEye.MultiplyPoint3x4(_baseDomeVerts[i]);
+                float u, v;
+                if (perspective)
+                {
+                    // Eye coordinates use the transform forward direction as positive Z.
+                    float depth = Mathf.Max(eye.z, near);
+                    u = eye.x * ix / depth;
+                    v = eye.y * iy / depth;
+                }
+                else
+                {
+                    Vector3 world = dome.TransformPoint(_baseDomeVerts[i]);
+                    if (eye.z < near) world += camera.transform.forward * (near - eye.z);
+                    Vector3 viewport = camera.WorldToViewportPoint(world);
+                    u = viewport.x - 0.5f;
+                    v = viewport.y - 0.5f;
+                }
+                float extent = Mathf.Max(Mathf.Abs(u), Mathf.Abs(v));
+                if (extent > 1.35f)
+                {
+                    float scale = 1.35f / extent;
+                    u *= scale;
+                    v *= scale;
+                }
+                _viewportDomeUVs[i] = new Vector2(0.5f + u, 0.5f + v);
+            }
+            _domeMesh.uv = _viewportDomeUVs;
+            _lastPortalLocalToEye = localToEye;
+            _lastPortalLens = lens;
+            _portalPerspectiveUvsValid = perspective;
+        }
+
         private void EnsurePortalContourLights()
         {
-            if (_portalSonarWaveLight == null)
-            {
-                GameObject waveGo = new GameObject("Alfa_PortalSonarWave_Light");
-                waveGo.transform.SetParent(transform, false);
-                waveGo.transform.localPosition = new Vector3(0f, 1.5f, 36f);
-                _portalSonarWaveLight = waveGo.AddComponent<Light>();
-                _portalSonarWaveLight.type = LightType.Point;
-                _portalSonarWaveLight.shadows = LightShadows.None;
-                _portalSonarWaveLight.range = 85f;
-                _portalSonarWaveLight.intensity = 0f;
-                _portalSonarWaveLight.enabled = false;
-            }
-
             if (_portalAbyssContourLight == null)
             {
                 GameObject abyssGo = new GameObject("Alfa_PortalAbyssContour_Light");
@@ -1686,15 +2488,15 @@ namespace AlfaSubMod.Modules
             _scratchPortalBehaviours.Clear();
             OceanPortalCamera.GetComponents(_scratchPortalBehaviours);
             int tintIdx = -1;
-            int lastWaterIdx = -1;
+            int lastFxIdx = -1;
             for (int i = 0; i < _scratchPortalBehaviours.Count; i++)
             {
                 MonoBehaviour mb = _scratchPortalBehaviours[i];
                 if (mb == _portalTintEffect) tintIdx = i;
-                else if (mb is WaterscapeVolumeOnCamera || mb is WaterSurfaceOnCamera) lastWaterIdx = i;
+                else if (mb is WaterscapeVolumeOnCamera || mb is WaterSurfaceOnCamera || mb is SonarScreenFX) lastFxIdx = i;
             }
             _scratchPortalBehaviours.Clear();
-            if (tintIdx >= 0 && lastWaterIdx > tintIdx)
+            if (tintIdx >= 0 && lastFxIdx > tintIdx)
             {
                 _portalTintEffect.enabled = false;
                 Destroy(_portalTintEffect);
@@ -1736,6 +2538,7 @@ namespace AlfaSubMod.Modules
                 if (_domeMesh != null && _azimuthalDomeUVs != null)
                 {
                     _domeMesh.uv = _azimuthalDomeUVs;
+                    _portalPerspectiveUvsValid = false;
                 }
                 if (_arDomeRuntimeMaterial != null && _arCompositeTexture != null)
                 {
@@ -1767,9 +2570,9 @@ namespace AlfaSubMod.Modules
                 Time.unscaledTime >= _nextRendererCacheRefreshTime)
             {
                 _cachedSubRenderers = GetComponentsInChildren<Renderer>(true);
-                _cachedRendererStates = new bool[_cachedSubRenderers.Length];
+                _portalVisibility?.Rebuild(_cachedSubRenderers);
                 _cachedSubWorldCanvases = GetComponentsInChildren<Canvas>(true);
-                _cachedCanvasStates = new bool[_cachedSubWorldCanvases.Length];
+                CachePortalCanvasNodes();
                 _lastCachedConstructableCount = constructableCount;
                 _nextRendererCacheRefreshTime = Time.unscaledTime + 1.0f;
             }
@@ -1827,70 +2630,82 @@ namespace AlfaSubMod.Modules
             _tempHiddenPlayerRenderers.Clear();
         }
 
-        private void HideSubRenderersForCapture()
+        // Route world UI to the camera's culled layer during the synchronous ocean draw.
+        // This keeps the UI mesh batches alive instead of rebuilding every canvas.
+        private void CachePortalCanvasNodes()
         {
-            if (_cachedSubRenderers != null)
+            _portalUiNodes.Clear();
+            _portalUiSeen.Clear();
+            _portalFallbackCanvases.Clear();
+            foreach (var canvas in _cachedSubWorldCanvases)
             {
-                for (int i = 0; i < _cachedSubRenderers.Length; i++)
+                if (!canvas || canvas.renderMode != RenderMode.WorldSpace) continue;
+                canvas.GetComponentsInChildren(true, _portalGraphics);
+                bool hasPhysics = canvas.GetComponent<Collider>() || canvas.GetComponent<Rigidbody>();
+                foreach (var graphic in _portalGraphics)
+                    if (graphic && (graphic.GetComponent<Collider>() || graphic.GetComponent<Rigidbody>()))
+                    { hasPhysics = true; break; }
+                if (hasPhysics)
                 {
-                    Renderer r = _cachedSubRenderers[i];
-                    if (r != null)
-                    {
-                        if (_sonarPulseSphere != null && r.gameObject == _sonarPulseSphere) continue;
-                        _cachedRendererStates[i] = r.enabled;
-                        r.enabled = false;
-                    }
-                    else
-                    {
-                        _cachedRendererStates[i] = false;
-                    }
+                    _portalFallbackCanvases.Add(canvas);
+                    continue;
+                }
+                if (_portalUiSeen.Add(canvas.gameObject)) _portalUiNodes.Add(canvas.gameObject);
+                foreach (var graphic in _portalGraphics)
+                    if (graphic && _portalUiSeen.Add(graphic.gameObject)) _portalUiNodes.Add(graphic.gameObject);
+            }
+        }
+
+        private void HideSubRenderersForCapture() => HideCaptureRenderers(_cachedSubRenderers, false);
+
+        private void HideSubRenderersForPortalCapture() => HideCaptureRenderers(_portalVisibility?.Fallback ?? _cachedSubRenderers, true);
+
+        private void HideCaptureRenderers(Renderer[] renderers, bool portal)
+        {
+            // Keep the renderer registered; unregistering/re-registering every MeshRenderer
+            // during a synchronous portal draw also invalidates the main camera's render state.
+            _captureHidden.Clear();
+            foreach (Renderer renderer in renderers)
+            {
+                if (!renderer || !renderer.enabled || renderer.forceRenderingOff) continue;
+                renderer.forceRenderingOff = true;
+                _captureHidden.Add(renderer);
+            }
+            _captureHiddenCanvases.Clear();
+            _portalUiLayers.Clear();
+            if (portal)
+            {
+                foreach (var node in _portalUiNodes)
+                {
+                    int prior = node ? node.layer : -1;
+                    _portalUiLayers.Add(prior);
+                    if (prior >= 0 && prior != LayerID.Player) node.layer = LayerID.Player;
                 }
             }
-
-            if (_cachedSubWorldCanvases != null)
+            IReadOnlyList<Canvas> canvases = portal ? (IReadOnlyList<Canvas>)_portalFallbackCanvases : _cachedSubWorldCanvases;
+            foreach (Canvas canvas in canvases)
             {
-                for (int i = 0; i < _cachedSubWorldCanvases.Length; i++)
-                {
-                    Canvas cv = _cachedSubWorldCanvases[i];
-                    if (cv != null && cv.renderMode == RenderMode.WorldSpace)
-                    {
-                        _cachedCanvasStates[i] = cv.enabled;
-                        cv.enabled = false;
-                    }
-                    else
-                    {
-                        _cachedCanvasStates[i] = false;
-                    }
-                }
+                if (!canvas || !canvas.enabled || canvas.renderMode != RenderMode.WorldSpace) continue;
+                canvas.enabled = false;
+                _captureHiddenCanvases.Add(canvas);
             }
         }
 
         private void RestoreSubRenderersAfterCapture()
         {
-            if (_cachedSubRenderers != null)
+            foreach (Renderer renderer in _captureHidden)
+                if (renderer) renderer.forceRenderingOff = false;
+            foreach (Canvas canvas in _captureHiddenCanvases)
+                if (canvas) canvas.enabled = true;
+            for (int i = 0; i < _portalUiLayers.Count; i++)
             {
-                for (int i = 0; i < _cachedSubRenderers.Length; i++)
-                {
-                    Renderer r = _cachedSubRenderers[i];
-                    if (r != null)
-                    {
-                        if (_sonarPulseSphere != null && r.gameObject == _sonarPulseSphere) continue;
-                        r.enabled = _cachedRendererStates[i];
-                    }
-                }
+                int prior = _portalUiLayers[i];
+                if (prior >= 0 && prior != LayerID.Player && _portalUiNodes[i])
+                    _portalUiNodes[i].layer = prior;
             }
-
-            if (_cachedSubWorldCanvases != null)
-            {
-                for (int i = 0; i < _cachedSubWorldCanvases.Length; i++)
-                {
-                    Canvas cv = _cachedSubWorldCanvases[i];
-                    if (cv != null && cv.renderMode == RenderMode.WorldSpace)
-                    {
-                        cv.enabled = _cachedCanvasStates[i];
-                    }
-                }
-            }
+            _portalUiLayers.Clear();
+            _captureHidden.Clear();
+            _captureHiddenCanvases.Clear();
         }
 
         private void SampleLiveBiomeSwimmerWaterFog(out Color midFog, out Color zenithFog, out Color abyssFog, out float fogDensity, out float fogStartDist)
@@ -1962,7 +2777,9 @@ namespace AlfaSubMod.Modules
         {
             SampleLiveBiomeSwimmerWaterFog(out Color midFog, out _, out _, out _, out _);
 
+            bool sonarFxActive = (_sub == null || _sub.HasPower) && IsSonarPulseActive && !_silentRunningTint;
             AlfaExternalCameras.SyncNativeWaterComponentsToCamera(ARPanoramicCamera);
+            AlfaExternalCameras.SyncCyclopsSonarFxToCamera(ARPanoramicCamera, sonarFxActive, SonarPulseProgress);
             WaterscapeVolumeOnCamera wvc = ARPanoramicCamera.GetComponent<WaterscapeVolumeOnCamera>();
             WaterSurfaceOnCamera wsc = ARPanoramicCamera.GetComponent<WaterSurfaceOnCamera>();
             ARPanoramicCamera.clearFlags = CameraClearFlags.SolidColor;
@@ -1971,8 +2788,10 @@ namespace AlfaSubMod.Modules
             ARPanoramicCamera.transform.localRotation = FaceLocalRotations[faceIndex];
             ARPanoramicCamera.fieldOfView = 90f;
             ARPanoramicCamera.aspect = 1.0f;
-            // USER-FIX-69: Finite human swimmer optical clip range (NOT infinite view distance!)
-            ARPanoramicCamera.farClipPlane = Mathf.Max(SwimmerVisibilityMeters + 25f, 110f);
+            // USER-FIX-69 + NEXT-46: Finite human swimmer optical clip range, extended during Cyclops sonar sweep!
+            ARPanoramicCamera.farClipPlane = sonarFxActive
+                ? Mathf.Max(SwimmerVisibilityMeters + 25f, 450f)
+                : Mathf.Max(SwimmerVisibilityMeters + 25f, 110f);
 
             RenderTexture prevActive = RenderTexture.active;
 
@@ -1992,6 +2811,7 @@ namespace AlfaSubMod.Modules
             }
             finally
             {
+                try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
                 if (wvc != null) wvc.enabled = false;
                 if (wsc != null) wsc.enabled = false;
                 if (wsVol != null) wsVol.fogEnabled = prevWsFog;
@@ -2527,39 +3347,18 @@ namespace AlfaSubMod.Modules
             if (_sonarPulseTimer <= 0f) return;
 
             _sonarPulseTimer -= dt;
-            float progress = Mathf.Clamp01(1f - (_sonarPulseTimer / SonarPulseDuration));
-
-            if (_sonarPulseSphere != null)
-            {
-                bool hideForSilent = _silentRunningTint;
-                _sonarPulseSphere.SetActive(!hideForSilent);
-                if (!hideForSilent)
-                {
-                    float radius = Mathf.Lerp(2.5f, 65f, progress);
-                    _sonarPulseSphere.transform.localPosition = new Vector3(0f, 0f, 33.0f + radius + progress * 20f);
-                    _sonarPulseSphere.transform.localScale = new Vector3(radius * 1.4f, radius * 1.1f, radius * 0.45f);
-                    if (_sonarPulseMat != null)
-                    {
-                        float alpha = (1f - progress) * 0.14f;
-                        _sonarPulseMat.color = new Color(0.05f, 0.94f, 1.0f, alpha);
-                    }
-                }
-            }
-
-            UpdateARDomeShaderTint();
-
             if (_sonarPulseTimer <= 0f)
             {
                 _sonarPulseTimer = 0f;
-                if (_sonarPulseSphere != null) _sonarPulseSphere.SetActive(false);
-                UpdateARDomeShaderTint();
+                try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
             }
+            UpdateARDomeShaderTint();
         }
 
         public void CancelSonarPulseVisual()
         {
             _sonarPulseTimer = 0f;
-            if (_sonarPulseSphere != null) _sonarPulseSphere.SetActive(false);
+            try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
             UpdateARDomeShaderTint();
         }
 
@@ -2572,12 +3371,26 @@ namespace AlfaSubMod.Modules
 
         public void RequestEnterPilotSeat()
         {
+            RequestEnterPilotSeatFromDeck(PilotChairDeckMode.SphereCenter);
+        }
+
+        public void RequestEnterPilotSeatFromDeck(PilotChairDeckMode requestedDeck)
+        {
             if (IsPlayerSeated || _seatEnterInProgress || !CanTogglePilotSeatNow) return;
             _seatEnterInProgress = true;
+            _chairReturnParkPending = false;
             _seatToggleCooldownUntil = Time.unscaledTime + 0.50f;
-            if (_pilotChairUseableCollider != null) _pilotChairUseableCollider.enabled = false;
+            SetChairUseableCollidersEnabled(false);
+            HolsterAndSuppressPlayerTools(true);
             ClearHandReticleSafe();
-            _seatEnterCoroutine = StartCoroutine(EnterPilotSeatRoutine());
+            _seatEnterCoroutine = StartCoroutine(EnterPilotSeatRoutine(requestedDeck));
+        }
+
+        private void SetChairUseableCollidersEnabled(bool enabled)
+        {
+            if (_pilotChairUseableCollider != null) _pilotChairUseableCollider.enabled = enabled;
+            if (_upperBoardUseableCollider != null) _upperBoardUseableCollider.enabled = enabled;
+            if (_lowerBoardUseableCollider != null) _lowerBoardUseableCollider.enabled = enabled;
         }
 
         private static void ClearHandReticleSafe()
@@ -2593,75 +3406,319 @@ namespace AlfaSubMod.Modules
             catch { }
         }
 
-        private IEnumerator EnterPilotSeatRoutine()
+        private void LockPlayerMotorForChoreography(Player p)
         {
+            if (p == null) return;
+            HolsterAndSuppressPlayerTools(true);
             try
             {
-                if (Builder.isPlacing)
+                if (p.groundMotor != null)
                 {
-                    try
-                    {
-                        Builder.End();
-                    }
-                    catch { }
+                    p.groundMotor.canControl = false;
+                    CharacterController cc = p.groundMotor.GetComponent<CharacterController>();
+                    if (cc != null && cc.enabled) cc.enabled = false;
                 }
+                if (p.playerController != null)
+                {
+                    p.playerController.inputEnabled = false;
+                }
+            }
+            catch { }
+
+            if (p.rigidBody != null)
+            {
+                if (!p.rigidBody.isKinematic)
+                {
+                    p.rigidBody.velocity = Vector3.zero;
+                    p.rigidBody.angularVelocity = Vector3.zero;
+                    p.rigidBody.isKinematic = true;
+                }
+                p.rigidBody.detectCollisions = false;
+            }
+        }
+
+        private IEnumerator SmoothMovePlayerSubLocalRoutine(
+            Player p,
+            Vector3 startSubPos,
+            Vector3 endSubPos,
+            float startLocalYawDeg,
+            float endLocalYawDeg,
+            float duration,
+            float startPitchDeg = 0f,
+            float endPitchDeg = 0f)
+        {
+            if (p == null) yield break;
+            float dur = Mathf.Max(0.02f, duration);
+            float elapsed = 0f;
+            while (elapsed < dur && p != null)
+            {
+                LockPlayerMotorForChoreography(p);
+                elapsed += Mathf.Min(Time.deltaTime, 0.05f);
+                float t = Mathf.Clamp01(elapsed / dur);
+                float st = Mathf.SmoothStep(0f, 1f, t);
+
+                Vector3 curLocal = Vector3.Lerp(startSubPos, endSubPos, st);
+                float curYaw = Mathf.LerpAngle(startLocalYawDeg, endLocalYawDeg, st);
+                float curPitch = Mathf.Lerp(startPitchDeg, endPitchDeg, st);
+                p.transform.position = transform.TransformPoint(curLocal);
+                ApplyWalkingFirstPersonWorldYawAndPitch(p, transform.eulerAngles.y + curYaw, curPitch);
 
                 yield return null;
+            }
 
+            if (p != null)
+            {
+                p.transform.position = transform.TransformPoint(endSubPos);
+                ApplyWalkingFirstPersonWorldYawAndPitch(p, transform.eulerAngles.y + endLocalYawDeg, endPitchDeg);
+            }
+        }
+
+        /// <summary>
+        /// [NEXT-37] Continuous zero-teleport Pilot Chair boarding sequence from EITHER deck:
+        /// - Lower Deck: player walks smoothly into position -> chair descends to LowerDeckLocalY -> player sits -> chair rises to SphereCenterLocalY.
+        /// - Upper Deck: chair rises to UpperDeckLocalY -> swivels 180° toward bridge gangway -> player walks & sits -> chair swivels 180° forward & descends into SphereCenterLocalY.
+        /// </summary>
+        private IEnumerator EnterPilotSeatRoutine(PilotChairDeckMode requestedDeck)
+        {
+            bool completedSeating = false;
+            try
+            {
+                HolsterAndSuppressPlayerTools(true);
+                yield return null;
+
+                Player p = Player.main;
                 if (IsPlayerSeated || _sub == null) yield break;
 
                 BindBridgeReferences();
-                IsPlayerSeated = true;
-
                 if (_pilotChairSolidCollider != null) _pilotChairSolidCollider.enabled = false;
-                if (_pilotChairUseableCollider != null) _pilotChairUseableCollider.enabled = false;
+                SetChairUseableCollidersEnabled(false);
                 ClearHandReticleSafe();
                 _chairModeLockedByTest = false;
-                CurrentChairMode = PilotChairDeckMode.SphereCenter;
+                _chairReturnParkPending = false;
 
-                _sub.IsPiloting = true;
-                if (_sub.HasPower && !_sub.EngineRunning)
+                // Headless / screenshot instant path only when no live player walk is active
+                if (p == null || AlfaSubController.SuppressHudForScreenshots)
                 {
-                    _sub.SetEngineRunning(true, playVoice: true);
+                    StartSmoothChairSwivel(0f, 0f);
+                    StartSmoothChairElevation(SphereCenterLocalY, 0f);
+                    EngageSeatedPilotState(p);
+                    completedSeating = true;
+                    yield break;
                 }
 
-                try
-                {
-                    MainCameraControl.main?.ResetCamera();
-                }
-                catch { }
+                LockPlayerMotorForChoreography(p);
+                Vector3 startLocalPos = transform.InverseTransformPoint(p.transform.position);
+                GetCurrentFirstPersonWorldYawAndPitch(p, out float startWorldYaw, out float startPitch);
+                float startLocalYaw = Mathf.DeltaAngle(transform.eulerAngles.y, startWorldYaw);
 
-                if (_seatedDirectOceanActive)
-                {
-                    EnableSeatedDirectOceanView(false);
-                }
-                bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
-                if (ARDomeMeshRenderer != null && !viewingExtCam)
-                {
-                    ARDomeMeshRenderer.enabled = true;
-                }
+                PilotChairDeckMode boardDeck = (requestedDeck == PilotChairDeckMode.UpperDeck || requestedDeck == PilotChairDeckMode.LowerDeck)
+                    ? requestedDeck
+                    : (startLocalPos.y >= -0.35f ? PilotChairDeckMode.UpperDeck : PilotChairDeckMode.LowerDeck);
 
-                // USER-FIX-106: Seat player immediately at chair's current Y and smoothly lower into AR Dome center over 1.30s!
-                KeepPlayerLockedInPilotSeat();
-                StartSmoothChairElevation(SphereCenterLocalY, 1.30f);
-                AlfaSubController.PlayFmodEventOneShot(
-                    "event:/sub/cyclops/docking_doors_close",
-                    PilotChairPivot != null ? PilotChairPivot.position : transform.position,
-                    0.45f);
-                UpdateARDomeShaderTint();
+                if (boardDeck == PilotChairDeckMode.UpperDeck)
+                {
+                    // 1. Walk player smoothly to Upper Bridge Gangway boarding mark while chair elevates from below!
+                    // Player.main origin is ~1.31m above boot soles -> Upper Deck (+0.06m) standing origin Y ≈ +1.38f.
+                    float upperStandY = Mathf.Clamp(startLocalPos.y, 1.30f, 1.48f);
+                    Vector3 gangwayReadyPos = new Vector3(0f, upperStandY, 21.52f);
+                    float chairDistToUpper = PilotChairPivot != null ? Mathf.Abs(PilotChairPivot.localPosition.y - UpperDeckLocalY) : 0f;
+                    float riseDur = chairDistToUpper > 0.08f ? 0.62f : 0.06f;
+
+                    CurrentChairMode = PilotChairDeckMode.UpperDeck;
+                    if (chairDistToUpper > 0.04f)
+                    {
+                        AlfaSubController.PlayFmodEventOneShot(
+                            "event:/sub/cyclops/docking_doors_open",
+                            PilotChairPivot != null ? PilotChairPivot.position : transform.position,
+                            0.38f);
+                    }
+                    StartSmoothChairSwivel(0f, Mathf.Min(0.25f, riseDur));
+                    StartSmoothChairElevation(UpperDeckLocalY, riseDur);
+
+                    float walkDur = Mathf.Clamp(Vector3.Distance(startLocalPos, gangwayReadyPos) / 3.4f, 0.06f, Mathf.Max(0.28f, riseDur));
+                    yield return SmoothMovePlayerSubLocalRoutine(p, startLocalPos, gangwayReadyPos, startLocalYaw, 0f, walkDur, startPitch, 0f);
+
+                    float waitRiseDeadline = Time.unscaledTime + riseDur + 0.25f;
+                    while (_chairAnimActive && Time.unscaledTime < waitRiseDeadline)
+                    {
+                        LockPlayerMotorForChoreography(p);
+                        p.transform.position = transform.TransformPoint(gangwayReadyPos);
+                        ApplyWalkingFirstPersonWorldYawAndPitch(p, transform.eulerAngles.y, 0f);
+                        yield return null;
+                    }
+
+                    // 2. Swivel Pilot Chair 180° to face the Bridge Gangway!
+                    StartSmoothChairSwivel(180f, 0.36f);
+                    float waitSwivelDeadline = Time.unscaledTime + 0.42f;
+                    while (_chairSwivelAnimActive && Time.unscaledTime < waitSwivelDeadline)
+                    {
+                        LockPlayerMotorForChoreography(p);
+                        p.transform.position = transform.TransformPoint(gangwayReadyPos);
+                        ApplyWalkingFirstPersonWorldYawAndPitch(p, transform.eulerAngles.y, 0f);
+                        yield return null;
+                    }
+
+                    // 3. Open gangway gate, walk forward onto the 180°-facing chair & sit down smoothly!
+                    if (_gangwaySafetyGateCollider != null) _gangwaySafetyGateCollider.enabled = false;
+                    Vector3 upperSeat180 = GetSeatSubLocalAnchor(UpperDeckLocalY, 180f);
+                    yield return SmoothMovePlayerSubLocalRoutine(p, gangwayReadyPos, upperSeat180, 0f, 180f, 0.36f, 0f, 0f);
+
+                    // 4. Engage seated pilot state, then swivel 180° -> 0° back forward while descending into AR Dome SphereCenter!
+                    EngageSeatedPilotState(p);
+                    completedSeating = true;
+
+                    CurrentChairMode = PilotChairDeckMode.SphereCenter;
+                    AlfaSubController.PlayFmodEventOneShot(
+                        "event:/sub/cyclops/docking_doors_close",
+                        PilotChairPivot != null ? PilotChairPivot.position : transform.position,
+                        0.45f);
+                    StartSmoothChairSwivel(0f, 0.66f);
+                    StartSmoothChairElevation(SphereCenterLocalY, 0.66f);
+
+                    float settleDeadline = Time.unscaledTime + 0.72f;
+                    while (IsPlayerSeated && (_chairAnimActive || _chairSwivelAnimActive) && Time.unscaledTime < settleDeadline)
+                    {
+                        yield return null;
+                    }
+                }
+                else
+                {
+                    // Lower Deck Boarding:
+                    // 1. Smoothly walk around airlock/chair if behind Z=22.45m, arriving at (0, standY, 23.08) facing chair (180°)!
+                    // Lower Deck (-2.44m) standing origin Y ≈ -1.10f (1.31m above boot soles).
+                    float lowerStandY = Mathf.Clamp(startLocalPos.y, -1.18f, -1.00f);
+                    Vector3 curWalkStart = startLocalPos;
+                    float curYaw = startLocalYaw;
+                    float curPitch = startPitch;
+                    if (startLocalPos.z < 22.45f && Mathf.Abs(startLocalPos.x) < 0.72f)
+                    {
+                        float sideSign = startLocalPos.x >= 0f ? 1f : -1f;
+                        Vector3 detourPt = new Vector3(sideSign * 0.88f, lowerStandY, 22.38f);
+                        float detourYaw = Mathf.Atan2(detourPt.x - startLocalPos.x, detourPt.z - startLocalPos.z) * Mathf.Rad2Deg;
+                        float detourDur = Mathf.Clamp(Vector3.Distance(startLocalPos, detourPt) / 3.4f, 0.16f, 0.48f);
+                        yield return SmoothMovePlayerSubLocalRoutine(p, startLocalPos, detourPt, startLocalYaw, detourYaw, detourDur, curPitch, 0f);
+                        curWalkStart = detourPt;
+                        curYaw = detourYaw;
+                        curPitch = 0f;
+                    }
+
+                    Vector3 lowerReadyPos = new Vector3(0f, lowerStandY, 23.08f);
+                    float approachDur = Mathf.Clamp(Vector3.Distance(curWalkStart, lowerReadyPos) / 3.4f, 0.14f, 0.48f);
+                    yield return SmoothMovePlayerSubLocalRoutine(p, curWalkStart, lowerReadyPos, curYaw, 180f, approachDur, curPitch, 0f);
+
+                    // 2. Smoothly lower Pilot Chair down to LowerDeckLocalY (0° forward) so it meets the waiting player!
+                    CurrentChairMode = PilotChairDeckMode.LowerDeck;
+                    float distToLower = PilotChairPivot != null ? Mathf.Abs(PilotChairPivot.localPosition.y - LowerDeckLocalY) : 0f;
+                    float lowerDur = distToLower > 0.06f ? 0.54f : 0.08f;
+                    if (distToLower > 0.04f)
+                    {
+                        AlfaSubController.PlayFmodEventOneShot(
+                            "event:/sub/cyclops/docking_doors_open",
+                            PilotChairPivot != null ? PilotChairPivot.position : transform.position,
+                            0.38f);
+                    }
+                    StartSmoothChairSwivel(0f, Mathf.Min(0.25f, lowerDur));
+                    StartSmoothChairElevation(LowerDeckLocalY, lowerDur);
+
+                    float waitLowerDeadline = Time.unscaledTime + lowerDur + 0.20f;
+                    while (_chairAnimActive && Time.unscaledTime < waitLowerDeadline)
+                    {
+                        LockPlayerMotorForChoreography(p);
+                        p.transform.position = transform.TransformPoint(lowerReadyPos);
+                        ApplyWalkingFirstPersonWorldYawAndPitch(p, transform.eulerAngles.y + 180f, 0f);
+                        yield return null;
+                    }
+
+                    // 3. Player sits smoothly onto lowered chair while turning forward (180° -> 0°) toward the AR Dome!
+                    Vector3 lowerSeat0 = GetSeatSubLocalAnchor(LowerDeckLocalY, 0f);
+                    yield return SmoothMovePlayerSubLocalRoutine(p, lowerReadyPos, lowerSeat0, 180f, 0f, 0.38f, 0f, 0f);
+
+                    // 4. Engage seated pilot state and smoothly elevate chair up to AR Dome SphereCenter!
+                    EngageSeatedPilotState(p);
+                    completedSeating = true;
+
+                    CurrentChairMode = PilotChairDeckMode.SphereCenter;
+                    AlfaSubController.PlayFmodEventOneShot(
+                        "event:/sub/cyclops/docking_doors_close",
+                        PilotChairPivot != null ? PilotChairPivot.position : transform.position,
+                        0.45f);
+                    StartSmoothChairElevation(SphereCenterLocalY, 0.78f);
+
+                    float riseToCenterDeadline = Time.unscaledTime + 0.85f;
+                    while (IsPlayerSeated && _chairAnimActive && Time.unscaledTime < riseToCenterDeadline)
+                    {
+                        yield return null;
+                    }
+                }
             }
             finally
             {
                 _seatEnterInProgress = false;
                 _seatEnterCoroutine = null;
+                if (!completedSeating && !IsPlayerSeated)
+                {
+                    HolsterAndSuppressPlayerTools(false);
+                    ReleasePlayerPilotLock(Player.main);
+                    if (_pilotChairSolidCollider != null) _pilotChairSolidCollider.enabled = true;
+                    SetChairUseableCollidersEnabled(true);
+                    SyncGangwaySafetyGateState();
+                }
             }
         }
 
-        public void RequestExitPilotSeat(PilotChairDeckMode returnDeck = PilotChairDeckMode.UpperDeck)
+        private void EngageSeatedPilotState(Player p)
+        {
+            _pilotViewAnglesNormalized = false;
+            IsPlayerSeated = true;
+            HolsterAndSuppressPlayerTools(true);
+
+            if (_pilotChairSolidCollider != null) _pilotChairSolidCollider.enabled = false;
+            SetChairUseableCollidersEnabled(false);
+            ClearHandReticleSafe();
+
+            if (_sub != null)
+            {
+                _sub.IsPiloting = true;
+                if (_sub.HasPower && !_sub.EngineRunning)
+                {
+                    _sub.SetEngineRunning(true, playVoice: true);
+                }
+            }
+
+            try
+            {
+                MainCameraControl mcc = MainCameraControl.main;
+                if (mcc != null)
+                {
+                    mcc.rotationX = 0f;
+                    mcc.rotationY = 0f;
+                    mcc.ResetCamera();
+                }
+            }
+            catch { }
+
+            if (_seatedDirectOceanActive)
+            {
+                EnableSeatedDirectOceanView(false);
+            }
+            bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
+            if (ARDomeMeshRenderer != null && !viewingExtCam)
+            {
+                ARDomeMeshRenderer.enabled = true;
+            }
+
+            if (p != null)
+            {
+                KeepPlayerLockedInPilotSeat();
+            }
+            UpdateARDomeShaderTint();
+        }
+
+        public void RequestExitPilotSeat(PilotChairDeckMode returnDeck = PilotChairDeckMode.LowerDeck)
         {
             if (!IsPlayerSeated) return;
 
-            // [SCEN-33] Immediately stop accepting throttle inputs on frame 0 of [E] exit so the submarine NEVER surges during the 1.05s chair ascent!
+            // Immediately stop accepting throttle inputs on frame 0 of exit so the submarine NEVER surges during chair movement!
             if (_sub != null)
             {
                 _sub.IsPiloting = false;
@@ -2669,7 +3726,7 @@ namespace AlfaSubMod.Modules
             }
             ClearTorpedoAcousticLock();
 
-            if (AlfaSubController.SuppressHudForScreenshots || Plugin.IsAutomatedTestRunning || !gameObject.activeInHierarchy)
+            if (AlfaSubController.SuppressHudForScreenshots || !gameObject.activeInHierarchy)
             {
                 ExitPilotSeat(returnDeck);
                 return;
@@ -2679,10 +3736,17 @@ namespace AlfaSubMod.Modules
             _seatExitCoroutine = StartCoroutine(ExitPilotSeatSmoothRoutine(returnDeck));
         }
 
+        /// <summary>
+        /// [NEXT-37] Zero-teleport continuous disembarking sequence:
+        /// - Lower Deck (default): chair lowers to LowerDeckLocalY -> player stands & steps forward onto AR Dome deck (0, -1.38, 23.18).
+        /// - Upper Deck: chair rises to UpperDeckLocalY + swivels 180° -> player stands & steps onto Bridge Gangway (0, 1.05, 21.35).
+        /// Releases GroundMotor IN-PLACE without calling Player.SetPosition(19.6m)!
+        /// </summary>
         private IEnumerator ExitPilotSeatSmoothRoutine(PilotChairDeckMode returnDeck)
         {
             _seatExitInProgress = true;
             _seatToggleCooldownUntil = Time.unscaledTime + 1.25f;
+            bool finishedCleanly = false;
             try
             {
                 if (_sub != null)
@@ -2700,19 +3764,86 @@ namespace AlfaSubMod.Modules
                     }
                 }
 
-                float targetY = returnDeck == PilotChairDeckMode.UpperDeck ? UpperDeckLocalY : LowerDeckLocalY;
-                CurrentChairMode = returnDeck;
+                bool toUpper = returnDeck == PilotChairDeckMode.UpperDeck;
+                float targetY = toUpper ? UpperDeckLocalY : LowerDeckLocalY;
+                float targetSwivel = toUpper ? 180f : 0f;
+                CurrentChairMode = toUpper ? PilotChairDeckMode.UpperDeck : PilotChairDeckMode.LowerDeck;
+
                 AlfaSubController.PlayFmodEventOneShot(
                     "event:/sub/cyclops/docking_doors_open",
                     PilotChairPivot != null ? PilotChairPivot.position : transform.position,
                     0.45f);
-                StartSmoothChairElevation(targetY, 1.05f);
 
-                float deadline = Time.unscaledTime + 1.35f;
-                while (IsPlayerSeated && _chairAnimActive && Time.unscaledTime < deadline)
+                if (toUpper && _gangwaySafetyGateCollider != null)
+                {
+                    _gangwaySafetyGateCollider.enabled = false;
+                }
+
+                StartSmoothChairSwivel(targetSwivel, 0.65f);
+                StartSmoothChairElevation(targetY, 0.68f);
+
+                float chairDeadline = Time.unscaledTime + 0.78f;
+                while (IsPlayerSeated && (_chairAnimActive || _chairSwivelAnimActive) && Time.unscaledTime < chairDeadline)
                 {
                     yield return null;
                 }
+
+                Player p = Player.main;
+                if (p == null)
+                {
+                    ExitPilotSeat(returnDeck);
+                    finishedCleanly = true;
+                    yield break;
+                }
+
+                // Transition from seated anchor to smooth stand-up step onto deck (ZERO teleport, ZERO root rotation pollution, P0-09 exact boot height!)
+                Vector3 seatLocal = GetSeatSubLocalAnchor(targetY, targetSwivel);
+                Vector3 standLocal = GetExitDeckLanding(p, returnDeck);
+                float standYaw = toUpper ? 180f : 0f;
+                GetCurrentFirstPersonWorldYawAndPitch(p, out float curSeatWorldYaw, out float curSeatPitch);
+                float startStandLocalYaw = Mathf.DeltaAngle(transform.eulerAngles.y, curSeatWorldYaw);
+
+                IsPlayerSeated = false;
+                EnableSeatedDirectOceanView(false);
+
+                yield return SmoothMovePlayerSubLocalRoutine(p, seatLocal, standLocal, startStandLocalYaw, standYaw, 0.38f, curSeatPitch, 0f);
+
+                if (_sub != null && _sub.SubRigidbody != null)
+                {
+                    if (!_sub.SubRigidbody.isKinematic)
+                    {
+                        _sub.SubRigidbody.velocity = Vector3.zero;
+                        _sub.SubRigidbody.angularVelocity = Vector3.zero;
+                    }
+                    _sub.SubRigidbody.constraints = RigidbodyConstraints.FreezeAll;
+                }
+
+                // Release player walking control in-place with upright Quaternion.identity root + exact camera yaw!
+                float finalWorldYaw = transform.eulerAngles.y + standYaw;
+                PlacePlayerOnExitDeck(p, standLocal);
+                HolsterAndSuppressPlayerTools(false);
+                ReleasePlayerPilotLock(p, finalWorldYaw);
+                _rig?.SetExteriorCollisionWithPlayer(true, force: true);
+
+                _seatToggleCooldownUntil = Time.unscaledTime + 0.30f;
+                _suppressToolInteractUntil = Time.unscaledTime + 0.15f;
+                _chairModeLockedByTest = false;
+                SetChairUseableCollidersEnabled(true);
+                ClearHandReticleSafe();
+
+                // Re-enable chair solid collider & park chair back at SphereCenter once player steps clear
+                _chairReturnParkPending = true;
+                _chairReturnParkAfterTime = Time.unscaledTime + 0.85f;
+                SyncGangwaySafetyGateState();
+
+                if (_sub != null && _sub.InteriorController != null)
+                {
+                    _sub.InteriorController.IgnoreAllUseableCollidersWithPlayer(p, force: true);
+                    Physics.SyncTransforms();
+                }
+
+                UpdateARDomeShaderTint();
+                finishedCleanly = true;
             }
             finally
             {
@@ -2720,13 +3851,45 @@ namespace AlfaSubMod.Modules
                 _seatExitCoroutine = null;
             }
 
-            if (IsPlayerSeated)
+            if (!finishedCleanly && IsPlayerSeated)
             {
                 ExitPilotSeat(returnDeck);
             }
         }
 
-        public void ExitPilotSeat(PilotChairDeckMode returnDeck = PilotChairDeckMode.UpperDeck)
+        private Vector3 GetExitDeckLanding(Player player, PilotChairDeckMode deck)
+        {
+            bool upper = deck == PilotChairDeckMode.UpperDeck;
+            Vector3 landing = upper ? new Vector3(0f, 1.42f, 20.55f) : new Vector3(0f, -1.08f, 22.65f);
+            var capsule = player.groundMotor?.GetComponent<CharacterController>();
+            if (capsule == null) return landing;
+            Vector3 origin = transform.TransformPoint(landing);
+            string floorPrefix = upper ? "Walk_UpperDeck" : "Walk_LowerDeck";
+            float nearest = float.MaxValue;
+            foreach (var hit in Physics.RaycastAll(origin, -transform.up, 2.6f, ~0, QueryTriggerInteraction.Ignore))
+            {
+                if (hit.distance >= nearest || !hit.collider.transform.IsChildOf(transform) ||
+                    !hit.collider.name.StartsWith(floorPrefix, StringComparison.Ordinal)) continue;
+                nearest = hit.distance;
+                Vector3 scale = capsule.transform.lossyScale;
+                float halfHeight = Mathf.Max(capsule.height * Mathf.Abs(scale.y) * 0.5f,
+                    capsule.radius * Mathf.Max(Mathf.Abs(scale.x), Mathf.Abs(scale.z)));
+                float centerOffset = Vector3.Dot(capsule.transform.TransformPoint(capsule.center) - player.transform.position, transform.up);
+                landing.y = transform.InverseTransformPoint(hit.point).y + halfHeight - centerOffset + 0.035f;
+            }
+            return landing;
+        }
+
+        private void PlacePlayerOnExitDeck(Player player, Vector3 landing)
+        {
+            Vector3 world = transform.TransformPoint(landing);
+            if (_sub != null && _sub.InteriorController != null) _sub.InteriorController.EnterSubmarine(player, landing);
+            else player.SetPosition(world);
+            if (player.rigidBody != null) player.rigidBody.position = world;
+            Physics.SyncTransforms();
+        }
+
+        public void ExitPilotSeat(PilotChairDeckMode returnDeck = PilotChairDeckMode.LowerDeck)
         {
             if (_seatEnterCoroutine != null)
             {
@@ -2767,26 +3930,29 @@ namespace AlfaSubMod.Modules
 
             EnableSeatedDirectOceanView(false);
 
+            bool toUpper = returnDeck == PilotChairDeckMode.UpperDeck;
+            float exitYaw = toUpper ? 180f : 0f;
+            float finalWorldYaw = transform.eulerAngles.y + exitYaw;
             Player p = Player.main;
             if (p != null && _sub != null && _sub.InteriorController != null)
             {
-                Vector3 safeLocal = returnDeck == PilotChairDeckMode.UpperDeck
-                    ? new Vector3(0f, 1.38f, 19.6f)
-                    : new Vector3(0f, -1.10f, 19.6f);
-                Vector3 safeWorld = transform.TransformPoint(safeLocal);
-                Quaternion levelYaw = Quaternion.Euler(0f, transform.eulerAngles.y, 0f);
-                p.SetPosition(safeWorld, levelYaw);
+                Vector3 safeLocal = GetExitDeckLanding(p, returnDeck);
+                PlacePlayerOnExitDeck(p, safeLocal);
             }
 
-            ReleasePlayerPilotLock(p);
+            HolsterAndSuppressPlayerTools(false);
+            ReleasePlayerPilotLock(p, finalWorldYaw);
+            if (p != null) _rig?.SetExteriorCollisionWithPlayer(true, force: true);
 
-            if (_pilotChairSolidCollider != null) _pilotChairSolidCollider.enabled = true;
-            if (_pilotChairUseableCollider != null) _pilotChairUseableCollider.enabled = true;
+            SetChairUseableCollidersEnabled(true);
             ClearHandReticleSafe();
             _chairModeLockedByTest = false;
-            CurrentChairMode = returnDeck;
-            float returnTargetY = returnDeck == PilotChairDeckMode.UpperDeck ? UpperDeckLocalY : LowerDeckLocalY;
-            StartSmoothChairElevation(returnTargetY, 1.30f);
+            CurrentChairMode = toUpper ? PilotChairDeckMode.UpperDeck : PilotChairDeckMode.LowerDeck;
+            float returnTargetY = toUpper ? UpperDeckLocalY : LowerDeckLocalY;
+            StartSmoothChairSwivel(0f, 0.25f);
+            StartSmoothChairElevation(returnTargetY, 0.45f);
+            _chairReturnParkPending = true;
+            _chairReturnParkAfterTime = Time.unscaledTime + 0.85f;
 
             if (p != null && _sub != null && _sub.InteriorController != null)
             {
@@ -2801,6 +3967,7 @@ namespace AlfaSubMod.Modules
         {
             BindBridgeReferences();
             _chairModeLockedByTest = true;
+            _chairReturnParkPending = false;
             CurrentChairMode = mode;
             _targetChairY = Mathf.Clamp(
                 mode == PilotChairDeckMode.LowerDeck ? LowerDeckLocalY
@@ -2812,6 +3979,7 @@ namespace AlfaSubMod.Modules
             if (immediate)
             {
                 _chairAnimActive = false;
+                StartSmoothChairSwivel(0f, 0f);
                 if (PilotChairPivot != null)
                 {
                     PilotChairPivot.localPosition = new Vector3(_chairBaseLocalPos.x, _targetChairY, _chairBaseLocalPos.z);
@@ -2820,6 +3988,7 @@ namespace AlfaSubMod.Modules
             }
             else
             {
+                StartSmoothChairSwivel(0f, 0.35f);
                 StartSmoothChairElevation(_targetChairY, 1.30f);
             }
         }
@@ -2832,10 +4001,10 @@ namespace AlfaSubMod.Modules
         public void SetSilentRunningTint(bool crimson)
         {
             _silentRunningTint = crimson;
-            if (crimson && _sonarPulseSphere != null)
+            if (crimson)
             {
-                _sonarPulseSphere.SetActive(false);
                 _sonarPulseTimer = 0f;
+                try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
             }
             if (_pipelineInitialized && !_isShowingLivePortalFeed)
             {
@@ -2844,29 +4013,42 @@ namespace AlfaSubMod.Modules
             UpdateARDomeShaderTint();
         }
 
+        /// <summary>
+        /// [NEXT-46] Triggers authentic vanilla Subnautica Cyclops SonarScreenFX terrain contour pulse
+        /// across the AR Dome OceanPortalCamera and External Cameras (zero solid cyan sphere / white ring!).
+        /// </summary>
         public int TriggerAesaSonarPulse()
         {
             if (_sub != null && !_sub.HasPower) return 0;
-            _sub?.ConsumeEnergy(SonarEnergyCost);
+            if (_upgradeSys == null) _upgradeSys = GetComponent<UpgradeConsoleSystem>();
+
+            float energyCost = (_upgradeSys != null && _upgradeSys.HasSonarModule)
+                ? SonarEnergyCost * 0.5f
+                : SonarEnergyCost;
+            _sub?.ConsumeEnergy(energyCost);
             _sub?.InjectTransientNoise(0.35f, 2.5f);
             _sub?.PlayVoiceAlert(AlfaVoiceAlert.SonarActive);
+            AlfaSoundscapeHarvester.PlayCyclopsSonarPing(transform.position);
 
-            SetupSonarPulseVisual();
             _sonarPulseTimer = SonarPulseDuration;
-            if (_sonarPulseSphere != null)
+
+            if (!_silentRunningTint)
             {
-                bool hideForSilent = _silentRunningTint;
-                _sonarPulseSphere.SetActive(!hideForSilent);
-                if (!hideForSilent)
+                try
                 {
-                    _sonarPulseSphere.transform.localPosition = new Vector3(0f, 0f, 35.5f);
-                    _sonarPulseSphere.transform.localScale = new Vector3(3.5f, 2.75f, 1.125f);
-                    if (_sonarPulseMat != null)
+                    SNCameraRoot.main?.SonarPing();
+                    // Keep indoor dry MainCamera clean so SonarScreenFX only sweeps exterior ocean on AR Dome & ExtCams!
+                    if (_sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside)
                     {
-                        _sonarPulseMat.color = new Color(0.05f, 0.94f, 1.0f, 0.14f);
+                        Camera mc = MainCamera.camera != null ? MainCamera.camera : Camera.main;
+                        SonarScreenFX mainFx = mc != null ? mc.GetComponent<SonarScreenFX>() : null;
+                        if (mainFx != null) mainFx.enabled = false;
+                        Shader.SetGlobalFloat("_SonarPingDistance", 0f);
                     }
                 }
+                catch { }
             }
+
             ScanAesaSonarContacts();
             UpdateARDomeShaderTint();
             return _sonarContacts.Count;
@@ -2878,8 +4060,9 @@ namespace AlfaSubMod.Modules
             _sonarVisitedEntities.Clear();
             Vector3 bowOrigin = transform.TransformPoint(new Vector3(0f, 0f, 28.5f));
 
-            // USER-FIX-18 & USER-FIX-102: Cap AESA active sonar at 200m and scan via zero-GC OverlapSphereNonAlloc + GetComponentInParent!
-            float effectiveSonarRange = Mathf.Min(AesaSonarRange, MaxSonarRangeMeters);
+            if (_upgradeSys == null) _upgradeSys = GetComponent<UpgradeConsoleSystem>();
+            float rangeBonus = (_upgradeSys != null && _upgradeSys.HasSonarModule) ? 60f : 0f;
+            float effectiveSonarRange = Mathf.Min(AesaSonarRange + rangeBonus, MaxSonarRangeMeters + rangeBonus);
             int overlapMask = ~((1 << LayerID.Player) | (1 << LayerID.Useable));
             int hitCount = Physics.OverlapSphereNonAlloc(bowOrigin, effectiveSonarRange, _sonarOverlapBuffer, overlapMask, QueryTriggerInteraction.Ignore);
 
@@ -2903,7 +4086,7 @@ namespace AlfaSubMod.Modules
                         DistanceMeters = dist,
                         Category = SonarContactCategory.HostileLeviathan,
                         HighlightColor = new Color(1.0f, 0.15f, 0.25f),
-                        Label = AlfaLoc.Pick($"HOSTILE ({dist:0}m)", $"敌对目标 ({dist:0}m)")
+                        Label = AlfaLoc.Pick($"HOSTILE ({dist:0}m)", $"敌对目标 ({dist:0}m)", $"УГРОЗА ({dist:0} м)")
                     });
                     continue;
                 }
@@ -2918,7 +4101,7 @@ namespace AlfaSubMod.Modules
                         DistanceMeters = dist,
                         Category = SonarContactCategory.PassiveCreature,
                         HighlightColor = new Color(0.15f, 1.0f, 0.55f),
-                        Label = AlfaLoc.Pick($"FAUNA ({dist:0}m)", $"海洋生物 ({dist:0}m)")
+                        Label = AlfaLoc.Pick($"FAUNA ({dist:0}m)", $"海洋生物 ({dist:0}m)", $"ФАУНА ({dist:0} м)")
                     });
                     continue;
                 }
@@ -2940,7 +4123,7 @@ namespace AlfaSubMod.Modules
                         DistanceMeters = dist,
                         Category = SonarContactCategory.ResourceNode,
                         HighlightColor = new Color(1.0f, 0.82f, 0.15f),
-                        Label = AlfaLoc.Pick($"RESOURCE ({dist:0}m)", $"矿产资源 ({dist:0}m)")
+                        Label = AlfaLoc.Pick($"RESOURCE ({dist:0}m)", $"矿产资源 ({dist:0}m)", $"РЕСУРС ({dist:0} м)")
                     });
                 }
                 else if (checkName.IndexOf("Wreck", StringComparison.OrdinalIgnoreCase) >= 0 ||
@@ -2952,7 +4135,7 @@ namespace AlfaSubMod.Modules
                         DistanceMeters = dist,
                         Category = SonarContactCategory.WreckOrPrecursor,
                         HighlightColor = new Color(0.85f, 0.30f, 1.0f),
-                        Label = AlfaLoc.Pick($"STRUCTURE ({dist:0}m)", $"结构/残骸 ({dist:0}m)")
+                        Label = AlfaLoc.Pick($"STRUCTURE ({dist:0}m)", $"结构/残骸 ({dist:0}m)", $"ОБЪЕКТ ({dist:0} м)")
                     });
                 }
             }
@@ -2983,7 +4166,7 @@ namespace AlfaSubMod.Modules
                         DistanceMeters = bestDist,
                         Category = SonarContactCategory.Terrain,
                         HighlightColor = new Color(0.08f, 0.90f, 1.0f),
-                        Label = AlfaLoc.Pick($"TERRAIN {bestDist:0}m", $"海底地形 {bestDist:0}m")
+                        Label = AlfaLoc.Pick($"TERRAIN {bestDist:0}m", $"海底地形 {bestDist:0}m", $"РЕЛЬЕФ {bestDist:0} м")
                     });
                 }
             }
@@ -3003,6 +4186,7 @@ namespace AlfaSubMod.Modules
         private const int MaxThreatRoseBlips = 12;
         private const int ChambersPerMiniDrum = 8;
         private static readonly string[] CompassCardinals = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+        private static readonly string[] RussianCompassCardinals = { "С", "СВ", "В", "ЮВ", "Ю", "ЮЗ", "З", "СЗ" };
         private static Sprite _diamondSolidSprite;
         private static Sprite _diamondOutlineSprite;
 
@@ -3021,11 +4205,31 @@ namespace AlfaSubMod.Modules
             public Image Img;
         }
 
+        private const int LeftHotkeyRowCount = 9;
+        private const int RightControlCellCount = 10;
+
+        private sealed class LeftHotkeyRowWidget
+        {
+            public Image RowBg;
+            public Image RowRim;
+            public Image KeyBadgeBg;
+            public TextMeshProUGUI KeyBadgeText;
+            public Image IconImg;
+            public TextMeshProUGUI LabelText;
+            public TextMeshProUGUI StateText;
+        }
+
+        private sealed class RightControlCellWidget
+        {
+            public Image CellBg;
+            public TextMeshProUGUI KeyText;
+            public TextMeshProUGUI DescText;
+        }
+
         private GameObject _pilotHudCanvasGo;
         private RectTransform _pilotHudRootRt;
+        private RectTransform _bowReference;
         private GameObject _pilotHelmPodsRootGo;
-        private GameObject _pilotBottomLegendGo;
-        private TextMeshProUGUI _pilotBottomLegendText;
         private RectTransform _sonarContactsLayerRt;
         private bool _cyclopsHelmSpritesApplied;
 
@@ -3050,7 +4254,7 @@ namespace AlfaSubMod.Modules
         private float _lockGraceTimer;
         private readonly RaycastHit[] _lockCastHits = new RaycastHit[16];
 
-        // Left Pod refs (Depth, Speed Mode, Hull Integrity + TrackRing, Fire & Creature Warnings)
+        // Left Pod refs (Telemetry Header + [1]~[9] Numbered Systems & Upgrades + Installed Modules Strip)
         private Image _leftPodRimImg;
         private TextMeshProUGUI _leftHeaderText;
         private TextMeshProUGUI _leftDepthTagText;
@@ -3068,8 +4272,15 @@ namespace AlfaSubMod.Modules
         private Image _leftCreatureWarnBg;
         private Image _leftCreatureWarnIcon;
         private TextMeshProUGUI _leftCreatureWarnText;
+        private readonly LeftHotkeyRowWidget[] _leftHotkeyRows = new LeftHotkeyRowWidget[LeftHotkeyRowCount];
+        private TextMeshProUGUI _leftPassiveUpgradesHeaderText;
+        private TextMeshProUGUI _leftPassiveUpgradesListText;
+        private readonly List<string> _scratchUpgradeBadges = new List<string>(12);
+        private int _cachedUpgradeHudHash = int.MinValue;
+        private string _cachedUpgradeHudHeader = string.Empty;
+        private string _cachedUpgradeHudSummary = string.Empty;
 
-        // Right Pod refs (Power, Acoustic Noise + TrackRing, 4 Tactical Status Pills)
+        // Right Pod refs (Power, Acoustic Noise, 4 Mode Pills, and Relocated Helm Controls Grid)
         private Image _rightPodRimImg;
         private TextMeshProUGUI _rightHeaderText;
         private Image _rightPowerBarFill;
@@ -3078,14 +4289,16 @@ namespace AlfaSubMod.Modules
         private Image _rightNoiseTrackRing;
         private Image _rightNoiseArcBadge;
         private TextMeshProUGUI _rightNoiseValueText;
+        private Image _pillFlightModeBg;
+        private TextMeshProUGUI _pillFlightModeText;
         private Image _pillSilentBg;
         private TextMeshProUGUI _pillSilentText;
-        private Image _pillShieldBg;
-        private TextMeshProUGUI _pillShieldText;
-        private Image _pillSonarBg;
-        private TextMeshProUGUI _pillSonarText;
         private Image _pillAutoLevelBg;
         private TextMeshProUGUI _pillAutoLevelText;
+        private Image _pillFloodlightsBg;
+        private TextMeshProUGUI _pillFloodlightsText;
+        private TextMeshProUGUI _rightControlsSubheaderText;
+        private readonly RightControlCellWidget[] _rightControlCells = new RightControlCellWidget[RightControlCellCount];
 
         // [B2-03] 128x128px Dual-Ring Acoustic Threat Rose (above Right Pod, 0 GC pooled blips)
         private GameObject _threatRoseHolderGo;
@@ -3113,7 +4326,8 @@ namespace AlfaSubMod.Modules
         private TextMeshProUGUI _ordnancePillText;
         private RevolverTorpedoSystem _torpedoSys;
         private DecoyLauncherSystem _decoySys;
-        private float _proximitySampleTimer;
+        private float _nextProximitySample;
+        private float _nextHelmReadout;
         public float ProximityBowMeters { get; private set; } = 99f;
         public float ProximitySternMeters { get; private set; } = 99f;
         public float ProximityKeelMeters { get; private set; } = 99f;
@@ -3333,6 +4547,17 @@ namespace AlfaSubMod.Modules
 
             _pilotHudRootRt = _pilotHudCanvasGo.GetComponent<RectTransform>();
 
+            var bowDot = new GameObject("HullForwardReference", typeof(RectTransform), typeof(Image));
+            _bowReference = bowDot.GetComponent<RectTransform>();
+            _bowReference.SetParent(_pilotHudRootRt, false);
+            _bowReference.anchorMin = _bowReference.anchorMax = new Vector2(0.5f, 0.5f);
+            Canvas.willRenderCanvases += UpdateBowReference;
+            _bowReference.sizeDelta = new Vector2(9f, 9f);
+            Image dot = bowDot.GetComponent<Image>();
+            dot.sprite = AlfaVanillaUiTheme.GetSolidDiscSprite();
+            dot.color = new Color(0.70f, 1f, 0.90f, 1f);
+            dot.raycastTarget = false;
+
             // 1. AESA Sonar Contact Reticle Projection Layer (full 1920x1080 overlay)
             GameObject sonarLayerGo = new GameObject("SonarContactsLayer");
             sonarLayerGo.transform.SetParent(_pilotHudCanvasGo.transform, false);
@@ -3406,7 +4631,7 @@ namespace AlfaSubMod.Modules
             BuildProximityAndOrdnanceCapsules(podsRt);
             BuildRightThreatRose(podsRt);
             BuildAutoReversePipWindow(podsRt);
-            BuildBottomLegendPill(podsRt);
+            // [NEXT-44] Bottom-center legend bar permanently removed; controls now live cleanly inside Right Panel!
 
             TryApplyCyclopsHelmSprites();
             _pilotHudCanvasGo.SetActive(false);
@@ -3530,7 +4755,7 @@ namespace AlfaSubMod.Modules
             _torpLockLabelText = AlfaVanillaUiTheme.CreateTmpText(
                 _torpLockWidgetRt,
                 "LockLabel",
-                "LOCKED",
+                AlfaLoc.Pick("LOCKED", "已锁定", "ЗАХВАТ"),
                 13f,
                 AlfaVanillaUiTheme.AccentRed,
                 TextAlignmentOptions.Center,
@@ -3568,7 +4793,7 @@ namespace AlfaSubMod.Modules
             _topCompassText = AlfaVanillaUiTheme.CreateTmpText(
                 compRt,
                 "CompassText",
-                "ALFA-705 HELM  •  HDG 000° N  •  AR DOME 1.5×",
+                AlfaLoc.Pick("ALFA-705 HELM  •  HDG 000° N  •  AR DOME 1.5×", "阿尔法-705 舰桥 • 航向 000° 北 • 全景球幕 1.5×", "АЛЬФА-705 • КУРС 000° С • ПАНОРАМА 1,5×"),
                 16f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Center,
@@ -3578,16 +4803,24 @@ namespace AlfaSubMod.Modules
             _topCompassText.rectTransform.offsetMax = new Vector2(-16f, 0f);
         }
 
+        /// <summary>
+        /// [NEXT-44] Left HUD Panel (anchored cleanly above Subnautica's bottom-left Health/O2 rings):
+        ///   1. Compact Depth / Speed / Hull Integrity / Fire & Threat Alerts header
+        ///   2. [1]~[9] Numbered Quick-Action Rows:
+        ///      [1] Ahead Slow • [2] Ahead Standard • [3] Ahead Flank • [4] Fire Suppression • [5] Auto-Repair
+        ///      [6] Energy Shield • [7] Cyclops Sonar • [8] Launch Decoy • [9] MHD Supercavitation Overdrive
+        ///   3. Live Installed Upgrade Modules summary box (8-slot console status)
+        /// </summary>
         private void BuildLeftTelemetryPod(RectTransform parent)
         {
             GameObject holder = new GameObject("LeftTelemetryPod_Holder");
             holder.transform.SetParent(parent, false);
             RectTransform hrt = holder.AddComponent<RectTransform>();
-            hrt.anchorMin = new Vector2(0f, 0f);
-            hrt.anchorMax = new Vector2(0f, 0f);
-            hrt.pivot = new Vector2(0f, 0f);
-            hrt.anchoredPosition = new Vector2(48f, 48f);
-            hrt.sizeDelta = new Vector2(360f, 190f);
+            hrt.anchorMin = new Vector2(0f, 0.5f);
+            hrt.anchorMax = new Vector2(0f, 0.5f);
+            hrt.pivot = new Vector2(0f, 0.5f);
+            hrt.anchoredPosition = new Vector2(28f, 34f);
+            hrt.sizeDelta = new Vector2(376f, 560f);
 
             Image card = AlfaVanillaUiTheme.CreateAlterraGlassCard(
                 holder.transform,
@@ -3601,8 +4834,8 @@ namespace AlfaSubMod.Modules
             _leftHeaderText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "Header",
-                "PROPULSION & DEPTH  •  6× PUMP-JET",
-                12.5f,
+                AlfaLoc.Pick("PROPULSION, HULL & [1-9] SYSTEMS", "推进、船体与 [1-9] 系统快捷面板", "ХОД, КОРПУС И СИСТЕМЫ [1–9]"),
+                12f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold,
@@ -3610,51 +4843,51 @@ namespace AlfaSubMod.Modules
             _leftHeaderText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _leftHeaderText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _leftHeaderText.rectTransform.pivot = new Vector2(0.5f, 1f);
-            _leftHeaderText.rectTransform.anchoredPosition = new Vector2(0f, -10f);
-            _leftHeaderText.rectTransform.sizeDelta = new Vector2(-32f, 18f);
+            _leftHeaderText.rectTransform.anchoredPosition = new Vector2(0f, -8f);
+            _leftHeaderText.rectTransform.sizeDelta = new Vector2(-24f, 18f);
 
             // Depth readout
             _leftDepthTagText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "DepthTag",
-                "DEPTH",
-                12.5f,
+                AlfaLoc.Pick("DEPTH", "当前水深", "ГЛУБИНА"),
+                12f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
             _leftDepthTagText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _leftDepthTagText.rectTransform.anchorMax = new Vector2(0f, 1f);
             _leftDepthTagText.rectTransform.pivot = new Vector2(0f, 1f);
-            _leftDepthTagText.rectTransform.anchoredPosition = new Vector2(16f, -34f);
-            _leftDepthTagText.rectTransform.sizeDelta = new Vector2(68f, 26f);
+            _leftDepthTagText.rectTransform.anchoredPosition = new Vector2(12f, -29f);
+            _leftDepthTagText.rectTransform.sizeDelta = new Vector2(68f, 22f);
 
             _leftDepthValueText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "DepthValue",
-                "0m / 1700m",
-                21f,
+                AlfaLoc.Pick("0m / 1700m", "0m / 1700m", "0 м / 1700 м"),
+                18.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Right,
                 FontStyles.Bold);
             _leftDepthValueText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _leftDepthValueText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _leftDepthValueText.rectTransform.pivot = new Vector2(1f, 1f);
-            _leftDepthValueText.rectTransform.anchoredPosition = new Vector2(-16f, -31f);
-            _leftDepthValueText.rectTransform.sizeDelta = new Vector2(-90f, 28f);
+            _leftDepthValueText.rectTransform.anchoredPosition = new Vector2(-12f, -27f);
+            _leftDepthValueText.rectTransform.sizeDelta = new Vector2(-84f, 24f);
 
             // Speed Mode capsule + m/s readout
             _leftSpeedPillBg = CreateSlicedPill(card.transform, "SpeedModePill", AlfaVanillaUiTheme.CardActiveFill, out RectTransform spRt);
             spRt.anchorMin = new Vector2(0f, 1f);
             spRt.anchorMax = new Vector2(0f, 1f);
             spRt.pivot = new Vector2(0f, 1f);
-            spRt.anchoredPosition = new Vector2(16f, -66f);
-            spRt.sizeDelta = new Vector2(182f, 28f);
+            spRt.anchoredPosition = new Vector2(12f, -54f);
+            spRt.sizeDelta = new Vector2(182f, 24f);
 
             _leftSpeedPillText = AlfaVanillaUiTheme.CreateTmpText(
                 spRt,
                 "ModeLabel",
-                "AHEAD STANDARD",
-                13.5f,
+                AlfaLoc.Pick("AHEAD STANDARD", "标准巡航 2/3", "СРЕДНИЙ ВПЕРЁД"),
+                12.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Center,
                 FontStyles.Bold);
@@ -3662,26 +4895,26 @@ namespace AlfaSubMod.Modules
             _leftSpeedMsText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "SpeedMs",
-                "SPD 0.0 m/s",
-                15f,
+                AlfaLoc.Pick("SPD 0.0 m/s", "航速 0.0 m/s", "ХОД 0,0 м/с"),
+                14f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Right,
                 FontStyles.Bold);
             _leftSpeedMsText.rectTransform.anchorMin = new Vector2(1f, 1f);
             _leftSpeedMsText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _leftSpeedMsText.rectTransform.pivot = new Vector2(1f, 1f);
-            _leftSpeedMsText.rectTransform.anchoredPosition = new Vector2(-16f, -66f);
-            _leftSpeedMsText.rectTransform.sizeDelta = new Vector2(138f, 28f);
+            _leftSpeedMsText.rectTransform.anchoredPosition = new Vector2(-12f, -54f);
+            _leftSpeedMsText.rectTransform.sizeDelta = new Vector2(148f, 24f);
 
-            // [B3-03] Dark-cyan 100% TrackRing behind Hull Integrity radial arc badge
+            // Hull Integrity radial arc badge + progress bar
             GameObject hullTrackRingGo = new GameObject("HullArcTrackRing");
             hullTrackRingGo.transform.SetParent(card.transform, false);
             RectTransform htrRt = hullTrackRingGo.AddComponent<RectTransform>();
             htrRt.anchorMin = new Vector2(0f, 1f);
             htrRt.anchorMax = new Vector2(0f, 1f);
             htrRt.pivot = new Vector2(0f, 0.5f);
-            htrRt.anchoredPosition = new Vector2(16f, -116f);
-            htrRt.sizeDelta = new Vector2(26f, 26f);
+            htrRt.anchoredPosition = new Vector2(12f, -92f);
+            htrRt.sizeDelta = new Vector2(22f, 22f);
             _leftHullTrackRing = hullTrackRingGo.AddComponent<Image>();
             _leftHullTrackRing.sprite = AlfaVanillaUiTheme.GetRadialRingSprite();
             _leftHullTrackRing.preserveAspect = true;
@@ -3694,8 +4927,8 @@ namespace AlfaSubMod.Modules
             haRt.anchorMin = new Vector2(0f, 1f);
             haRt.anchorMax = new Vector2(0f, 1f);
             haRt.pivot = new Vector2(0f, 0.5f);
-            haRt.anchoredPosition = new Vector2(16f, -116f);
-            haRt.sizeDelta = new Vector2(26f, 26f);
+            haRt.anchoredPosition = new Vector2(12f, -92f);
+            haRt.sizeDelta = new Vector2(22f, 22f);
             _leftHullArcBadge = hullArcGo.AddComponent<Image>();
             _leftHullArcBadge.sprite = AlfaVanillaUiTheme.GetRadialRingSprite();
             _leftHullArcBadge.type = Image.Type.Filled;
@@ -3709,23 +4942,23 @@ namespace AlfaSubMod.Modules
             _leftHullPctText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "HullPct",
-                "HULL 100%",
-                13.5f,
+                AlfaLoc.Pick("HULL 100%", "船体 100%", "КОРПУС 100%"),
+                12.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
             _leftHullPctText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _leftHullPctText.rectTransform.anchorMax = new Vector2(0f, 1f);
             _leftHullPctText.rectTransform.pivot = new Vector2(0f, 0.5f);
-            _leftHullPctText.rectTransform.anchoredPosition = new Vector2(48f, -110f);
-            _leftHullPctText.rectTransform.sizeDelta = new Vector2(110f, 20f);
+            _leftHullPctText.rectTransform.anchoredPosition = new Vector2(40f, -86f);
+            _leftHullPctText.rectTransform.sizeDelta = new Vector2(118f, 18f);
 
             Image hullTrack = CreateSlicedPill(card.transform, "HullBarTrack", new Color(0.02f, 0.08f, 0.13f, 0.92f), out RectTransform htRt);
             htRt.anchorMin = new Vector2(0f, 1f);
             htRt.anchorMax = new Vector2(1f, 1f);
             htRt.pivot = new Vector2(0f, 0.5f);
-            htRt.anchoredPosition = new Vector2(48f, -126f);
-            htRt.sizeDelta = new Vector2(-64f, 10f);
+            htRt.anchoredPosition = new Vector2(40f, -100f);
+            htRt.sizeDelta = new Vector2(-52f, 8f);
             _ = hullTrack;
 
             GameObject hullFillGo = new GameObject("HullBarFill");
@@ -3744,13 +4977,13 @@ namespace AlfaSubMod.Modules
             _leftHullBarFill.color = AlfaVanillaUiTheme.AccentEmerald;
             _leftHullBarFill.raycastTarget = false;
 
-            // Bottom warning capsules (FIRE + CREATURE ATTACK)
+            // Compact warning capsules (FIRE + CREATURE/BREACH)
             _leftFireWarnBg = CreateSlicedPill(card.transform, "FireWarnPill", AlfaVanillaUiTheme.CardIdleFill, out RectTransform fwRt);
-            fwRt.anchorMin = new Vector2(0f, 0f);
-            fwRt.anchorMax = new Vector2(0f, 0f);
-            fwRt.pivot = new Vector2(0f, 0f);
-            fwRt.anchoredPosition = new Vector2(16f, 12f);
-            fwRt.sizeDelta = new Vector2(158f, 30f);
+            fwRt.anchorMin = new Vector2(0f, 1f);
+            fwRt.anchorMax = new Vector2(0f, 1f);
+            fwRt.pivot = new Vector2(0f, 1f);
+            fwRt.anchoredPosition = new Vector2(12f, -112f);
+            fwRt.sizeDelta = new Vector2(172f, 24f);
 
             GameObject fwIconGo = new GameObject("Icon");
             fwIconGo.transform.SetParent(fwRt, false);
@@ -3758,8 +4991,8 @@ namespace AlfaSubMod.Modules
             fwiRt.anchorMin = new Vector2(0f, 0.5f);
             fwiRt.anchorMax = new Vector2(0f, 0.5f);
             fwiRt.pivot = new Vector2(0f, 0.5f);
-            fwiRt.anchoredPosition = new Vector2(8f, 0f);
-            fwiRt.sizeDelta = new Vector2(20f, 20f);
+            fwiRt.anchoredPosition = new Vector2(7f, 0f);
+            fwiRt.sizeDelta = new Vector2(16f, 16f);
             _leftFireWarnIcon = fwIconGo.AddComponent<Image>();
             _leftFireWarnIcon.sprite = AlfaVanillaUiTheme.GetTechSprite(TechType.FireExtinguisher);
             _leftFireWarnIcon.preserveAspect = true;
@@ -3768,20 +5001,20 @@ namespace AlfaSubMod.Modules
             _leftFireWarnText = AlfaVanillaUiTheme.CreateTmpText(
                 fwRt,
                 "Label",
-                "FIRE CLEAR",
-                12f,
+                AlfaLoc.Pick("FIRE CLEAR", "无火情", "ПОЖАРОВ НЕТ"),
+                11.5f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
-            _leftFireWarnText.rectTransform.offsetMin = new Vector2(33f, 0f);
-            _leftFireWarnText.rectTransform.offsetMax = new Vector2(-8f, 0f);
+            _leftFireWarnText.rectTransform.offsetMin = new Vector2(28f, 0f);
+            _leftFireWarnText.rectTransform.offsetMax = new Vector2(-6f, 0f);
 
             _leftCreatureWarnBg = CreateSlicedPill(card.transform, "CreatureWarnPill", AlfaVanillaUiTheme.CardIdleFill, out RectTransform cwRt);
-            cwRt.anchorMin = new Vector2(1f, 0f);
-            cwRt.anchorMax = new Vector2(1f, 0f);
-            cwRt.pivot = new Vector2(1f, 0f);
-            cwRt.anchoredPosition = new Vector2(-16f, 12f);
-            cwRt.sizeDelta = new Vector2(162f, 30f);
+            cwRt.anchorMin = new Vector2(1f, 1f);
+            cwRt.anchorMax = new Vector2(1f, 1f);
+            cwRt.pivot = new Vector2(1f, 1f);
+            cwRt.anchoredPosition = new Vector2(-12f, -112f);
+            cwRt.sizeDelta = new Vector2(172f, 24f);
 
             GameObject cwIconGo = new GameObject("Icon");
             cwIconGo.transform.SetParent(cwRt, false);
@@ -3789,8 +5022,8 @@ namespace AlfaSubMod.Modules
             cwiRt.anchorMin = new Vector2(0f, 0.5f);
             cwiRt.anchorMax = new Vector2(0f, 0.5f);
             cwiRt.pivot = new Vector2(0f, 0.5f);
-            cwiRt.anchoredPosition = new Vector2(8f, 0f);
-            cwiRt.sizeDelta = new Vector2(20f, 20f);
+            cwiRt.anchoredPosition = new Vector2(7f, 0f);
+            cwiRt.sizeDelta = new Vector2(16f, 16f);
             _leftCreatureWarnIcon = cwIconGo.AddComponent<Image>();
             _leftCreatureWarnIcon.sprite = AlfaVanillaUiTheme.GetTechSprite(TechType.CyclopsShieldModule);
             _leftCreatureWarnIcon.preserveAspect = true;
@@ -3799,15 +5032,159 @@ namespace AlfaSubMod.Modules
             _leftCreatureWarnText = AlfaVanillaUiTheme.CreateTmpText(
                 cwRt,
                 "Label",
-                "THREAT CLEAR",
-                12f,
+                AlfaLoc.Pick("THREAT CLEAR", "周边安全", "УГРОЗ НЕТ"),
+                11.5f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
-            _leftCreatureWarnText.rectTransform.offsetMin = new Vector2(33f, 0f);
-            _leftCreatureWarnText.rectTransform.offsetMax = new Vector2(-8f, 0f);
+            _leftCreatureWarnText.rectTransform.offsetMin = new Vector2(28f, 0f);
+            _leftCreatureWarnText.rectTransform.offsetMax = new Vector2(-6f, 0f);
+
+            // [NEXT-44] 9 Dedicated [1]~[9] Hotkey Rows (Speed 1-3, Fire Supp, Auto-Repair, Shield, Sonar, Decoy, MHD Boost)
+            TechType[] rowIconTypes =
+            {
+                TechType.PowerUpgradeModule,
+                TechType.Cyclops,
+                TechType.ReactorRod,
+                TechType.CyclopsFireSuppressionModule,
+                TechType.Welder,
+                TechType.CyclopsShieldModule,
+                TechType.CyclopsSonarModule,
+                TechType.CyclopsDecoy,
+                TechType.PrecursorIonPowerCell
+            };
+
+            for (int i = 0; i < LeftHotkeyRowCount; i++)
+            {
+                float rowTopY = -144f - i * 36.5f;
+                Image rowBg = CreateSlicedPill(card.transform, $"HotkeyRow_{i + 1}", new Color(0.02f, 0.11f, 0.17f, 0.72f), out RectTransform rrt);
+                rrt.anchorMin = new Vector2(0f, 1f);
+                rrt.anchorMax = new Vector2(1f, 1f);
+                rrt.pivot = new Vector2(0.5f, 1f);
+                rrt.anchoredPosition = new Vector2(0f, rowTopY);
+                rrt.sizeDelta = new Vector2(-24f, 33f);
+
+                GameObject rimGo = new GameObject("Rim");
+                rimGo.transform.SetParent(rrt, false);
+                RectTransform rimRt = rimGo.AddComponent<RectTransform>();
+                rimRt.anchorMin = Vector2.zero;
+                rimRt.anchorMax = Vector2.one;
+                rimRt.offsetMin = Vector2.zero;
+                rimRt.offsetMax = Vector2.zero;
+                Image rowRim = rimGo.AddComponent<Image>();
+                rowRim.sprite = AlfaVanillaUiTheme.GetRoundedOutlineSprite();
+                rowRim.type = Image.Type.Sliced;
+                rowRim.color = new Color(0.10f, 0.42f, 0.54f, 0.36f);
+                rowRim.raycastTarget = false;
+
+                Image keyBg = CreateSlicedPill(rrt, "KeyCap", new Color(0.05f, 0.24f, 0.34f, 0.94f), out RectTransform krt);
+                krt.anchorMin = new Vector2(0f, 0.5f);
+                krt.anchorMax = new Vector2(0f, 0.5f);
+                krt.pivot = new Vector2(0f, 0.5f);
+                krt.anchoredPosition = new Vector2(6f, 0f);
+                krt.sizeDelta = new Vector2(26f, 22f);
+
+                TextMeshProUGUI keyTxt = AlfaVanillaUiTheme.CreateTmpText(
+                    krt,
+                    "KeyText",
+                    $"{i + 1}",
+                    12.5f,
+                    AlfaVanillaUiTheme.TextBright,
+                    TextAlignmentOptions.Center,
+                    FontStyles.Bold);
+
+                GameObject iconGo = new GameObject("TechIcon");
+                iconGo.transform.SetParent(rrt, false);
+                RectTransform irt = iconGo.AddComponent<RectTransform>();
+                irt.anchorMin = new Vector2(0f, 0.5f);
+                irt.anchorMax = new Vector2(0f, 0.5f);
+                irt.pivot = new Vector2(0f, 0.5f);
+                irt.anchoredPosition = new Vector2(37f, 0f);
+                irt.sizeDelta = new Vector2(20f, 20f);
+                Image iconImg = iconGo.AddComponent<Image>();
+                iconImg.sprite = AlfaVanillaUiTheme.GetTechSprite(rowIconTypes[i]) ?? AlfaVanillaUiTheme.GetSolidDiscSprite();
+                iconImg.preserveAspect = true;
+                iconImg.raycastTarget = false;
+
+                TextMeshProUGUI lblTxt = AlfaVanillaUiTheme.CreateTmpText(
+                    rrt,
+                    "ActionLabel",
+                    "",
+                    12.2f,
+                    AlfaVanillaUiTheme.TextBright,
+                    TextAlignmentOptions.Left,
+                    FontStyles.Bold);
+                lblTxt.rectTransform.offsetMin = new Vector2(62f, 0f);
+                lblTxt.rectTransform.offsetMax = new Vector2(-94f, 0f);
+
+                TextMeshProUGUI stTxt = AlfaVanillaUiTheme.CreateTmpText(
+                    rrt,
+                    "StateLabel",
+                    "",
+                    11.2f,
+                    AlfaVanillaUiTheme.TextCyan,
+                    TextAlignmentOptions.Right,
+                    FontStyles.Bold);
+                stTxt.rectTransform.anchorMin = new Vector2(1f, 0f);
+                stTxt.rectTransform.anchorMax = new Vector2(1f, 1f);
+                stTxt.rectTransform.pivot = new Vector2(1f, 0.5f);
+                stTxt.rectTransform.anchoredPosition = new Vector2(-8f, 0f);
+                stTxt.rectTransform.sizeDelta = new Vector2(88f, 0f);
+
+                _leftHotkeyRows[i] = new LeftHotkeyRowWidget
+                {
+                    RowBg = rowBg,
+                    RowRim = rowRim,
+                    KeyBadgeBg = keyBg,
+                    KeyBadgeText = keyTxt,
+                    IconImg = iconImg,
+                    LabelText = lblTxt,
+                    StateText = stTxt
+                };
+            }
+
+            // Bottom strip inside Left Pod: Live Installed Passive / Console Upgrade Modules overview
+            Image upgBoxBg = CreateSlicedPill(card.transform, "InstalledUpgradesBox", new Color(0.02f, 0.09f, 0.14f, 0.86f), out RectTransform uRt);
+            uRt.anchorMin = new Vector2(0f, 0f);
+            uRt.anchorMax = new Vector2(1f, 0f);
+            uRt.pivot = new Vector2(0.5f, 0f);
+            uRt.anchoredPosition = new Vector2(0f, 10f);
+            uRt.sizeDelta = new Vector2(-24f, 70f);
+            _ = upgBoxBg;
+
+            _leftPassiveUpgradesHeaderText = AlfaVanillaUiTheme.CreateTmpText(
+                uRt,
+                "UpgradesHeader",
+                AlfaLoc.Pick("INSTALLED UPGRADES (0/8)", "已安装升级模块 (0/8)", "МОДУЛИ УЛУЧШЕНИЯ (0/8)"),
+                10.8f,
+                AlfaVanillaUiTheme.TextMuted,
+                TextAlignmentOptions.Left,
+                FontStyles.Bold);
+            _leftPassiveUpgradesHeaderText.rectTransform.anchorMin = new Vector2(0f, 1f);
+            _leftPassiveUpgradesHeaderText.rectTransform.anchorMax = new Vector2(1f, 1f);
+            _leftPassiveUpgradesHeaderText.rectTransform.pivot = new Vector2(0.5f, 1f);
+            _leftPassiveUpgradesHeaderText.rectTransform.anchoredPosition = new Vector2(0f, -5f);
+            _leftPassiveUpgradesHeaderText.rectTransform.sizeDelta = new Vector2(-18f, 16f);
+
+            _leftPassiveUpgradesListText = AlfaVanillaUiTheme.CreateTmpText(
+                uRt,
+                "UpgradesList",
+                "—",
+                11.2f,
+                AlfaVanillaUiTheme.TextCyan,
+                TextAlignmentOptions.TopLeft,
+                FontStyles.Bold);
+            _leftPassiveUpgradesListText.enableWordWrapping = true;
+            _leftPassiveUpgradesListText.rectTransform.offsetMin = new Vector2(9f, 5f);
+            _leftPassiveUpgradesListText.rectTransform.offsetMax = new Vector2(-9f, -22f);
         }
 
+        /// <summary>
+        /// [NEXT-44] Right HUD Panel:
+        ///   1. Reactor Power & Thermal Load + Acoustic Noise Radius bars
+        ///   2. 2x2 Mode Pills: [F] Flight Mode, [X] Silent Running, [Z] Depth Hold, [L] Floodlights
+        ///   3. Relocated Helm & Weapons Controls Grid (freeing bottom-center 100% clear!)
+        /// </summary>
         private void BuildRightTelemetryPod(RectTransform parent)
         {
             GameObject holder = new GameObject("RightTelemetryPod_Holder");
@@ -3816,8 +5193,8 @@ namespace AlfaSubMod.Modules
             hrt.anchorMin = new Vector2(1f, 0f);
             hrt.anchorMax = new Vector2(1f, 0f);
             hrt.pivot = new Vector2(1f, 0f);
-            hrt.anchoredPosition = new Vector2(-48f, 48f);
-            hrt.sizeDelta = new Vector2(360f, 190f);
+            hrt.anchoredPosition = new Vector2(-28f, 28f);
+            hrt.sizeDelta = new Vector2(396f, 398f);
 
             Image card = AlfaVanillaUiTheme.CreateAlterraGlassCard(
                 holder.transform,
@@ -3831,38 +5208,38 @@ namespace AlfaSubMod.Modules
             _rightHeaderText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "Header",
-                "REACTOR, ACOUSTICS & TACTICAL",
-                12.5f,
+                AlfaLoc.Pick("REACTOR, ACOUSTICS & HELM CONTROLS", "核反应堆、声学与操控总览", "РЕАКТОР, АКУСТИКА И УПРАВЛЕНИЕ"),
+                12f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
             _rightHeaderText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _rightHeaderText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _rightHeaderText.rectTransform.pivot = new Vector2(0.5f, 1f);
-            _rightHeaderText.rectTransform.anchoredPosition = new Vector2(0f, -10f);
-            _rightHeaderText.rectTransform.sizeDelta = new Vector2(-32f, 18f);
+            _rightHeaderText.rectTransform.anchoredPosition = new Vector2(0f, -8f);
+            _rightHeaderText.rectTransform.sizeDelta = new Vector2(-24f, 18f);
 
             // Power Bar + %
             _rightPowerPctText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "PowerPct",
-                "PWR 100%",
-                14f,
+                AlfaLoc.Pick("PWR 100%", "电力 100%", "ЭНЕРГИЯ 100%"),
+                13.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
             _rightPowerPctText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _rightPowerPctText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _rightPowerPctText.rectTransform.pivot = new Vector2(0.5f, 1f);
-            _rightPowerPctText.rectTransform.anchoredPosition = new Vector2(0f, -33f);
-            _rightPowerPctText.rectTransform.sizeDelta = new Vector2(-32f, 20f);
+            _rightPowerPctText.rectTransform.anchoredPosition = new Vector2(0f, -29f);
+            _rightPowerPctText.rectTransform.sizeDelta = new Vector2(-24f, 18f);
 
             CreateSlicedPill(card.transform, "PowerBarTrack", new Color(0.02f, 0.08f, 0.13f, 0.92f), out RectTransform ptRt);
             ptRt.anchorMin = new Vector2(0f, 1f);
             ptRt.anchorMax = new Vector2(1f, 1f);
             ptRt.pivot = new Vector2(0.5f, 1f);
-            ptRt.anchoredPosition = new Vector2(0f, -55f);
-            ptRt.sizeDelta = new Vector2(-32f, 10f);
+            ptRt.anchoredPosition = new Vector2(0f, -49f);
+            ptRt.sizeDelta = new Vector2(-24f, 9f);
 
             GameObject pwrFillGo = new GameObject("PowerBarFill");
             pwrFillGo.transform.SetParent(ptRt, false);
@@ -3880,15 +5257,15 @@ namespace AlfaSubMod.Modules
             _rightPowerBarFill.color = AlfaVanillaUiTheme.TextCyan;
             _rightPowerBarFill.raycastTarget = false;
 
-            // [B3-03] Dark-cyan 100% TrackRing behind Acoustic Noise radial arc badge
+            // Acoustic Noise radial arc badge + progress bar
             GameObject noiseTrackRingGo = new GameObject("NoiseArcTrackRing");
             noiseTrackRingGo.transform.SetParent(card.transform, false);
             RectTransform ntrRt = noiseTrackRingGo.AddComponent<RectTransform>();
             ntrRt.anchorMin = new Vector2(0f, 1f);
             ntrRt.anchorMax = new Vector2(0f, 1f);
             ntrRt.pivot = new Vector2(0f, 0.5f);
-            ntrRt.anchoredPosition = new Vector2(16f, -86f);
-            ntrRt.sizeDelta = new Vector2(24f, 24f);
+            ntrRt.anchoredPosition = new Vector2(12f, -78f);
+            ntrRt.sizeDelta = new Vector2(22f, 22f);
             _rightNoiseTrackRing = noiseTrackRingGo.AddComponent<Image>();
             _rightNoiseTrackRing.sprite = AlfaVanillaUiTheme.GetRadialRingSprite();
             _rightNoiseTrackRing.preserveAspect = true;
@@ -3901,8 +5278,8 @@ namespace AlfaSubMod.Modules
             naRt.anchorMin = new Vector2(0f, 1f);
             naRt.anchorMax = new Vector2(0f, 1f);
             naRt.pivot = new Vector2(0f, 0.5f);
-            naRt.anchoredPosition = new Vector2(16f, -86f);
-            naRt.sizeDelta = new Vector2(24f, 24f);
+            naRt.anchoredPosition = new Vector2(12f, -78f);
+            naRt.sizeDelta = new Vector2(22f, 22f);
             _rightNoiseArcBadge = noiseArcGo.AddComponent<Image>();
             _rightNoiseArcBadge.sprite = AlfaVanillaUiTheme.GetRadialRingSprite();
             _rightNoiseArcBadge.type = Image.Type.Filled;
@@ -3916,23 +5293,23 @@ namespace AlfaSubMod.Modules
             _rightNoiseValueText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "NoiseValue",
-                "NOISE  15m",
-                13.5f,
+                AlfaLoc.Pick("NOISE  15m", "噪声半径 15m", "ШУМ 15 м"),
+                13f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Left,
                 FontStyles.Bold);
             _rightNoiseValueText.rectTransform.anchorMin = new Vector2(0f, 1f);
             _rightNoiseValueText.rectTransform.anchorMax = new Vector2(1f, 1f);
             _rightNoiseValueText.rectTransform.pivot = new Vector2(0f, 0.5f);
-            _rightNoiseValueText.rectTransform.anchoredPosition = new Vector2(46f, -80f);
-            _rightNoiseValueText.rectTransform.sizeDelta = new Vector2(-62f, 18f);
+            _rightNoiseValueText.rectTransform.anchoredPosition = new Vector2(40f, -72f);
+            _rightNoiseValueText.rectTransform.sizeDelta = new Vector2(-52f, 18f);
 
             CreateSlicedPill(card.transform, "NoiseBarTrack", new Color(0.02f, 0.08f, 0.13f, 0.92f), out RectTransform ntRt);
             ntRt.anchorMin = new Vector2(0f, 1f);
             ntRt.anchorMax = new Vector2(1f, 1f);
             ntRt.pivot = new Vector2(0f, 0.5f);
-            ntRt.anchoredPosition = new Vector2(46f, -94f);
-            ntRt.sizeDelta = new Vector2(-62f, 9f);
+            ntRt.anchoredPosition = new Vector2(40f, -86f);
+            ntRt.sizeDelta = new Vector2(-52f, 8f);
 
             GameObject noiseFillGo = new GameObject("NoiseBarFill");
             noiseFillGo.transform.SetParent(ntRt, false);
@@ -3950,42 +5327,115 @@ namespace AlfaSubMod.Modules
             _rightNoiseBarFill.color = AlfaVanillaUiTheme.TextCyan;
             _rightNoiseBarFill.raycastTarget = false;
 
-            // 2x2 Tactical Status Pills (SILENT RUNNING, SHIELD, AESA SONAR, AUTO-LEVEL)
-            void MakeStatusPill(string name, string label, Vector2 anchoredPos, out Image bg, out TextMeshProUGUI txt)
+            // 2x2 Mode Pills ([F] FLIGHT MODE, [X] SILENT RUN, [Z] DEPTH HOLD, [L] FLOODLIGHTS)
+            void MakeModePill(string name, string label, Vector2 topLeftOffset, out Image bg, out TextMeshProUGUI txt)
             {
                 bg = CreateSlicedPill(card.transform, name, AlfaVanillaUiTheme.CardIdleFill, out RectTransform prt);
-                prt.anchorMin = new Vector2(0f, 0f);
-                prt.anchorMax = new Vector2(0f, 0f);
-                prt.pivot = new Vector2(0f, 0f);
-                prt.anchoredPosition = anchoredPos;
-                prt.sizeDelta = new Vector2(159f, 28f);
+                prt.anchorMin = new Vector2(0f, 1f);
+                prt.anchorMax = new Vector2(0f, 1f);
+                prt.pivot = new Vector2(0f, 1f);
+                prt.anchoredPosition = topLeftOffset;
+                prt.sizeDelta = new Vector2(182f, 26f);
                 txt = AlfaVanillaUiTheme.CreateTmpText(
                     prt,
                     "Label",
                     label,
-                    12f,
+                    11.8f,
                     AlfaVanillaUiTheme.TextMuted,
                     TextAlignmentOptions.Center,
                     FontStyles.Bold);
-                txt.rectTransform.offsetMin = new Vector2(8f, 0f);
-                txt.rectTransform.offsetMax = new Vector2(-8f, 0f);
+                txt.rectTransform.offsetMin = new Vector2(6f, 0f);
+                txt.rectTransform.offsetMax = new Vector2(-6f, 0f);
             }
 
-            MakeStatusPill("Pill_Silent",    "SILENT RUNNING", new Vector2(16f, 46f),  out _pillSilentBg,    out _pillSilentText);
-            MakeStatusPill("Pill_Shield",    "SHIELD",         new Vector2(185f, 46f), out _pillShieldBg,    out _pillShieldText);
-            MakeStatusPill("Pill_Sonar",     "AESA SONAR",     new Vector2(16f, 12f),  out _pillSonarBg,     out _pillSonarText);
-            MakeStatusPill("Pill_AutoLevel", "AUTO-LEVEL",     new Vector2(185f, 12f), out _pillAutoLevelBg, out _pillAutoLevelText);
+            MakeModePill("Pill_FlightMode",  AlfaLoc.Pick("[F] FLIGHT MODE", "[F] 海蛾飞行", "[F] ПОЛЁТ"), new Vector2(12f,  -102f), out _pillFlightModeBg,  out _pillFlightModeText);
+            MakeModePill("Pill_Silent",      AlfaLoc.Pick("[X] SILENT RUN", "[X] 静默潜航", "[X] ТИХИЙ ХОД"),  new Vector2(202f, -102f), out _pillSilentBg,      out _pillSilentText);
+            MakeModePill("Pill_AutoLevel",   AlfaLoc.Pick("[Z] DEPTH HOLD", "[Z] 定深巡航", "[Z] ДЕРЖАТЬ ГЛУБИНУ"),  new Vector2(12f,  -134f), out _pillAutoLevelBg,   out _pillAutoLevelText);
+            MakeModePill("Pill_Floodlights", AlfaLoc.Pick("[L] FLOODLIGHTS", "[L] 探照大灯", "[L] ПРОЖЕКТОРЫ"), new Vector2(202f, -134f), out _pillFloodlightsBg, out _pillFloodlightsText);
+
+            // Divider + Subheader for relocated Helm & Weapons Controls Grid
+            CreateSlicedPill(card.transform, "ControlsDivider", new Color(0.12f, 0.52f, 0.66f, 0.28f), out RectTransform divRt);
+            divRt.anchorMin = new Vector2(0f, 1f);
+            divRt.anchorMax = new Vector2(1f, 1f);
+            divRt.pivot = new Vector2(0.5f, 1f);
+            divRt.anchoredPosition = new Vector2(0f, -168f);
+            divRt.sizeDelta = new Vector2(-24f, 1.5f);
+
+            _rightControlsSubheaderText = AlfaVanillaUiTheme.CreateTmpText(
+                card.transform,
+                "ControlsSubheader",
+                AlfaLoc.Pick("HELM & WEAPONS CONTROLS", "常规潜航与武器操控键位", "УПРАВЛЕНИЕ ЛОДКОЙ И ОРУЖИЕМ"),
+                11.2f,
+                AlfaVanillaUiTheme.TextMuted,
+                TextAlignmentOptions.Left,
+                FontStyles.Bold);
+            _rightControlsSubheaderText.rectTransform.anchorMin = new Vector2(0f, 1f);
+            _rightControlsSubheaderText.rectTransform.anchorMax = new Vector2(1f, 1f);
+            _rightControlsSubheaderText.rectTransform.pivot = new Vector2(0.5f, 1f);
+            _rightControlsSubheaderText.rectTransform.anchoredPosition = new Vector2(0f, -174f);
+            _rightControlsSubheaderText.rectTransform.sizeDelta = new Vector2(-24f, 16f);
+
+            // 2-Column x 5-Row Controls Grid (10 cells)
+            for (int i = 0; i < RightControlCellCount; i++)
+            {
+                int col = i % 2;
+                int row = i / 2;
+                float cellX = col == 0 ? 12f : 202f;
+                float cellY = -194f - row * 38.5f;
+
+                Image cBg = CreateSlicedPill(card.transform, $"CtrlCell_{i}", new Color(0.02f, 0.10f, 0.16f, 0.72f), out RectTransform crt);
+                crt.anchorMin = new Vector2(0f, 1f);
+                crt.anchorMax = new Vector2(0f, 1f);
+                crt.pivot = new Vector2(0f, 1f);
+                crt.anchoredPosition = new Vector2(cellX, cellY);
+                crt.sizeDelta = new Vector2(182f, 34f);
+
+                Image kBg = CreateSlicedPill(crt, "KeyPill", new Color(0.05f, 0.24f, 0.34f, 0.92f), out RectTransform krt);
+                krt.anchorMin = new Vector2(0f, 0.5f);
+                krt.anchorMax = new Vector2(0f, 0.5f);
+                krt.pivot = new Vector2(0f, 0.5f);
+                krt.anchoredPosition = new Vector2(5f, 0f);
+                krt.sizeDelta = new Vector2(62f, 23f);
+                _ = kBg;
+
+                TextMeshProUGUI kTxt = AlfaVanillaUiTheme.CreateTmpText(
+                    krt,
+                    "Key",
+                    "",
+                    10.8f,
+                    AlfaVanillaUiTheme.TextCyan,
+                    TextAlignmentOptions.Center,
+                    FontStyles.Bold);
+
+                TextMeshProUGUI dTxt = AlfaVanillaUiTheme.CreateTmpText(
+                    crt,
+                    "Desc",
+                    "",
+                    11.2f,
+                    AlfaVanillaUiTheme.TextBright,
+                    TextAlignmentOptions.Left,
+                    FontStyles.Bold);
+                dTxt.rectTransform.offsetMin = new Vector2(72f, 0f);
+                dTxt.rectTransform.offsetMax = new Vector2(-6f, 0f);
+
+                _rightControlCells[i] = new RightControlCellWidget
+                {
+                    CellBg = cBg,
+                    KeyText = kTxt,
+                    DescText = dTxt
+                };
+            }
         }
 
         private void BuildProximityAndOrdnanceCapsules(RectTransform parent)
         {
-            // Left Upper Capsule: 6-Way Proximity Clearance Readout & <12m Collision Alert (Bow / Stern / Keel + Flanks)
+            // Left Lower Capsule (just below Left Panel, cleanly above Subnautica Health/O2 rings): 6-Way Proximity Clearance
             _proximityPillBg = CreateSlicedPill(parent, "ProximityClearancePill", AlfaVanillaUiTheme.PanelGlassFill, out RectTransform proxRt);
-            proxRt.anchorMin = new Vector2(0f, 0f);
-            proxRt.anchorMax = new Vector2(0f, 0f);
-            proxRt.pivot = new Vector2(0f, 0f);
-            proxRt.anchoredPosition = new Vector2(48f, 248f);
-            proxRt.sizeDelta = new Vector2(360f, 38f);
+            proxRt.anchorMin = new Vector2(0f, 0.5f);
+            proxRt.anchorMax = new Vector2(0f, 0.5f);
+            proxRt.pivot = new Vector2(0f, 1f);
+            proxRt.anchoredPosition = new Vector2(28f, -252f);
+            proxRt.sizeDelta = new Vector2(376f, 36f);
 
             GameObject proxRimGo = new GameObject("Rim");
             proxRimGo.transform.SetParent(proxRt, false);
@@ -4003,22 +5453,22 @@ namespace AlfaSubMod.Modules
             _proximityPillText = AlfaVanillaUiTheme.CreateTmpText(
                 proxRt,
                 "ProximityText",
-                "CLR   BOW >12m  •  KEEL >12m  •  STERN >12m",
-                12.5f,
+                AlfaLoc.Pick("CLR   BOW >12m  •  KEEL >12m  •  STERN >12m", "净空 艏 >12m • 龙骨 >12m • 艉 >12m", "ЗАЗОР НОС >12 м • КИЛЬ >12 м • КОРМА >12 м"),
+                12f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Center,
                 FontStyles.Bold,
                 raycastTarget: false);
-            _proximityPillText.rectTransform.offsetMin = new Vector2(12f, 0f);
-            _proximityPillText.rectTransform.offsetMax = new Vector2(-12f, 0f);
+            _proximityPillText.rectTransform.offsetMin = new Vector2(10f, 0f);
+            _proximityPillText.rectTransform.offsetMax = new Vector2(-10f, 0f);
 
-            // Right Upper Capsule: Live Torpedo ([T]) & Creature Decoy ([J]) Ordnance Counter
+            // Right Upper Capsule (just above Right Panel): Live Torpedo ([T]) & Creature Decoy ([J]) Ordnance Counter
             _ordnancePillBg = CreateSlicedPill(parent, "OrdnanceAmmoPill", AlfaVanillaUiTheme.PanelGlassFill, out RectTransform ordRt);
             ordRt.anchorMin = new Vector2(1f, 0f);
             ordRt.anchorMax = new Vector2(1f, 0f);
             ordRt.pivot = new Vector2(1f, 0f);
-            ordRt.anchoredPosition = new Vector2(-48f, 248f);
-            ordRt.sizeDelta = new Vector2(360f, 38f);
+            ordRt.anchoredPosition = new Vector2(-28f, 434f);
+            ordRt.sizeDelta = new Vector2(396f, 36f);
 
             GameObject ordRimGo = new GameObject("Rim");
             ordRimGo.transform.SetParent(ordRt, false);
@@ -4036,7 +5486,7 @@ namespace AlfaSubMod.Modules
             _ordnancePillText = AlfaVanillaUiTheme.CreateTmpText(
                 ordRt,
                 "OrdnanceText",
-                "[T] TORP 0/16   •   [J] DECOY 0/1",
+                AlfaLoc.Pick("[T] TORP 0/16   •   [J] DECOY 0/1", "[T] 鱼雷 • [J] 诱饵", "[T] ТОРПЕДЫ • [J] ПРИМАНКИ"),
                 12.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Center,
@@ -4047,7 +5497,7 @@ namespace AlfaSubMod.Modules
         }
 
         /// <summary>
-        /// [B2-03] Builds the 128x128px Dual-Ring Acoustic Threat Rose above the Right Telemetry Pod (0 GC pooled blips).
+        /// [B2-03] Builds the 128x128px Dual-Ring Acoustic Threat Rose above the Right Ordnance Capsule (0 GC pooled blips).
         /// Inner ring scales with own-ship noise radius; outer ring projects 150m relative bearings & red Leviathan diamonds.
         /// </summary>
         private void BuildRightThreatRose(RectTransform parent)
@@ -4058,7 +5508,7 @@ namespace AlfaSubMod.Modules
             rt.anchorMin = new Vector2(1f, 0f);
             rt.anchorMax = new Vector2(1f, 0f);
             rt.pivot = new Vector2(1f, 0f);
-            rt.anchoredPosition = new Vector2(-48f, 298f);
+            rt.anchoredPosition = new Vector2(-28f, 480f);
             rt.sizeDelta = new Vector2(128f, 128f);
 
             Image bgDisc = _threatRoseHolderGo.AddComponent<Image>();
@@ -4126,7 +5576,7 @@ namespace AlfaSubMod.Modules
             _threatRoseCaptionText = AlfaVanillaUiTheme.CreateTmpText(
                 rt,
                 "RoseCaption",
-                "SONAR 150m",
+                AlfaLoc.Pick("SONAR 150m", "声呐 150m", "СОНАР 150 м"),
                 10.5f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Center,
@@ -4170,7 +5620,7 @@ namespace AlfaSubMod.Modules
             rt.anchorMin = new Vector2(1f, 1f);
             rt.anchorMax = new Vector2(1f, 1f);
             rt.pivot = new Vector2(1f, 1f);
-            rt.anchoredPosition = new Vector2(-48f, -106f);
+            rt.anchoredPosition = new Vector2(-28f, -106f);
             rt.sizeDelta = new Vector2(320f, 180f);
 
             _reversePipCanvasGroup = _reversePipHolderGo.AddComponent<CanvasGroup>();
@@ -4234,7 +5684,7 @@ namespace AlfaSubMod.Modules
             _reversePipTitleText = AlfaVanillaUiTheme.CreateTmpText(
                 tbRt,
                 "Title",
-                "CAM-03 • AFT REVERSE",
+                AlfaLoc.Pick("CAM-03 • AFT REVERSE", "CAM-03 • 倒车尾视", "КАМ-03 • ВИД НАЗАД"),
                 11.5f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Left,
@@ -4245,7 +5695,7 @@ namespace AlfaSubMod.Modules
             _reversePipClearanceText = AlfaVanillaUiTheme.CreateTmpText(
                 tbRt,
                 "SternClearance",
-                "STERN >12m",
+                AlfaLoc.Pick("STERN >12m", "尾距 >12m", "КОРМА >12 м"),
                 11.5f,
                 AlfaVanillaUiTheme.AccentEmerald,
                 TextAlignmentOptions.Right,
@@ -4298,49 +5748,16 @@ namespace AlfaSubMod.Modules
 
         private static string FormatClearanceValue(float meters)
         {
-            return meters < 12.0f ? $"{meters:0.0}m" : (meters <= 24.0f ? $"{meters:0}m" : ">12m");
+            string unit = AlfaLoc.IsRussianLanguage() ? " м" : "m";
+            return meters < 12.0f ? $"{meters:0.0}{unit}" : (meters <= 24.0f ? $"{meters:0}{unit}" : $">12{unit}");
         }
 
-        private void BuildBottomLegendPill(RectTransform parent)
-        {
-            // [B3-03] Raised to y = +126px so it sits cleanly above Subnautica's bottom 5-slot QuickSlots bar!
-            Image legBg = CreateSlicedPill(parent, "BottomControlLegendPill", AlfaVanillaUiTheme.PanelDeepBg, out RectTransform legRt);
-            legRt.anchorMin = new Vector2(0.5f, 0f);
-            legRt.anchorMax = new Vector2(0.5f, 0f);
-            legRt.pivot = new Vector2(0.5f, 0f);
-            legRt.anchoredPosition = new Vector2(0f, 126f);
-            legRt.sizeDelta = new Vector2(1020f, 38f);
-            _pilotBottomLegendGo = legBg.gameObject;
-
-            GameObject rimGo = new GameObject("Rim");
-            rimGo.transform.SetParent(legRt, false);
-            RectTransform rimRt = rimGo.AddComponent<RectTransform>();
-            rimRt.anchorMin = Vector2.zero;
-            rimRt.anchorMax = Vector2.one;
-            rimRt.offsetMin = Vector2.zero;
-            rimRt.offsetMax = Vector2.zero;
-            Image rimImg = rimGo.AddComponent<Image>();
-            rimImg.sprite = AlfaVanillaUiTheme.GetRoundedOutlineSprite();
-            rimImg.type = Image.Type.Sliced;
-            rimImg.color = AlfaVanillaUiTheme.RimDim;
-            rimImg.raycastTarget = false;
-
-            _pilotBottomLegendText = AlfaVanillaUiTheme.CreateTmpText(
-                legRt,
-                "LegendText",
-                "[WASD] Thrust  [Shift] Boost  [Space/C] Dive  [1-3] Speed  [X] Silent  [G] Sonar  [K] Shield  [T] Torp  [J] Decoy  [V] Cam  [E] Exit",
-                12.5f,
-                AlfaVanillaUiTheme.TextCyan,
-                TextAlignmentOptions.Center,
-                FontStyles.Bold,
-                raycastTarget: false);
-            _pilotBottomLegendText.rectTransform.offsetMin = new Vector2(18f, 0f);
-            _pilotBottomLegendText.rectTransform.offsetMax = new Vector2(-18f, 0f);
-        }
+        private float _nextHelmSpriteSearch;
 
         private void TryApplyCyclopsHelmSprites()
         {
-            if (_cyclopsHelmSpritesApplied) return;
+            if (_cyclopsHelmSpritesApplied || Time.unscaledTime < _nextHelmSpriteSearch) return;
+            _nextHelmSpriteSearch = Time.unscaledTime + 2f;
             CyclopsHelmHUDManager tpl = AlfaVanillaUiTheme.GetCyclopsHelmHudTemplate();
             if (tpl == null) return;
 
@@ -4391,6 +5808,7 @@ namespace AlfaSubMod.Modules
                     _pilotHudCanvasGo.SetActive(false);
                 }
                 _reversePipAlpha = 0f;
+                _nextHelmReadout = 0f;
                 return;
             }
 
@@ -4410,29 +5828,34 @@ namespace AlfaSubMod.Modules
                 _pilotHelmPodsRootGo.SetActive(shouldShowHelm);
             }
 
+            // Projected markers, reticles and the stern camera follow every rendered frame.
+            // Instrument text reports physical state at 10 Hz; recreating hundreds of
+            // localized strings between physics samples merely dirties the same UI batches.
             if (shouldShowHelm)
             {
-                // Strictly hide Bottom Control Legend Pill during ShowcasePilotHud (Shot 18)!
-                if (_pilotBottomLegendGo != null)
+                UpdateDualRevolverBoresightAndLockHud();
+                UpdateAutoReversePipWindow(_sub != null && _sub.SilentRunning);
+                if (Time.unscaledTime >= _nextProximitySample)
                 {
-                    bool showLegend = !ShowcasePilotHud;
-                    if (_pilotBottomLegendGo.activeSelf != showLegend)
-                    {
-                        _pilotBottomLegendGo.SetActive(showLegend);
-                    }
-                    if (showLegend && _pilotBottomLegendText != null)
-                    {
-                        AlfaVanillaUiTheme.ApplyTmpFont(_pilotBottomLegendText);
-                        _pilotBottomLegendText.text = AlfaLoc.Pick(
-                            "[WASD] Thrust  [Shift] Boost  [Space/C] Dive  [1-3] Speed  [X] Silent  [G] Sonar  [K] Shield  [T] Torp  [J] Decoy  [V] Cam  [E] Exit",
-                            "[WASD] 推进  [Shift] 超空泡  [空格/C] 潜浮  [1-3] 档位  [X] 静默  [G] 声呐  [K] 护盾  [T] 鱼雷  [J] 诱饵  [V] 外摄  [E] 离座");
-                    }
+                    _nextProximitySample = Time.unscaledTime + 0.125f;
+                    SampleSixWayProximityClearance();
                 }
+            }
+            UpdateSonarContactReticles(IsSonarPulseActive);
+            if (shouldShowHelm && Time.unscaledTime >= _nextHelmReadout)
+            {
+                _nextHelmReadout = Time.unscaledTime + 0.1f;
+                if (_upgradeSys == null) _upgradeSys = GetComponent<UpgradeConsoleSystem>();
+                if (_torpedoSys == null) _torpedoSys = GetComponent<RevolverTorpedoSystem>();
+                if (_decoySys == null) _decoySys = GetComponent<DecoyLauncherSystem>();
 
                 bool silent = _sub != null && _sub.SilentRunning;
+                bool flightMode = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.IsFlightModeActive;
+                bool depthHold = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.CruiseHoldActive;
+                bool floodlights = _sub != null && _sub.FloodlightsOn && !silent;
                 bool mhdBoost = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.IsSupercavitationBoostActive;
                 bool crashBack = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.IsCrashBackBraking;
-                Color activeRim = silent ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.RimCyan;
+                Color activeRim = silent ? AlfaVanillaUiTheme.AccentRed : (flightMode ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.RimCyan);
                 if (_leftPodRimImg != null) _leftPodRimImg.color = activeRim;
                 if (_rightPodRimImg != null) _rightPodRimImg.color = activeRim;
                 if (_topCompassRimImg != null) _topCompassRimImg.color = activeRim;
@@ -4440,31 +5863,35 @@ namespace AlfaSubMod.Modules
                 if (_leftHeaderText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftHeaderText);
-                    _leftHeaderText.text = AlfaLoc.Pick("PROPULSION & DEPTH  •  6× PUMP-JET", "推进与水深遥测  •  六组矢量泵喷");
+                    _leftHeaderText.text = AlfaLoc.Pick("PROPULSION, HULL & [1-9] SYSTEMS", "推进、船体与 [1-9] 系统快捷面板", "ХОД, КОРПУС И СИСТЕМЫ [1–9]");
                 }
                 if (_leftDepthTagText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftDepthTagText);
-                    _leftDepthTagText.text = AlfaLoc.Pick("DEPTH", "当前水深");
+                    _leftDepthTagText.text = AlfaLoc.Pick("DEPTH", "当前水深", "ГЛУБИНА");
                 }
                 if (_rightHeaderText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_rightHeaderText);
-                    _rightHeaderText.text = AlfaLoc.Pick("REACTOR, ACOUSTICS & TACTICAL", "核反应堆、声学特征与战术状态");
+                    _rightHeaderText.text = AlfaLoc.Pick("REACTOR, ACOUSTICS & HELM CONTROLS", "核反应堆、声学与操控总览", "РЕАКТОР, АКУСТИКА И УПРАВЛЕНИЕ");
                 }
 
                 // 1. Top-Center Compass
                 float hdg = transform.eulerAngles.y % 360f;
                 if (hdg < 0f) hdg += 360f;
-                string card = CompassCardinals[Mathf.RoundToInt(hdg / 45f) % 8];
+                string[] cardinals = AlfaLoc.IsRussianLanguage() ? RussianCompassCardinals : CompassCardinals;
+                string card = cardinals[Mathf.RoundToInt(hdg / 45f) % 8];
                 if (_topCompassText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_topCompassText);
-                    string boostSuffix = mhdBoost ? AlfaLoc.Pick("  •  MHD 2.1×", "  •  超空泡 2.1×") : string.Empty;
+                    string modeBadge = flightMode
+                        ? AlfaLoc.Pick("  •  FLIGHT MODE", "  •  海蛾飞行模式", "  •  РЕЖИМ ПОЛЁТА")
+                        : AlfaLoc.Pick("  •  AR DOME 1.5×", "  •  全景球幕 1.5×", "  •  ПАНОРАМА 1,5×");
+                    string boostSuffix = mhdBoost ? AlfaLoc.Pick("  •  MHD 2.1×", "  •  超空泡 2.1×", "  •  МГД 2,1×") : string.Empty;
                     _topCompassText.text = AlfaLoc.Pick(
-                        $"ALFA-705 HELM  •  HDG {hdg:000}° {card}  •  AR DOME 1.5×{boostSuffix}",
-                        $"阿尔法-705 舰桥  •  航向 {hdg:000}° {card}  •  全景球幕 1.5×{boostSuffix}");
-                    _topCompassText.color = silent ? AlfaVanillaUiTheme.AccentRed : (mhdBoost ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan);
+                        $"ALFA-705 HELM  •  HDG {hdg:000}° {card}{modeBadge}{boostSuffix}",
+                        $"阿尔法-705 舰桥  •  航向 {hdg:000}° {card}{modeBadge}{boostSuffix}", $"АЛЬФА-705  •  КУРС {hdg:000}° {card}{modeBadge}{boostSuffix}");
+                    _topCompassText.color = silent ? AlfaVanillaUiTheme.AccentRed : ((mhdBoost || flightMode) ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan);
                 }
 
                 // 2. Left Pod: Depth, Speed Mode, Hull Integrity, Warnings
@@ -4474,7 +5901,8 @@ namespace AlfaSubMod.Modules
                 if (_leftDepthValueText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftDepthValueText);
-                    _leftDepthValueText.text = $"{depthM:0}m / {crushM:0}m";
+                    string depthUnit = AlfaLoc.IsRussianLanguage() ? " м" : "m";
+                    _leftDepthValueText.text = $"{depthM:0}{depthUnit} / {crushM:0}{depthUnit}";
                     _leftDepthValueText.color = crushRatio >= 0.85f
                         ? AlfaVanillaUiTheme.AccentRed
                         : (crushRatio >= 0.70f ? AlfaVanillaUiTheme.AccentAmber : AlfaVanillaUiTheme.TextBright);
@@ -4485,49 +5913,49 @@ namespace AlfaSubMod.Modules
                 if (_leftSpeedMsText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftSpeedMsText);
-                    _leftSpeedMsText.text = AlfaLoc.Pick($"SPD {speedMs:0.0} m/s", $"航速 {speedMs:0.0} m/s");
+                    _leftSpeedMsText.text = AlfaLoc.Pick($"SPD {speedMs:0.0} m/s", $"航速 {speedMs:0.0} m/s", $"ХОД {speedMs:0.0} м/с");
                 }
 
+                AlfaSpeedMode curSpeedMode = _sub != null ? _sub.SpeedMode : AlfaSpeedMode.AheadStandard;
                 if (_leftSpeedPillBg != null && _leftSpeedPillText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftSpeedPillText);
                     if (!engineOn)
                     {
-                        _leftSpeedPillText.text = AlfaLoc.Pick("ENGINE OFF", "引擎停机");
+                        _leftSpeedPillText.text = AlfaLoc.Pick("ENGINE OFF", "引擎停机", "ДВИГАТЕЛЬ ВЫКЛ.");
                         _leftSpeedPillText.color = AlfaVanillaUiTheme.AccentAmber;
                         _leftSpeedPillBg.color = new Color(0.32f, 0.14f, 0.04f, 0.92f);
                     }
                     else if (crashBack)
                     {
-                        _leftSpeedPillText.text = AlfaLoc.Pick("CRASH-BACK", "紧急反推制动");
+                        _leftSpeedPillText.text = AlfaLoc.Pick("CRASH-BACK", "紧急反推制动", "ЭКСТРЕННЫЙ РЕВЕРС");
                         _leftSpeedPillText.color = AlfaVanillaUiTheme.TextBright;
                         _leftSpeedPillBg.color = new Color(0.52f, 0.10f, 0.08f, 0.96f);
                     }
                     else if (mhdBoost)
                     {
-                        _leftSpeedPillText.text = AlfaLoc.Pick("MHD OVERDRIVE", "超空泡过载");
+                        _leftSpeedPillText.text = AlfaLoc.Pick("MHD OVERDRIVE", "超空泡过载", "МГД-ФОРСАЖ");
                         _leftSpeedPillText.color = AlfaVanillaUiTheme.AccentEmerald;
                         _leftSpeedPillBg.color = new Color(0.06f, 0.38f, 0.32f, 0.96f);
                     }
                     else
                     {
-                        AlfaSpeedMode mode = _sub != null ? _sub.SpeedMode : AlfaSpeedMode.AheadStandard;
-                        switch (mode)
+                        switch (curSpeedMode)
                         {
                             case AlfaSpeedMode.AheadSlow:
-                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD SLOW", "低速静音 1/3");
+                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD SLOW", "低速静音 1/3", "МАЛЫЙ ВПЕРЁД");
                                 _leftSpeedPillText.color = AlfaVanillaUiTheme.TextCyan;
                                 _leftSpeedPillBg.color = AlfaVanillaUiTheme.CardIdleFill;
                                 break;
                             case AlfaSpeedMode.AheadFlank:
-                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD FLANK", "全速突防 MAX");
+                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD FLANK", "全速突防 MAX", "ПОЛНЫЙ ВПЕРЁД");
                                 _leftSpeedPillText.color = (_sub != null && _sub.EngineHeat > 70f)
                                     ? AlfaVanillaUiTheme.AccentRed
                                     : AlfaVanillaUiTheme.AccentAmber;
                                 _leftSpeedPillBg.color = new Color(0.36f, 0.12f, 0.06f, 0.94f);
                                 break;
                             default:
-                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD STANDARD", "标准巡航 2/3");
+                                _leftSpeedPillText.text = AlfaLoc.Pick("AHEAD STANDARD", "标准巡航 2/3", "СРЕДНИЙ ВПЕРЁД");
                                 _leftSpeedPillText.color = AlfaVanillaUiTheme.AccentEmerald;
                                 _leftSpeedPillBg.color = AlfaVanillaUiTheme.CardActiveFill;
                                 break;
@@ -4552,7 +5980,7 @@ namespace AlfaSubMod.Modules
                 if (_leftHullPctText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_leftHullPctText);
-                    _leftHullPctText.text = AlfaLoc.Pick($"HULL {hull01 * 100f:0}%", $"船体 {hull01 * 100f:0}%");
+                    _leftHullPctText.text = AlfaLoc.Pick($"HULL {hull01 * 100f:0}%", $"船体 {hull01 * 100f:0}%", $"КОРПУС {hull01 * 100f:0}%");
                     _leftHullPctText.color = hull01 < 0.70f ? hullCol : AlfaVanillaUiTheme.TextBright;
                 }
 
@@ -4570,14 +5998,14 @@ namespace AlfaSubMod.Modules
                     {
                         _leftFireWarnBg.color = new Color(0.55f, 0.08f, 0.06f, 0.95f * warnPulse);
                         _leftFireWarnIcon.color = AlfaVanillaUiTheme.AccentRed;
-                        _leftFireWarnText.text = AlfaLoc.Pick("FIRE ALERT", "火灾警报");
+                        _leftFireWarnText.text = AlfaLoc.Pick("FIRE ALERT", "火灾警报", "ПОЖАР");
                         _leftFireWarnText.color = AlfaVanillaUiTheme.TextBright;
                     }
                     else
                     {
                         _leftFireWarnBg.color = new Color(0.03f, 0.13f, 0.20f, 0.55f);
                         _leftFireWarnIcon.color = new Color(0.50f, 0.72f, 0.80f, 0.40f);
-                        _leftFireWarnText.text = AlfaLoc.Pick("FIRE CLEAR", "无火情");
+                        _leftFireWarnText.text = AlfaLoc.Pick("FIRE CLEAR", "无火情", "ПОЖАРОВ НЕТ");
                         _leftFireWarnText.color = new Color(0.52f, 0.75f, 0.82f, 0.58f);
                     }
                 }
@@ -4592,28 +6020,26 @@ namespace AlfaSubMod.Modules
                             : new Color(0.52f, 0.18f, 0.04f, 0.95f * warnPulse);
                         _leftCreatureWarnIcon.color = leviathanNear ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.AccentAmber;
                         _leftCreatureWarnText.text = (leviathanNear && breachOrAbandon)
-                            ? AlfaLoc.Pick("LEVIATHAN + BREACH", "利维坦 + 裂口")
+                            ? AlfaLoc.Pick("LEVIATHAN + BREACH", "利维坦 + 裂口", "ЛЕВИАФАН И ПРОБОИНА")
                             : (leviathanNear
-                                ? AlfaLoc.Pick("LEVIATHAN THREAT", "利维坦威胁")
-                                : AlfaLoc.Pick("HULL BREACH", "船体裂口"));
+                                ? AlfaLoc.Pick("LEVIATHAN THREAT", "利维坦威胁", "УГРОЗА ЛЕВИАФАНА")
+                                : AlfaLoc.Pick("HULL BREACH", "船体裂口", "ПРОБОИНА"));
                         _leftCreatureWarnText.color = AlfaVanillaUiTheme.TextBright;
                     }
                     else
                     {
                         _leftCreatureWarnBg.color = new Color(0.03f, 0.13f, 0.20f, 0.55f);
                         _leftCreatureWarnIcon.color = new Color(0.50f, 0.72f, 0.80f, 0.40f);
-                        _leftCreatureWarnText.text = AlfaLoc.Pick("THREAT CLEAR", "周边安全");
+                        _leftCreatureWarnText.text = AlfaLoc.Pick("THREAT CLEAR", "周边安全", "УГРОЗ НЕТ");
                         _leftCreatureWarnText.color = new Color(0.52f, 0.75f, 0.82f, 0.58f);
                     }
                 }
 
+                // 2a-bis. [NEXT-44] Refresh Left [1]~[9] Hotkey Rows + Installed Upgrade Modules Summary
+                UpdateLeftHotkeyRowsAndUpgrades(engineOn, curSpeedMode, fireActive, hull01, mhdBoost);
+
                 // 2b. 6-Way Proximity Collision Clearance Capsule (8 Hz raycasts, <12m Bow/Stern/Keel/Flank Alert)
-                _proximitySampleTimer += Time.unscaledDeltaTime;
-                if (_proximitySampleTimer >= 0.125f)
-                {
-                    _proximitySampleTimer = 0f;
-                    SampleSixWayProximityClearance();
-                }
+
                 if (_proximityPillText != null && _proximityPillBg != null && _proximityPillRim != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_proximityPillText);
@@ -4622,9 +6048,9 @@ namespace AlfaSubMod.Modules
                         Mathf.Min(Mathf.Min(ProximityKeelMeters, ProximityDorsalMeters), Mathf.Min(ProximityPortMeters, ProximityStbdMeters)));
                     float minFlank = Mathf.Min(ProximityDorsalMeters, Mathf.Min(ProximityPortMeters, ProximityStbdMeters));
                     string flankSuffix = minFlank < 12.0f
-                        ? (ProximityPortMeters <= minFlank + 0.05f ? AlfaLoc.Pick($" • PORT {ProximityPortMeters:0.0}m", $" • 左舷 {ProximityPortMeters:0.0}m")
-                            : ProximityStbdMeters <= minFlank + 0.05f ? AlfaLoc.Pick($" • STBD {ProximityStbdMeters:0.0}m", $" • 右舷 {ProximityStbdMeters:0.0}m")
-                            : AlfaLoc.Pick($" • TOP {ProximityDorsalMeters:0.0}m", $" • 背脊 {ProximityDorsalMeters:0.0}m"))
+                        ? (ProximityPortMeters <= minFlank + 0.05f ? AlfaLoc.Pick($" • PORT {ProximityPortMeters:0.0}m", $" • 左舷 {ProximityPortMeters:0.0}m", $" • ЛБ {ProximityPortMeters:0.0} м")
+                            : ProximityStbdMeters <= minFlank + 0.05f ? AlfaLoc.Pick($" • STBD {ProximityStbdMeters:0.0}m", $" • 右舷 {ProximityStbdMeters:0.0}m", $" • ПБ {ProximityStbdMeters:0.0} м")
+                            : AlfaLoc.Pick($" • TOP {ProximityDorsalMeters:0.0}m", $" • 背脊 {ProximityDorsalMeters:0.0}m", $" • СВЕРХУ {ProximityDorsalMeters:0.0} м"))
                         : string.Empty;
 
                     if (minAll < 12.0f)
@@ -4637,7 +6063,7 @@ namespace AlfaSubMod.Modules
                         _proximityPillRim.color = alertCol;
                         _proximityPillText.text = AlfaLoc.Pick(
                             $"PROX <12m  BOW {FormatClearanceValue(ProximityBowMeters)} • KEEL {FormatClearanceValue(ProximityKeelMeters)} • STERN {FormatClearanceValue(ProximitySternMeters)}{flankSuffix}",
-                            $"近距 <12m  艏 {FormatClearanceValue(ProximityBowMeters)} • 龙骨 {FormatClearanceValue(ProximityKeelMeters)} • 艉 {FormatClearanceValue(ProximitySternMeters)}{flankSuffix}");
+                            $"近距 <12m  艏 {FormatClearanceValue(ProximityBowMeters)} • 龙骨 {FormatClearanceValue(ProximityKeelMeters)} • 艉 {FormatClearanceValue(ProximitySternMeters)}{flankSuffix}", $"БЛИЗКО <12 м  НОС {FormatClearanceValue(ProximityBowMeters)} • КИЛЬ {FormatClearanceValue(ProximityKeelMeters)} • КОРМА {FormatClearanceValue(ProximitySternMeters)}{flankSuffix}");
                         _proximityPillText.color = AlfaVanillaUiTheme.TextBright;
                     }
                     else
@@ -4646,14 +6072,12 @@ namespace AlfaSubMod.Modules
                         _proximityPillRim.color = activeRim;
                         _proximityPillText.text = AlfaLoc.Pick(
                             $"CLR   BOW {FormatClearanceValue(ProximityBowMeters)}  •  KEEL {FormatClearanceValue(ProximityKeelMeters)}  •  STERN {FormatClearanceValue(ProximitySternMeters)}",
-                            $"净空   艏 {FormatClearanceValue(ProximityBowMeters)}  •  龙骨 {FormatClearanceValue(ProximityKeelMeters)}  •  艉 {FormatClearanceValue(ProximitySternMeters)}");
+                            $"净空   艏 {FormatClearanceValue(ProximityBowMeters)}  •  龙骨 {FormatClearanceValue(ProximityKeelMeters)}  •  艉 {FormatClearanceValue(ProximitySternMeters)}", $"ЗАЗОР  НОС {FormatClearanceValue(ProximityBowMeters)} • КИЛЬ {FormatClearanceValue(ProximityKeelMeters)} • КОРМА {FormatClearanceValue(ProximitySternMeters)}");
                         _proximityPillText.color = silent ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.TextCyan;
                     }
                 }
 
                 // 2c. Live Torpedo ([T]) & Creature Decoy ([J]) Ordnance Capsule + [B2-04] Dual Revolver Boresight & Lock Reticle
-                if (_torpedoSys == null) _torpedoSys = GetComponent<RevolverTorpedoSystem>();
-                if (_decoySys == null) _decoySys = GetComponent<DecoyLauncherSystem>();
                 if (_ordnancePillText != null && _ordnancePillBg != null && _ordnancePillRim != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_ordnancePillText);
@@ -4663,16 +6087,16 @@ namespace AlfaSubMod.Modules
                     _ordnancePillBg.color = AlfaVanillaUiTheme.PanelGlassFill;
                     _ordnancePillRim.color = activeRim;
                     _ordnancePillText.text = AlfaLoc.Pick(
-                        $"[T] TORPEDO {torpLoaded}/16   •   [J] DECOY {decoyLoaded}/{decoyMax}",
-                        $"[T] 左轮鱼雷 {torpLoaded}/16   •   [J] 声学诱饵 {decoyLoaded}/{decoyMax}");
+                        $"[T] TORPEDO {torpLoaded}/18   •   [J] DECOY {decoyLoaded}/{decoyMax}",
+                        $"[T] 左轮鱼雷 {torpLoaded}/18   •   [J] 声学诱饵 {decoyLoaded}/{decoyMax}", $"[T] ТОРПЕДЫ {torpLoaded}/18   •   [J] ПРИМАНКИ {decoyLoaded}/{decoyMax}");
                     _ordnancePillText.color = (torpLoaded == 0 && decoyLoaded == 0)
                         ? AlfaVanillaUiTheme.AccentAmber
                         : AlfaVanillaUiTheme.TextBright;
                 }
 
-                UpdateDualRevolverBoresightAndLockHud();
 
-                // 3. Right Pod: Power, Acoustic Noise, 4 Tactical Status Pills
+
+                // 3. Right Pod: Power, Acoustic Noise, 4 Mode Pills & Relocated Helm Controls Grid
                 float pwr01 = _sub != null ? Mathf.Clamp01(_sub.PowerPercent) : 1f;
                 Color pwrCol = pwr01 < 0.18f
                     ? AlfaVanillaUiTheme.AccentRed
@@ -4687,8 +6111,8 @@ namespace AlfaSubMod.Modules
                     AlfaVanillaUiTheme.ApplyTmpFont(_rightPowerPctText);
                     float heat = _sub != null ? _sub.EngineHeat : 0f;
                     _rightPowerPctText.text = heat >= 2f
-                        ? AlfaLoc.Pick($"PWR {pwr01 * 100f:0}%   •   HEAT {heat:0}%", $"电力 {pwr01 * 100f:0}%   •   热负荷 {heat:0}%")
-                        : AlfaLoc.Pick($"PWR {pwr01 * 100f:0}%", $"电力 {pwr01 * 100f:0}%");
+                        ? AlfaLoc.Pick($"PWR {pwr01 * 100f:0}%   •   HEAT {heat:0}%", $"电力 {pwr01 * 100f:0}%   •   热负荷 {heat:0}%", $"ЭНЕРГИЯ {pwr01 * 100f:0}%  •  НАГРЕВ {heat:0}%")
+                        : AlfaLoc.Pick($"PWR {pwr01 * 100f:0}%", $"电力 {pwr01 * 100f:0}%", $"ЭНЕРГИЯ {pwr01 * 100f:0}%");
                     _rightPowerPctText.color = pwr01 < 0.40f ? pwrCol : AlfaVanillaUiTheme.TextBright;
                 }
 
@@ -4710,40 +6134,375 @@ namespace AlfaSubMod.Modules
                 if (_rightNoiseValueText != null)
                 {
                     AlfaVanillaUiTheme.ApplyTmpFont(_rightNoiseValueText);
-                    _rightNoiseValueText.text = AlfaLoc.Pick($"NOISE  {noiseM:0}m", $"噪声半径  {noiseM:0}m");
+                    _rightNoiseValueText.text = AlfaLoc.Pick($"NOISE  {noiseM:0}m", $"噪声半径  {noiseM:0}m", $"ШУМ {noiseM:0} м");
                     _rightNoiseValueText.color = noiseCol;
                 }
 
-                if (_pillSilentText != null) _pillSilentText.text = AlfaLoc.Pick("SILENT RUNNING", "静默潜航");
-                if (_pillShieldText != null) _pillShieldText.text = AlfaLoc.Pick("SHIELD", "能量护盾");
-                if (_pillSonarText != null) _pillSonarText.text = AlfaLoc.Pick("AESA SONAR", "相控阵声呐");
-                if (_pillAutoLevelText != null) _pillAutoLevelText.text = AlfaLoc.Pick("AUTO-LEVEL", "自动配平");
+                if (_pillFlightModeText != null) _pillFlightModeText.text = AlfaLoc.Pick("[F] FLIGHT MODE", "[F] 海蛾飞行", "[F] ПОЛЁТ");
+                if (_pillSilentText != null) _pillSilentText.text = AlfaLoc.Pick("[X] SILENT RUN", "[X] 静默潜航", "[X] ТИХИЙ ХОД");
+                if (_pillAutoLevelText != null) _pillAutoLevelText.text = AlfaLoc.Pick("[Z] DEPTH HOLD", "[Z] 定深巡航", "[Z] ДЕРЖАТЬ ГЛУБИНУ");
+                if (_pillFloodlightsText != null) _pillFloodlightsText.text = AlfaLoc.Pick("[L] FLOODLIGHTS", "[L] 探照大灯", "[L] ПРОЖЕКТОРЫ");
 
+                SetStatusPillState(_pillFlightModeBg, _pillFlightModeText, flightMode,
+                    new Color(0.06f, 0.36f, 0.28f, 0.94f), AlfaVanillaUiTheme.AccentEmerald);
                 SetStatusPillState(_pillSilentBg, _pillSilentText, silent,
                     new Color(0.48f, 0.07f, 0.09f, 0.94f), AlfaVanillaUiTheme.AccentRed);
-                SetStatusPillState(_pillShieldBg, _pillShieldText, _sub != null && _sub.ShieldActive,
+                SetStatusPillState(_pillAutoLevelBg, _pillAutoLevelText, depthHold,
                     AlfaVanillaUiTheme.CardActiveFill, AlfaVanillaUiTheme.TextCyan);
-                SetStatusPillState(_pillSonarBg, _pillSonarText, IsSonarPulseActive,
-                    AlfaVanillaUiTheme.CardActiveFill, AlfaVanillaUiTheme.RimHoverBright);
-                SetStatusPillState(_pillAutoLevelBg, _pillAutoLevelText, _sub == null || _sub.HasPower,
-                    new Color(0.05f, 0.30f, 0.24f, 0.88f), AlfaVanillaUiTheme.AccentEmerald);
+                SetStatusPillState(_pillFloodlightsBg, _pillFloodlightsText, floodlights,
+                    new Color(0.08f, 0.28f, 0.38f, 0.90f), AlfaVanillaUiTheme.RimHoverBright);
+
+                UpdateRightHelmControlsGrid(flightMode);
 
                 // 3b. [B2-03] Update 128x128px Dual-Ring Acoustic Threat Rose (0 GC)
                 UpdateRightThreatRose(noiseM, noiseCol, silent, warnPulse);
 
-                // 3c. [B2-05] Update Auto Reverse CAM-03 PiP window (zero camera cost when not reversing!)
-                UpdateAutoReversePipWindow(silent);
+
             }
 
-            // 4. Project up to 16 AESA Sonar Contact Reticles onto 1920x1080 Canvas RectTransform
-            UpdateSonarContactReticles(IsSonarPulseActive);
+
+        }
+
+        private void SetLeftHotkeyRowVisual(
+            int index,
+            string label,
+            string stateText,
+            bool isActive,
+            bool isAvailable,
+            Color activeAccent)
+        {
+            if (index < 0 || index >= LeftHotkeyRowCount) return;
+            LeftHotkeyRowWidget row = _leftHotkeyRows[index];
+            if (row == null) return;
+
+            if (row.KeyBadgeText != null) AlfaVanillaUiTheme.ApplyTmpFont(row.KeyBadgeText);
+            if (row.LabelText != null)
+            {
+                AlfaVanillaUiTheme.ApplyTmpFont(row.LabelText);
+                row.LabelText.text = label;
+            }
+            if (row.StateText != null)
+            {
+                AlfaVanillaUiTheme.ApplyTmpFont(row.StateText);
+                row.StateText.text = stateText;
+            }
+
+            if (isActive)
+            {
+                if (row.RowBg != null) row.RowBg.color = new Color(activeAccent.r * 0.24f, activeAccent.g * 0.26f, activeAccent.b * 0.30f, 0.94f);
+                if (row.RowRim != null) row.RowRim.color = activeAccent;
+                if (row.KeyBadgeBg != null) row.KeyBadgeBg.color = new Color(activeAccent.r * 0.45f, activeAccent.g * 0.48f, activeAccent.b * 0.52f, 0.96f);
+                if (row.IconImg != null) row.IconImg.color = Color.white;
+                if (row.LabelText != null) row.LabelText.color = AlfaVanillaUiTheme.TextBright;
+                if (row.StateText != null) row.StateText.color = activeAccent;
+            }
+            else if (isAvailable)
+            {
+                if (row.RowBg != null) row.RowBg.color = new Color(0.02f, 0.11f, 0.17f, 0.74f);
+                if (row.RowRim != null) row.RowRim.color = new Color(0.12f, 0.44f, 0.56f, 0.40f);
+                if (row.KeyBadgeBg != null) row.KeyBadgeBg.color = new Color(0.05f, 0.24f, 0.34f, 0.92f);
+                if (row.IconImg != null) row.IconImg.color = new Color(0.82f, 0.96f, 1.0f, 0.92f);
+                if (row.LabelText != null) row.LabelText.color = AlfaVanillaUiTheme.TextBright;
+                if (row.StateText != null) row.StateText.color = AlfaVanillaUiTheme.TextCyan;
+            }
+            else
+            {
+                if (row.RowBg != null) row.RowBg.color = new Color(0.02f, 0.07f, 0.11f, 0.52f);
+                if (row.RowRim != null) row.RowRim.color = new Color(0.08f, 0.24f, 0.32f, 0.22f);
+                if (row.KeyBadgeBg != null) row.KeyBadgeBg.color = new Color(0.04f, 0.13f, 0.19f, 0.65f);
+                if (row.IconImg != null) row.IconImg.color = new Color(0.45f, 0.62f, 0.70f, 0.42f);
+                if (row.LabelText != null) row.LabelText.color = new Color(0.52f, 0.70f, 0.78f, 0.55f);
+                if (row.StateText != null) row.StateText.color = new Color(0.46f, 0.62f, 0.70f, 0.52f);
+            }
+        }
+
+        private void UpdateLeftHotkeyRowsAndUpgrades(
+            bool engineOn,
+            AlfaSpeedMode speedMode,
+            bool fireActive,
+            float hull01,
+            bool mhdBoost)
+        {
+            var propulsion = _sub?.PumpJetController;
+            string SpeedLabel(float metersPerSecond) => propulsion == null || !propulsion.HasCyclopsCruiseReference
+                ? "—" : AlfaLoc.IsRussianLanguage() ? $"{metersPerSecond:0.0} м/с" : $"{metersPerSecond:0.0} m/s";
+            // [1] Ahead Slow
+            bool slowOn = engineOn && speedMode == AlfaSpeedMode.AheadSlow;
+            SetLeftHotkeyRowVisual(
+                0,
+                AlfaLoc.Pick("Ahead Slow (1/3)", "低速静音档 (1/3)", "Малый ход (1/3)"),
+                slowOn ? AlfaLoc.Pick("ACTIVE", "当前档位", "ВКЛ.") : SpeedLabel(propulsion?.AheadSlowMaxSpeed ?? 0f),
+                slowOn,
+                true,
+                AlfaVanillaUiTheme.TextCyan);
+
+            // [2] Ahead Standard
+            bool stdOn = engineOn && speedMode == AlfaSpeedMode.AheadStandard;
+            SetLeftHotkeyRowVisual(
+                1,
+                AlfaLoc.Pick("Ahead Standard (2/3)", "标准巡航档 (2/3)", "Средний ход (2/3)"),
+                stdOn ? AlfaLoc.Pick("ACTIVE", "当前档位", "ВКЛ.") : SpeedLabel(propulsion?.AheadStandardMaxSpeed ?? 0f),
+                stdOn,
+                true,
+                AlfaVanillaUiTheme.AccentEmerald);
+
+            // [3] Ahead Flank
+            bool flankOn = engineOn && speedMode == AlfaSpeedMode.AheadFlank;
+            SetLeftHotkeyRowVisual(
+                2,
+                AlfaLoc.Pick("Ahead Flank (MAX)", "全速突防档 (MAX)", "Полный ход (макс.)"),
+                flankOn ? AlfaLoc.Pick("ACTIVE", "当前档位", "ВКЛ.") : SpeedLabel(propulsion?.AheadFlankMaxSpeed ?? 0f),
+                flankOn,
+                true,
+                AlfaVanillaUiTheme.AccentAmber);
+
+            // [4] Fire Suppression
+            bool hasFireMod = _upgradeSys != null && _upgradeSys.HasFireSuppression;
+            float fireCdRem = (_sub != null && _sub.DamageFireSystem != null)
+                ? Mathf.Max(0f, _sub.DamageFireSystem.FireSuppressionCooldown - (Time.time - _sub.DamageFireSystem.LastFireSuppressionTime))
+                : 0f;
+            string fireState = !hasFireMod
+                ? AlfaLoc.Pick("NO MOD", "未装模块", "НЕТ МОДУЛЯ")
+                : (fireCdRem > 0.2f
+                    ? AlfaLoc.Pick($"CD {fireCdRem:0}s", $"冷却 {fireCdRem:0}s", $"ЖДАТЬ {fireCdRem:0} с")
+                    : (fireActive ? AlfaLoc.Pick("FIRE! PRESS", "按4灭火!", "ПОЖАР! [4]") : AlfaLoc.Pick("READY", "待命就绪", "ГОТОВО")));
+            SetLeftHotkeyRowVisual(
+                3,
+                AlfaLoc.Pick("Fire Suppression", "全舰自动灭火", "Пожаротушение"),
+                fireState,
+                hasFireMod && fireActive && fireCdRem <= 0.2f,
+                hasFireMod,
+                AlfaVanillaUiTheme.AccentRed);
+
+            // [5] Auto-Repair
+            bool hasRepairBoost = _upgradeSys != null && _upgradeSys.HasDockingBayRepair;
+            bool repairingNow = IsAutoRepairActive && (hull01 < 0.999f || (_sub != null && _sub.DamageFireSystem != null && _sub.DamageFireSystem.ActiveBreachCount > 0));
+            string repairState = IsAutoRepairActive
+                ? (repairingNow
+                    ? AlfaLoc.Pick(hasRepairBoost ? "FIX 2×" : "REPAIRING", hasRepairBoost ? "双倍修复" : "正在修复", hasRepairBoost ? "РЕМОНТ ×2" : "РЕМОНТ")
+                    : AlfaLoc.Pick("ONLINE", "已开启", "ВКЛ."))
+                : AlfaLoc.Pick("STANDBY", "待命", "ОЖИДАНИЕ");
+            SetLeftHotkeyRowVisual(
+                4,
+                AlfaLoc.Pick("Auto-Repair System", "全舰自动修理", "Авторемонт"),
+                repairState,
+                IsAutoRepairActive,
+                true,
+                AlfaVanillaUiTheme.AccentEmerald);
+
+            // [6] Energy Shield
+            bool hasShieldMod = _upgradeSys != null && _upgradeSys.HasShieldModule;
+            bool shieldOn = _sub != null && _sub.ShieldActive;
+            string shieldState = !hasShieldMod
+                ? AlfaLoc.Pick("NO MOD", "未装模块", "НЕТ МОДУЛЯ")
+                : (shieldOn ? AlfaLoc.Pick("ONLINE", "护盾激活", "ВКЛ.") : AlfaLoc.Pick("READY", "就绪", "ГОТОВО"));
+            SetLeftHotkeyRowVisual(
+                5,
+                AlfaLoc.Pick("Hex Energy Shield", "六角能量护盾", "Энергощит"),
+                shieldState,
+                shieldOn,
+                hasShieldMod,
+                AlfaVanillaUiTheme.TextCyan);
+
+            // [7] Terrain Contour Sonar
+            bool hasSonarMod = _upgradeSys != null && _upgradeSys.HasSonarModule;
+            string sonarState = IsSonarPulseActive
+                ? AlfaLoc.Pick("SCANNING", "等高扫描", "СКАНИРОВАНИЕ")
+                : (hasSonarMod ? AlfaLoc.Pick("MOD 260m", "增程就绪", "ДО 260 м") : AlfaLoc.Pick("READY", "就绪", "ГОТОВО"));
+            SetLeftHotkeyRowVisual(
+                6,
+                AlfaLoc.Pick("Terrain Sonar", "主动地形声呐", "Сонар рельефа"),
+                sonarState,
+                IsSonarPulseActive,
+                true,
+                AlfaVanillaUiTheme.RimHoverBright);
+
+            // [8] Creature Decoy
+            int decLoaded = _decoySys != null ? _decoySys.LoadedDecoyCount : 0;
+            int decMax = _decoySys != null ? _decoySys.MaxDecoyCapacity : 1;
+            string decoyState = decLoaded > 0
+                ? $"{decLoaded}/{decMax}"
+                : AlfaLoc.Pick("EMPTY", "弹管空", "ПУСТО");
+            SetLeftHotkeyRowVisual(
+                7,
+                AlfaLoc.Pick("Launch Decoy", "投放生物诱饵", "Выпуск приманки"),
+                decoyState,
+                false,
+                decLoaded > 0,
+                AlfaVanillaUiTheme.TextCyan);
+
+            // [9] MHD Supercavitation Overdrive
+            bool hasMhd = _sub != null && _sub.PumpJetController != null && _sub.PumpJetController.HasMhdOverdriveInstalled;
+            float mhdCd = (_sub != null && _sub.PumpJetController != null) ? _sub.PumpJetController.SupercavitationCooldownRemaining : 0f;
+            string mhdState = !hasMhd
+                ? AlfaLoc.Pick("NO MOD", "未装模块", "НЕТ МОДУЛЯ")
+                : (mhdBoost
+                    ? AlfaLoc.Pick("2.1× ON", "2.1× 激发", "2,1× ВКЛ.")
+                    : (mhdCd > 0.2f ? AlfaLoc.Pick($"CD {mhdCd:0}s", $"冷却 {mhdCd:0}s", $"ЖДАТЬ {mhdCd:0} с") : AlfaLoc.Pick("READY", "就绪", "ГОТОВО")));
+            SetLeftHotkeyRowVisual(
+                8,
+                AlfaLoc.Pick("MHD Overdrive", "超空泡过载冲刺", "МГД-форсаж"),
+                mhdState,
+                mhdBoost,
+                hasMhd,
+                AlfaVanillaUiTheme.AccentEmerald);
+
+            // Bottom summary of all installed 8-slot console upgrades (cached by state + language hash -> 0 B/frame GC!)
+            int slotCount = _upgradeSys != null ? _upgradeSys.InstalledSlotCount : 0;
+            int depthTier = (_sub != null && _sub.DamageFireSystem != null) ? _sub.DamageFireSystem.DepthModuleTier : 0;
+            int mask = 0;
+            if (_upgradeSys != null)
+            {
+                if (_upgradeSys.EngineEfficiencyMultiplier < 0.99f) mask |= 1 << 0;
+                if (_upgradeSys.HasThermalReactor) mask |= 1 << 1;
+                if (_upgradeSys.HasDockingBayRepair) mask |= 1 << 2;
+                if (_upgradeSys.HasDecoyTubeUpgrade) mask |= 1 << 3;
+                if (_upgradeSys.HasAnechoicCoating) mask |= 1 << 4;
+                if (_upgradeSys.HasCherenkovCogen) mask |= 1 << 5;
+                if (_upgradeSys.HasShieldModule) mask |= 1 << 6;
+                if (_upgradeSys.HasSonarModule) mask |= 1 << 7;
+                if (_upgradeSys.HasFireSuppression) mask |= 1 << 8;
+                if (_upgradeSys.HasMhdOverdrive) mask |= 1 << 9;
+            }
+            int language = AlfaLoc.IsChineseLanguage() ? 1 : AlfaLoc.IsRussianLanguage() ? 2 : 0;
+            string navigation = _upgradeSys != null ? _upgradeSys.NavigationReadout : "";
+            int upgHash = navigation.GetHashCode() ^ (slotCount * 7919) ^ (depthTier * 397) ^ (mask << 4) ^ language;
+            if (upgHash != _cachedUpgradeHudHash)
+            {
+                _cachedUpgradeHudHash = upgHash;
+                _cachedUpgradeHudHeader = AlfaLoc.Pick(
+                    $"INSTALLED UPGRADE MODULES ({slotCount}/{UpgradeConsoleSystem.MaxUpgradeSlots})",
+                    $"已安装升级模块 ({slotCount}/{UpgradeConsoleSystem.MaxUpgradeSlots})", $"МОДУЛИ УЛУЧШЕНИЯ ({slotCount}/{UpgradeConsoleSystem.MaxUpgradeSlots})");
+
+                if (_upgradeSys == null || slotCount <= 0)
+                {
+                    _cachedUpgradeHudSummary = AlfaLoc.Pick(
+                        "None installed (Load modules in 8-Slot Console)",
+                        "暂无已安装模块（可在8槽升级台装配）", "Нет модулей. Установите их в консоль на 8 ячеек.");
+                }
+                else
+                {
+                    _scratchUpgradeBadges.Clear();
+                    if (depthTier > 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick($"Depth MK{depthTier}", $"抗压MK{depthTier}", $"Глубина МК{depthTier}"));
+                    if ((mask & (1 << 0)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Efficiency", "引擎节能", "Экономичность"));
+                    if ((mask & (1 << 1)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Thermal", "热能发电", "Термогенератор"));
+                    if ((mask & (1 << 2)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Dock Repair", "机库维修", "Ремонт в доке"));
+                    if ((mask & (1 << 3)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Decoy 5×", "五联诱饵", "Приманки ×5"));
+                    if ((mask & (1 << 4)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Anechoic", "消声瓦", "Шумопоглощение"));
+                    if ((mask & (1 << 5)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Cherenkov", "切伦科夫联产", "Излучение Черенкова"));
+                    if ((mask & (1 << 6)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Shield", "护盾", "Щит"));
+                    if ((mask & (1 << 7)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("Sonar", "声呐", "Сонар"));
+                    if ((mask & (1 << 8)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("FireSupp", "自动灭火", "Пожаротушение"));
+                    if ((mask & (1 << 9)) != 0) _scratchUpgradeBadges.Add(AlfaLoc.Pick("MHD 2.1×", "磁流体超空泡", "МГД 2,1×"));
+
+                    _cachedUpgradeHudSummary = _scratchUpgradeBadges.Count > 0
+                        ? string.Join("  •  ", _scratchUpgradeBadges)
+                        : AlfaLoc.Pick("Active console modules online", "升级台模块在线", "Модули консоли включены");
+                }
+            }
+
+            if (_leftPassiveUpgradesHeaderText != null)
+            {
+                AlfaVanillaUiTheme.ApplyTmpFont(_leftPassiveUpgradesHeaderText);
+                if (!ReferenceEquals(_leftPassiveUpgradesHeaderText.text, _cachedUpgradeHudHeader))
+                {
+                    _leftPassiveUpgradesHeaderText.text = _cachedUpgradeHudHeader;
+                }
+            }
+
+            if (_leftPassiveUpgradesListText != null)
+            {
+                AlfaVanillaUiTheme.ApplyTmpFont(_leftPassiveUpgradesListText);
+                if (!string.IsNullOrEmpty(navigation) && !_cachedUpgradeHudSummary.EndsWith(navigation, StringComparison.Ordinal))
+                    _cachedUpgradeHudSummary += "\n" + navigation;
+                if (!ReferenceEquals(_leftPassiveUpgradesListText.text, _cachedUpgradeHudSummary))
+                {
+                    _leftPassiveUpgradesListText.text = _cachedUpgradeHudSummary;
+                }
+                _leftPassiveUpgradesListText.color = (_upgradeSys == null || slotCount <= 0)
+                    ? AlfaVanillaUiTheme.TextMuted
+                    : AlfaVanillaUiTheme.TextCyan;
+            }
+        }
+
+        private void UpdateRightHelmControlsGrid(bool flightMode)
+        {
+            if (_rightControlsSubheaderText != null)
+            {
+                AlfaVanillaUiTheme.ApplyTmpFont(_rightControlsSubheaderText);
+                _rightControlsSubheaderText.text = flightMode
+                    ? AlfaLoc.Pick("SEAMOTH FLIGHT CONTROLS", "海蛾飞行模式操控键位", "УПРАВЛЕНИЕ В РЕЖИМЕ «МОТЫЛЬКА»")
+                    : AlfaLoc.Pick("HELM & WEAPONS CONTROLS", "常规潜航与武器操控键位", "УПРАВЛЕНИЕ ЛОДКОЙ И ОРУЖИЕМ");
+                _rightControlsSubheaderText.color = flightMode ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextMuted;
+            }
+
+            void SetCtrl(int idx, string keyCap, string desc, bool highlight = false)
+            {
+                if (idx < 0 || idx >= RightControlCellCount) return;
+                RightControlCellWidget c = _rightControlCells[idx];
+                if (c == null) return;
+                if (c.KeyText != null)
+                {
+                    AlfaVanillaUiTheme.ApplyTmpFont(c.KeyText);
+                    c.KeyText.text = keyCap;
+                    c.KeyText.color = highlight ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan;
+                }
+                if (c.DescText != null)
+                {
+                    AlfaVanillaUiTheme.ApplyTmpFont(c.DescText);
+                    c.DescText.text = desc;
+                    c.DescText.color = highlight ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextBright;
+                }
+            }
+
+            SetCtrl(0, "W / S", flightMode
+                ? AlfaLoc.Pick("Nose Fly", "指向潜航", "Ход по курсу")
+                : AlfaLoc.Pick("Ahead / Back", "前进 / 倒车", "Вперёд / назад"), flightMode);
+            SetCtrl(1, "A / D", flightMode
+                ? AlfaLoc.Pick("Strafe L/R", "左右横移", "Вбок")
+                : AlfaLoc.Pick("Turn Yaw", "左右转向", "Поворот"), flightMode);
+            SetCtrl(2, "Q / E", AlfaLoc.Pick("Strafe L/R", "左右平移", "Вбок"));
+            SetCtrl(3, AlfaLoc.Pick("Spc / C", "空格 / C", "Пробел / C"), AlfaLoc.Pick("Ascend / Dive", "上浮 / 下潜", "Вверх / вниз"));
+            SetCtrl(4, AlfaLoc.Pick("Mouse", "鼠标", "Мышь"), flightMode
+                ? AlfaLoc.Pick("Pitch & Yaw", "自由俯仰转向", "Тангаж и курс")
+                : AlfaLoc.Pick("Free Look", "球幕自由环视", "Обзор"), flightMode);
+            SetCtrl(5, "Shift", AlfaLoc.Pick("MHD Boost", "超空泡冲刺", "МГД-форсаж"));
+            SetCtrl(6, "T", AlfaLoc.Pick("Fire Torpedo", "发射左轮鱼雷", "Пуск торпеды"));
+            SetCtrl(7, "J", AlfaLoc.Pick("Drop Decoy", "投放声学诱饵", "Выпуск приманки"));
+            SetCtrl(8, "V / H", AlfaLoc.Pick("Cam / Horn", "外摄 / 汽笛", "Камера / гудок"));
+            SetCtrl(9, "Esc/RMB", AlfaLoc.Pick("Lower & Exit", "连贯降座离席", "Опустить и выйти"));
+        }
+
+        private void UpdateBowReference()
+        {
+            if (_bowReference == null || !_pilotHudCanvasGo.activeInHierarchy) return;
+            Camera cam = MainCamera.camera != null ? MainCamera.camera : Camera.main;
+            bool show = IsPlayerSeated && cam != null && _sub != null && (_sub.ExternalCameras == null || !_sub.ExternalCameras.IsViewingCamera);
+            if (show)
+            {
+                Vector3 point = cam.WorldToScreenPoint(cam.transform.position + transform.forward * 100f);
+                show = point.z > 0f && cam.pixelRect.Contains(new Vector2(point.x, point.y));
+                if (show)
+                {
+                    // Overlay canvas coordinates are screen pixels. Use normalized canvas anchors,
+                    // independent of the ship's world transform and CanvasScaler resolution.
+                    Rect pixelRect = _pilotHudCanvasGo.GetComponent<Canvas>().pixelRect;
+                    Vector2 anchor = Rect.PointToNormalized(pixelRect, point);
+                    if (_bowReference.anchorMin != anchor || _bowReference.anchorMax != anchor)
+                    {
+                        _bowReference.anchorMin = _bowReference.anchorMax = anchor;
+                        _bowReference.anchoredPosition = Vector2.zero;
+                    }
+                }
+            }
+            if (_bowReference.gameObject.activeSelf != show) _bowReference.gameObject.SetActive(show);
         }
 
         private void UpdateDualRevolverBoresightAndLockHud()
         {
             if (_torpedoSys != null)
             {
-                int stateHash = (_torpedoSys.TotalLoadedTorpedoes * 397) ^ (_torpedoSys.LeftDrumIndex * 17) ^ _torpedoSys.RightDrumIndex;
+                int stateHash = (_torpedoSys.AmmoRevision * 397) ^ (_torpedoSys.LeftDrumIndex * 17) ^ _torpedoSys.RightDrumIndex;
                 if (stateHash != _cachedTorpStateHash || _cachedLeftDrumTypes == null || _cachedRightDrumTypes == null)
                 {
                     _cachedTorpStateHash = stateHash;
@@ -4763,6 +6522,10 @@ namespace AlfaSubMod.Modules
                         {
                             d.color = isActive ? Color.white : new Color(0.20f, 0.92f, 1.0f, 0.88f);
                         }
+                        else if (tt != TechType.None && tt == AlfaCustomModulesCraftable.ExplosiveRound)
+                        {
+                            d.color = isActive ? Color.white : new Color(1f, 0.53f, 0.2f, 0.95f);
+                        }
                         else if (tt == TechType.GasTorpedo)
                         {
                             d.color = isActive ? new Color(0.75f, 1.0f, 0.72f, 1f) : new Color(0.32f, 0.96f, 0.44f, 0.88f);
@@ -4771,7 +6534,8 @@ namespace AlfaSubMod.Modules
                         {
                             d.color = new Color(0.14f, 0.32f, 0.40f, 0.30f);
                         }
-                        d.rectTransform.localScale = isActive ? Vector3.one * 1.28f : Vector3.one;
+                        Vector3 scale = isActive ? Vector3.one * 1.28f : Vector3.one;
+                        if (d.rectTransform.localScale != scale) d.rectTransform.localScale = scale;
                     }
                 }
 
@@ -4787,8 +6551,8 @@ namespace AlfaSubMod.Modules
                     }
                     else
                     {
-                        TechType nextType = TechType.None;
-                        if (_cachedLeftDrumTypes != null)
+                        TechType nextType = _torpedoSys.NextTubeRound;
+                        if (nextType == TechType.None && _cachedLeftDrumTypes != null)
                         {
                             for (int o = 0; o < ChambersPerMiniDrum; o++)
                             {
@@ -4806,10 +6570,11 @@ namespace AlfaSubMod.Modules
                         }
 
                         string ammoLabel = nextType == TechType.WhirlpoolTorpedo
-                            ? AlfaLoc.Pick("VORTEX", "涡流弹")
+                            ? AlfaLoc.Pick("VORTEX", "涡流弹", "ВИХРЕВАЯ")
                             : nextType == TechType.GasTorpedo
-                                ? AlfaLoc.Pick("GAS", "毒气弹")
-                                : AlfaLoc.Pick("EMPTY", "弹仓空");
+                                ? AlfaLoc.Pick("GAS", "毒气弹", "ГАЗОВАЯ")
+                                : nextType != TechType.None && nextType == AlfaCustomModulesCraftable.ExplosiveRound
+                                    ? AlfaLoc.Pick("EXPLOSIVE", "爆炸弹", "ФУГАСНАЯ") : AlfaLoc.Pick("EMPTY", "弹仓空", "ПУСТО");
                         _boresightAmmoText.text = $"{ammoLabel}  •  {_torpedoSys.LeftLoadedCount}|{_torpedoSys.RightLoadedCount}";
                         _boresightAmmoText.color = nextType == TechType.None
                             ? new Color(1f, 0.72f, 0.22f, 0.68f)
@@ -4848,8 +6613,8 @@ namespace AlfaSubMod.Modules
                         AlfaVanillaUiTheme.ApplyTmpFont(_torpLockLabelText);
                         _torpLockLabelText.color = lockCol;
                         _torpLockLabelText.text = isLocked
-                            ? AlfaLoc.Pick($"LOCKED • {distM:0}m", $"已锁定 • {distM:0}m")
-                            : AlfaLoc.Pick($"LOCKING {CurrentLockProgress01 * 100f:0}%", $"声学截获 {CurrentLockProgress01 * 100f:0}%");
+                            ? AlfaLoc.Pick($"LOCKED • {distM:0}m", $"已锁定 • {distM:0}m", $"ЗАХВАТ • {distM:0} м")
+                            : AlfaLoc.Pick($"LOCKING {CurrentLockProgress01 * 100f:0}%", $"声学截获 {CurrentLockProgress01 * 100f:0}%", $"ЗАХВАТ {CurrentLockProgress01 * 100f:0}%");
                     }
                     return;
                 }
@@ -4886,7 +6651,7 @@ namespace AlfaSubMod.Modules
             if (_threatRoseCaptionText != null)
             {
                 AlfaVanillaUiTheme.ApplyTmpFont(_threatRoseCaptionText);
-                _threatRoseCaptionText.text = AlfaLoc.Pick($"THREAT 150m", $"声学罗盘 150m");
+                _threatRoseCaptionText.text = AlfaLoc.Pick($"THREAT 150m", $"声学罗盘 150m", $"УГРОЗЫ 150 м");
                 _threatRoseCaptionText.color = hasLeviathan ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.TextMuted;
             }
 
@@ -4983,7 +6748,7 @@ namespace AlfaSubMod.Modules
             if (_reversePipTitleText != null)
             {
                 AlfaVanillaUiTheme.ApplyTmpFont(_reversePipTitleText);
-                _reversePipTitleText.text = AlfaLoc.Pick("CAM-03 • AFT REVERSE", "CAM-03 • 倒车尾视");
+                _reversePipTitleText.text = AlfaLoc.Pick("CAM-03 • AFT REVERSE", "CAM-03 • 倒车尾视", "КАМ-03 • ВИД НАЗАД");
                 _reversePipTitleText.color = silent ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.TextCyan;
             }
             if (_reversePipClearanceText != null)
@@ -4991,7 +6756,7 @@ namespace AlfaSubMod.Modules
                 AlfaVanillaUiTheme.ApplyTmpFont(_reversePipClearanceText);
                 _reversePipClearanceText.text = AlfaLoc.Pick(
                     $"STERN {FormatClearanceValue(ProximitySternMeters)}",
-                    $"尾距 {FormatClearanceValue(ProximitySternMeters)}");
+                    $"尾距 {FormatClearanceValue(ProximitySternMeters)}", $"КОРМА {FormatClearanceValue(ProximitySternMeters)}");
                 _reversePipClearanceText.color = ProximitySternMeters < 8f
                     ? AlfaVanillaUiTheme.AccentRed
                     : (ProximitySternMeters < 12f ? AlfaVanillaUiTheme.AccentAmber : AlfaVanillaUiTheme.AccentEmerald);

@@ -21,7 +21,7 @@ namespace AlfaSubMod.Core
         public static float LastHoverTime { get; private set; } = -10f;
 
         public string TileKey = "";
-        public string HoverLabel = "Activate Control";
+        public string HoverLabel = "";
         public Func<string> DynamicLabelProvider;
         public Action OnActivated;
 
@@ -32,7 +32,9 @@ namespace AlfaSubMod.Core
             LastHoverTime = Time.unscaledTime;
             try
             {
-                string label = DynamicLabelProvider != null ? DynamicLabelProvider() : HoverLabel;
+                string label = DynamicLabelProvider != null
+                    ? DynamicLabelProvider()
+                    : (!string.IsNullOrEmpty(HoverLabel) ? HoverLabel : AlfaLoc.Pick("Activate Control", "激活控制项", "Задействовать"));
                 HandReticle.main.SetText(HandReticle.TextType.Hand, label, false, GameInput.Button.LeftHand);
                 HandReticle.main.SetText(HandReticle.TextType.HandSubscript, string.Empty, false);
                 HandReticle.main.SetIcon(HandReticle.IconType.Hand, 1f);
@@ -227,6 +229,8 @@ namespace AlfaSubMod.Core
         private readonly List<ParticleSystem> _floodlightPlanktonFX = new List<ParticleSystem>(4);
         private readonly List<Material> _floodlightEmissiveMats = new List<Material>(4);
         private readonly List<Material> _pumpJetPlasmaMats = new List<Material>(4);
+        private readonly List<Material> _ownedRuntimeMaterials = new List<Material>(16);
+        private static Material _sharedPanelBackingMaterial;
         private MaterialPropertyBlock _floodConeMpb;
         private Color _floodConeBaseTint = new Color(0.75f, 0.94f, 1.0f, 0.48f);
         public bool HasHarvestedCyclopsVolumetricMaterial { get; private set; }
@@ -325,24 +329,24 @@ namespace AlfaSubMod.Core
             if (_extraSubtitleKeysRegistered) return;
             _extraSubtitleKeysRegistered = true;
 
-            AlfaLoc.Reg("Alfa_Sub_SonarActive", "AESA full-color sonar pulse active.", "相控阵全彩主动声呐脉冲已发射。");
-            AlfaLoc.Reg("Alfa_Sub_ShieldOn", "Conformal hull energy shield activated.", "共形船体能量护盾已激活。");
-            AlfaLoc.Reg("Alfa_Sub_ShieldOff", "Hull energy shield deactivated.", "船体能量护盾已关闭。");
-            AlfaLoc.Reg("Alfa_Sub_EngineUp", "Main reactor propulsion online.", "主推进引擎正在启动。");
-            AlfaLoc.Reg("Alfa_Sub_EngineDown", "Main propulsion powering down.", "主推进引擎已关闭。");
-            AlfaLoc.Reg("Alfa_Sub_Slow", "Ahead slow.", "慢速前进。");
-            AlfaLoc.Reg("Alfa_Sub_Std", "Ahead standard.", "标准前进。");
-            AlfaLoc.Reg("Alfa_Sub_Flank", "Ahead flank. Emergency speed.", "紧急全速前进，注意过载温升。");
-            AlfaLoc.Reg("Alfa_Sub_Overheat", "Warning: Engine overheat!", "警告：主推进器过热！");
-            AlfaLoc.Reg("Alfa_Sub_Fire", "Warning: Fire detected aboard!", "警告：舱内侦测到火情！");
-            AlfaLoc.Reg("Alfa_Sub_FireOut", "Fire extinguished.", "舱内火情已扑灭。");
-            AlfaLoc.Reg("Alfa_Sub_HullDmg", "Hull damage detected.", "警告：船体受损。");
-            AlfaLoc.Reg("Alfa_Sub_HullCrit", "Warning: Hull integrity critical!", "严重警告：船体结构濒临崩溃！");
-            AlfaLoc.Reg("Alfa_Sub_Crush", "Warning: Maximum crush depth exceeded. Hull damage imminent!", "警告：已突破极限潜深，耐压壳正在受损！");
-            AlfaLoc.Reg("Alfa_Sub_Attack", "Warning: Leviathan-class creature attack!", "警告：遭到深海巨型生物袭击！");
-            AlfaLoc.Reg("Alfa_Sub_LowPower", "Warning: Reserve battery power low.", "警告：全艇剩余电力不足 15%。");
-            AlfaLoc.Reg("Alfa_Sub_Abandon", "Hull failure imminent. All hands abandon ship!", "船体即将解体，全员立即弃舰！");
-            AlfaLoc.Reg("Alfa_Sub_Decoy", "Acoustic creature decoy deployed.", "声学诱饵已发射。");
+            AlfaLoc.Reg("Alfa_Sub_SonarActive", "AESA full-color sonar pulse active.", "相控阵全彩主动声呐脉冲已发射。", "Импульс активного сонара с ФАР отправлен.");
+            AlfaLoc.Reg("Alfa_Sub_ShieldOn", "Conformal hull energy shield activated.", "共形船体能量护盾已激活。", "Щит корпуса включён.");
+            AlfaLoc.Reg("Alfa_Sub_ShieldOff", "Hull energy shield deactivated.", "船体能量护盾已关闭。", "Щит корпуса выключен.");
+            AlfaLoc.Reg("Alfa_Sub_EngineUp", "Main reactor propulsion online.", "主推进引擎正在启动。", "Главный двигатель запущен.");
+            AlfaLoc.Reg("Alfa_Sub_EngineDown", "Main propulsion powering down.", "主推进引擎已关闭。", "Главный двигатель остановлен.");
+            AlfaLoc.Reg("Alfa_Sub_Slow", "Ahead slow.", "慢速前进。", "Малый вперёд.");
+            AlfaLoc.Reg("Alfa_Sub_Std", "Ahead standard.", "标准前进。", "Средний вперёд.");
+            AlfaLoc.Reg("Alfa_Sub_Flank", "Ahead flank. Emergency speed.", "紧急全速前进，注意过载温升。", "Самый полный вперёд! Возможен перегрев.");
+            AlfaLoc.Reg("Alfa_Sub_Overheat", "Warning: Engine overheat!", "警告：主推进器过热！", "Внимание! Перегрев двигателя!");
+            AlfaLoc.Reg("Alfa_Sub_Fire", "Warning: Fire detected aboard!", "警告：舱内侦测到火情！", "Внимание! На борту пожар!");
+            AlfaLoc.Reg("Alfa_Sub_FireOut", "Fire extinguished.", "舱内火情已扑灭。", "Пожар потушен.");
+            AlfaLoc.Reg("Alfa_Sub_HullDmg", "Hull damage detected.", "警告：船体受损。", "Обнаружено повреждение корпуса.");
+            AlfaLoc.Reg("Alfa_Sub_HullCrit", "Warning: Hull integrity critical!", "严重警告：船体结构濒临崩溃！", "Критическое повреждение прочного корпуса!");
+            AlfaLoc.Reg("Alfa_Sub_Crush", "Warning: Maximum crush depth exceeded. Hull damage imminent!", "警告：已突破极限潜深，耐压壳正在受损！", "Превышена предельная глубина. Возможно повреждение корпуса!");
+            AlfaLoc.Reg("Alfa_Sub_Attack", "Warning: Leviathan-class creature attack!", "警告：遭到深海巨型生物袭击！", "Внимание! Атака существа класса «Левиафан»!");
+            AlfaLoc.Reg("Alfa_Sub_LowPower", "Warning: Reserve battery power low.", "警告：全艇剩余电力不足 15%。", "Внимание! Осталось менее 15% энергии.");
+            AlfaLoc.Reg("Alfa_Sub_Abandon", "Hull failure imminent. All hands abandon ship!", "船体即将解体，全员立即弃舰！", "Корпус разрушается! Всем покинуть лодку!");
+            AlfaLoc.Reg("Alfa_Sub_Decoy", "Acoustic creature decoy deployed.", "声学诱饵已发射。", "Акустическая приманка выпущена.");
         }
 
         private void Awake()
@@ -420,11 +424,12 @@ namespace AlfaSubMod.Core
             GameObject root = new GameObject("Alfa_BridgeInteractiveButtons");
             root.transform.SetParent(transform, false);
 
-            // USER-FIX-70 (#527) + USER-FIX-100: Exact 4x2 Unified Port Wing Control Pedestal (0.46m x 0.34m)
-            Vector3 unifiedWingPos = new Vector3(-2.557f, 1.223f, +20.950f);
+            // NEXT-43: Enlarged 4x2 Unified Port Wing Control Pedestal (1.426m x 0.560m, coaxial Z=+20.750f with Upper 2x2 Wall Screen)
+            // so every single button measures 0.3283m x 0.2247m — 100.0% identical in physical world size to the Upper 2x2 Wall Screen!
+            Vector3 unifiedWingPos = new Vector3(-2.557f, 1.223f, +20.750f);
             Quaternion wingRot = Quaternion.Euler(30f, -90f, 0f);
-            const float wingW = 0.46f;
-            const float wingH = 0.34f;
+            const float wingW = 1.426f;
+            const float wingH = 0.560f;
 
             void AddGridBtn(string btnName, string tileKey, Vector3 pPos, Quaternion pRot, float wM, float hM, int cols, int rows, int col, int row, Func<string> labelProvider, Action onClick)
             {
@@ -435,22 +440,22 @@ namespace AlfaSubMod.Core
             // Row 0 (Propulsion — 4 individual buttons aligned 1:1 with ENGINE / SLOW / STD / FLANK cards):
             AddGridBtn("Btn_EngineToggle", "ENGINE", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 0, 0,
                 () => EngineRunning
-                    ? AlfaLoc.Pick("Power Down Engine", "关闭主推进引擎")
-                    : AlfaLoc.Pick("Start Engine", "启动主推进引擎"),
+                    ? AlfaLoc.Pick("Power Down Engine", "关闭主推进引擎", "Остановить двигатель")
+                    : AlfaLoc.Pick("Start Engine", "启动主推进引擎", "Запустить двигатель"),
                 () => ToggleEngine());
 
             AddGridBtn("Btn_SpeedSlow", "SLOW", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 1, 0,
-                () => AlfaLoc.Pick("Set Speed: Ahead Slow (1/3)", "航速挂挡：慢速前进 (1/3)"),
+                () => AlfaLoc.Pick("Set Speed: Ahead Slow (1/3)", "航速挂挡：慢速前进 (1/3)", "Дать малый ход (1/3)"),
                 () => SetSpeedMode(AlfaSpeedMode.AheadSlow));
 
             AddGridBtn("Btn_SpeedStandard", "STD", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 2, 0,
-                () => AlfaLoc.Pick("Set Speed: Ahead Standard (2/3)", "航速挂挡：标准前进 (2/3)"),
+                () => AlfaLoc.Pick("Set Speed: Ahead Standard (2/3)", "航速挂挡：标准前进 (2/3)", "Дать средний ход (2/3)"),
                 () => SetSpeedMode(AlfaSpeedMode.AheadStandard));
 
             AddGridBtn("Btn_SpeedCycle_Flank", "FLANK", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 3, 0,
                 () => SpeedMode == AlfaSpeedMode.AheadFlank
-                    ? AlfaLoc.Pick("Cycle Speed: Ahead Slow", "切换航速：慢速前进")
-                    : AlfaLoc.Pick("Set Speed: Ahead Flank (Emergency Max)", "航速挂挡：紧急全速 (过载极速)"),
+                    ? AlfaLoc.Pick("Cycle Speed: Ahead Slow", "切换航速：慢速前进", "Переключить на малый ход")
+                    : AlfaLoc.Pick("Set Speed: Ahead Flank (Emergency Max)", "航速挂挡：紧急全速 (过载极速)", "Дать самый полный ход (аварийный режим)"),
                 () =>
                 {
                     if (SpeedMode == AlfaSpeedMode.AheadFlank)
@@ -462,22 +467,22 @@ namespace AlfaSubMod.Core
             // Row 1 (Tactical & Stealth — 4 individual buttons aligned 1:1 with SILENT / SONAR / SHIELD / EXT CAM cards):
             AddGridBtn("Btn_SilentRunning", "SILENT", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 0, 1,
                 () => SilentRunning
-                    ? AlfaLoc.Pick("Disable Silent Running", "解除静默潜航")
-                    : AlfaLoc.Pick("Rig for Silent Running", "开启静默潜航"),
+                    ? AlfaLoc.Pick("Disable Silent Running", "解除静默潜航", "Отключить тихий ход")
+                    : AlfaLoc.Pick("Rig for Silent Running", "开启静默潜航", "Включить тихий ход"),
                 () => ToggleSilentRunning());
 
             AddGridBtn("Btn_AesaSonar", "SONAR", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 1, 1,
-                () => AlfaLoc.Pick("Pulse Full-Color AESA Sonar", "激发全彩相控阵主动声呐"),
+                () => AlfaLoc.Pick("Pulse Full-Color AESA Sonar", "激发全彩相控阵主动声呐", "Подать импульс сонара с ФАР"),
                 () => ARDomeController?.TriggerAesaSonarPulse());
 
             AddGridBtn("Btn_HullShield", "SHIELD", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 2, 1,
                 () => ShieldActive
-                    ? AlfaLoc.Pick("Deactivate Hull Shield", "关闭船体能量护盾")
-                    : AlfaLoc.Pick("Activate Hull Shield", "激活船体能量护盾"),
+                    ? AlfaLoc.Pick("Deactivate Hull Shield", "关闭船体能量护盾", "Выключить щит корпуса")
+                    : AlfaLoc.Pick("Activate Hull Shield", "激活船体能量护盾", "Включить щит корпуса"),
                 () => ToggleShield());
 
             AddGridBtn("Btn_ExternalCameras", "EXT CAM", unifiedWingPos, wingRot, wingW, wingH, 4, 2, 3, 1,
-                () => AlfaLoc.Pick("Access 3 External Cameras", "接入 3 路舰外光学监控"),
+                () => AlfaLoc.Pick("Access 3 External Cameras", "接入 3 路舰外光学监控", "Включить внешние камеры (3)"),
                 () => ExternalCameras?.EnterCameraView(0));
 
             // USER-FIX-56 (#511) + USER-FIX-100: Raised Port Curved-Wall Panel (2x2, 0.72m x 0.56m, 32 deg downward tilt)
@@ -492,8 +497,8 @@ namespace AlfaSubMod.Core
                     bool hasMod = (_upgradeConsole != null && _upgradeConsole.HasFireSuppression) ||
                                   (DamageFireSystem != null && DamageFireSystem.FireSuppressionInstalled);
                     return hasMod
-                        ? AlfaLoc.Pick("Activate Bridge Fire Suppression", "启动全艇自动灭火系统")
-                        : AlfaLoc.Pick("Bridge Fire Suppression (Module Required)", "自动灭火系统（未安装模块）");
+                        ? AlfaLoc.Pick("Activate Bridge Fire Suppression", "启动全艇自动灭火系统", "Включить систему пожаротушения")
+                        : AlfaLoc.Pick("Bridge Fire Suppression (Module Required)", "自动灭火系统（未安装模块）", "Пожаротушение (нужен модуль)");
                 },
                 () =>
                 {
@@ -504,7 +509,7 @@ namespace AlfaSubMod.Core
                         _fireSuppressWarnUntil = Time.unscaledTime + 1.6f;
                         try
                         {
-                            ErrorMessage.AddMessage(AlfaLoc.Pick("Fire Suppression Module not installed.", "未安装独眼巨人自动灭火模块。"));
+                            ErrorMessage.AddMessage(AlfaLoc.Pick("Fire Suppression Module not installed.", "未安装自动灭火系统模块。", "Модуль пожаротушения не установлен."));
                         }
                         catch { }
                         return;
@@ -518,18 +523,18 @@ namespace AlfaSubMod.Core
 
             AddGridBtn("Btn_InteriorLights", "CABIN LIGHTS", portWallPos, portWallRot, wallW, wallH, 2, 2, 1, 0,
                 () => InteriorLightsOn
-                    ? AlfaLoc.Pick("Dim Interior Cabin Lights", "关闭舱内主照明")
-                    : AlfaLoc.Pick("Turn On Interior Cabin Lights", "开启舱内主照明"),
+                    ? AlfaLoc.Pick("Dim Interior Cabin Lights", "关闭舱内主照明", "Приглушить освещение отсеков")
+                    : AlfaLoc.Pick("Turn On Interior Cabin Lights", "开启舱内主照明", "Включить освещение отсеков"),
                 () => ToggleInteriorLights());
 
             AddGridBtn("Btn_Floodlights", "FLOODLIGHTS", portWallPos, portWallRot, wallW, wallH, 2, 2, 0, 1,
                 () => FloodlightsOn
-                    ? AlfaLoc.Pick("Turn Off Bow Floodlights", "关闭舰首探照灯")
-                    : AlfaLoc.Pick("Turn On Bow Floodlights", "开启舰首探照灯"),
+                    ? AlfaLoc.Pick("Turn Off Bow Floodlights", "关闭舰首探照灯", "Выключить носовые прожекторы")
+                    : AlfaLoc.Pick("Turn On Bow Floodlights", "开启舰首探照灯", "Включить носовые прожекторы"),
                 () => ToggleFloodlights());
 
             AddGridBtn("Btn_SubmarineHorn", "SUB HORN", portWallPos, portWallRot, wallW, wallH, 2, 2, 1, 1,
-                () => AlfaLoc.Pick("Sound Submarine Horn", "鸣响深海汽笛"),
+                () => AlfaLoc.Pick("Sound Submarine Horn", "鸣响深海汽笛", "Подать звуковой сигнал"),
                 () => SoundHorn());
         }
 
@@ -545,7 +550,9 @@ namespace AlfaSubMod.Core
             out Vector3 outSubLocalPos,
             out Vector3 outBoxSize)
         {
-            const float canvasW = 920f;
+            // NEXT-43: Scale canvas pixel width proportionally for 4-column pedestal (1822px vs 920px at 0.7513 mm/px)
+            // so pad, gap, header bar, and single-tile physical size (0.3283m x 0.2247m) match the 2x2 wall screen 1:1!
+            float canvasW = cols >= 4 ? 1822f : 920f;
             float canvasH = Mathf.Round(canvasW * (heightMeters / Mathf.Max(0.05f, widthMeters)));
             float scaleX = (widthMeters * 0.96f) / canvasW;
             float scaleY = (heightMeters * 0.96f) / canvasH;
@@ -604,6 +611,14 @@ namespace AlfaSubMod.Core
                 Destroy(_deepOceanNeutralCube);
                 _deepOceanNeutralCube = null;
             }
+            for (int i = 0; i < _ownedRuntimeMaterials.Count; i++)
+            {
+                if (_ownedRuntimeMaterials[i] != null)
+                {
+                    Destroy(_ownedRuntimeMaterials[i]);
+                }
+            }
+            _ownedRuntimeMaterials.Clear();
             ActiveSubmarines.Remove(this);
         }
 
@@ -656,6 +671,8 @@ namespace AlfaSubMod.Core
         public void DiscoverLightingAndRig()
         {
             if (Rig == null) Rig = GetComponent<AlfaSubRig>();
+            TrimProtrudingBridgeArDomeRim();
+
             FloodlightSources.RemoveAll(l => l == null);
             InteriorLightSources.RemoveAll(l => l == null);
             SilentRunningEmissiveRenderers.RemoveAll(r => r == null);
@@ -676,10 +693,15 @@ namespace AlfaSubMod.Core
                         if (l != null && !InteriorLightSources.Contains(l))
                         {
                             InteriorLightSources.Add(l);
-                            if (!_originalLightColors.ContainsKey(l)) _originalLightColors[l] = l.color;
                             if (!_originalLightIntensities.ContainsKey(l)) _originalLightIntensities[l] = l.intensity;
                         }
                     }
+                }
+                if (Rig.PrawnBayCausticLight != null)
+                {
+                    // NEXT-17: Harmonize Prawn spherical bay ambient wash to soft warm ivory-amber so stern cabin is cozy warm too
+                    Rig.PrawnBayCausticLight.color = new Color(1.00f, 0.89f, 0.74f);
+                    Rig.PrawnBayCausticLight.intensity = Mathf.Min(Rig.PrawnBayCausticLight.intensity, 0.82f);
                 }
                 if (Rig.EmissiveCoveRenderers != null)
                 {
@@ -692,8 +714,14 @@ namespace AlfaSubMod.Core
             foreach (Light l in allLights)
             {
                 if (l == null) continue;
+                if (Rig != null && (l == Rig.ReactorCherenkovLight || l == Rig.PrawnBayCausticLight)) continue;
                 string n = l.gameObject.name.ToLowerInvariant();
-                if (n.Contains("camspot") || n.Contains("firelight") || n.Contains("breach")) continue;
+                // NEXT-17: Strictly exclude localized Reactor Cherenkov cobalt core light, emergency strobes, camera & fire lights
+                if (n.Contains("camspot") || n.Contains("firelight") || n.Contains("breach") ||
+                    n.Contains("cherenkov") || n.Contains("caustic") || n.Contains("strobe") || n.Contains("floodalarm"))
+                {
+                    continue;
+                }
 
                 if (n.Contains("flood") || (l.type == LightType.Spot && l.transform.localPosition.z > 20f))
                 {
@@ -705,7 +733,6 @@ namespace AlfaSubMod.Core
                     if (!InteriorLightSources.Contains(l))
                     {
                         InteriorLightSources.Add(l);
-                        if (!_originalLightColors.ContainsKey(l)) _originalLightColors[l] = l.color;
                         if (!_originalLightIntensities.ContainsKey(l)) _originalLightIntensities[l] = l.intensity;
                     }
                 }
@@ -771,11 +798,27 @@ namespace AlfaSubMod.Core
             // [B1-10] Bind & construct the smooth-elevating Conning Sail Optronic Periscope Mast
             SetupConningPeriscopeMast();
 
-            // Ensure crisp Alterra interior deck lights exist so Silent Running crimson mode is dramatic
+            // Ensure warm Alterra interior deck lights exist so normal mode is cozy warm-gold & Silent Running crimson mode is dramatic
             if (InteriorLightSources.Count < 4)
             {
                 CreateDefaultInteriorLights();
             }
+
+            // NEXT-17: Unify all normal shipboard cabin runtime Light components to soft refined warm-white / warm-amber (~3350K-3500K),
+            // harmonized 1:1 with MAT_Emissive_Interior_Cove while preserving Silent Running crimson & Reactor Cherenkov blue!
+            for (int i = 0; i < InteriorLightSources.Count; i++)
+            {
+                Light il = InteriorLightSources[i];
+                if (il == null) continue;
+                Color warmCabinCol = ResolveWarmCabinLightColor(il);
+                il.color = warmCabinCol;
+                _originalLightColors[il] = warmCabinCol;
+                if (!_originalLightIntensities.ContainsKey(il))
+                {
+                    _originalLightIntensities[il] = il.intensity;
+                }
+            }
+            Rig?.CacheBaseInteriorLighting();
 
             // GI1-28 (#493): Rebind both Conning Tower nav lights BEFORE scanning SilentRunningBeaconRenderers so
             // true Port (-X_u, left) ALWAYS glows bright nautical RED (#FF2A2A) and true Starboard (+X_u, right)
@@ -895,6 +938,7 @@ namespace AlfaSubMod.Core
                 if (navMat.HasProperty("_EmissionColor")) navMat.SetColor("_EmissionColor", glowCol * 2.4f);
                 navMat.EnableKeyword("MARMO_EMISSION");
                 navMat.EnableKeyword("_EMISSION");
+                _ownedRuntimeMaterials.Add(navMat);
                 r.sharedMaterial = navMat;
             }
         }
@@ -929,26 +973,96 @@ namespace AlfaSubMod.Core
             }
         }
 
+        /// <summary>
+        /// NEXT-39: Ensures AR_Dome_Screen's aft rim never pokes past the dark titanium transition collar
+        /// (Z_u = 21.58..21.96 / Blender X = 8.04..8.42) onto the Port/Starboard Bridge wall edge (eliminates the Z=21.25 strip!).
+        /// </summary>
+        private void TrimProtrudingBridgeArDomeRim()
+        {
+            try
+            {
+                Transform domeTf = (Rig != null && Rig.ARDomeRenderer != null)
+                    ? Rig.ARDomeRenderer.transform
+                    : (Rig != null ? Rig.FindNode("AR_Dome_Screen") : transform.Find("AlfaSubModelRoot/AR_Dome_Screen"));
+                if (domeTf == null) return;
+
+                MeshFilter mf = domeTf.GetComponent<MeshFilter>();
+                Mesh mesh = mf != null ? mf.sharedMesh : null;
+                if (mesh == null || !mesh.isReadable) return;
+
+                Vector3[] verts = mesh.vertices;
+                if (verts == null || verts.Length == 0) return;
+
+                Matrix4x4 toSub = transform.worldToLocalMatrix * domeTf.localToWorldMatrix;
+                Matrix4x4 fromSub = toSub.inverse;
+                bool modified = false;
+
+                for (int i = 0; i < verts.Length; i++)
+                {
+                    Vector3 subPt = toSub.MultiplyPoint3x4(verts[i]);
+                    if (subPt.z < 21.68f)
+                    {
+                        subPt.z = 21.68f;
+                        verts[i] = fromSub.MultiplyPoint3x4(subPt);
+                        modified = true;
+                    }
+                }
+
+                if (modified)
+                {
+                    mesh.vertices = verts;
+                    mesh.RecalculateBounds();
+                }
+            }
+            catch { }
+        }
+
+        private Color ResolveWarmCabinLightColor(Light light)
+        {
+            if (light == null) return new Color(1.00f, 0.89f, 0.74f);
+            string ln = light.gameObject.name.ToLowerInvariant();
+            if (ln.Contains("keel4680"))
+            {
+                // Soft warm amber-gold accent matching 4680 gold collars without casting green spill into the warehouse
+                return new Color(1.00f, 0.85f, 0.62f);
+            }
+            Vector3 subPos = transform.InverseTransformPoint(light.transform.position);
+            if (subPos.z > 16.5f)
+            {
+                // Bridge Upper & Lower: soft warm ivory (~3500K)
+                return new Color(1.00f, 0.91f, 0.78f);
+            }
+            if (subPos.y < -0.15f)
+            {
+                // Lower Torpedo Bay & KUKA Smart Warehouse: warm golden-white (~3350K)
+                return new Color(1.00f, 0.88f, 0.72f);
+            }
+            // Scanner Room, 20m Living Hall, Reactor Bay, Airlock Vestibule & Prawn Bay: cozy Alterra warm white (~3400K)
+            return new Color(1.00f, 0.89f, 0.74f);
+        }
+
         private void CreateDefaultInteriorLights()
         {
             GameObject lightGroup = new GameObject("Alfa_Interior_LightingRig");
             lightGroup.transform.SetParent(transform, false);
 
-            // (name, localPos, color, intensity, range)
+            // NEXT-17: Unified cozy ~3350K-3500K Alterra warm-white / warm-amber cabin lighting across all compartments
+            Color warmBridge = new Color(1.00f, 0.91f, 0.78f);
+            Color warmCabin = new Color(1.00f, 0.89f, 0.74f);
+            Color warmLower = new Color(1.00f, 0.88f, 0.72f);
+
             var specs = new (string name, Vector3 pos, Color col, float intensity, float range)[]
             {
-                ("Light_Bridge_Upper", new Vector3(0f, 2.0f, 21.5f), new Color(0.75f, 0.92f, 1.0f), 1.35f, 11f),
-                ("Light_Bridge_Lower", new Vector3(0f, -0.8f, 21.5f), new Color(0.70f, 0.90f, 1.0f), 1.15f, 10f),
-                ("Light_Torpedo_Bay", new Vector3(0f, -0.5f, 13.0f), new Color(0.88f, 0.94f, 1.0f), 1.2f, 12f),
-                ("Light_UpperHall_Fwd", new Vector3(0f, 2.2f, 3.0f), new Color(0.94f, 0.97f, 1.0f), 1.45f, 14f),
-                ("Light_UpperHall_Aft", new Vector3(0f, 2.2f, -7.0f), new Color(0.94f, 0.97f, 1.0f), 1.45f, 14f),
-                ("Light_Warehouse_Fwd", new Vector3(0f, -0.5f, 3.0f), new Color(0.90f, 0.96f, 1.0f), 1.35f, 14f),
-                ("Light_Warehouse_Aft", new Vector3(0f, -0.5f, -7.0f), new Color(0.90f, 0.96f, 1.0f), 1.35f, 14f),
-                // GI4-07: Crisp 5000K engineering white on Reactor Bay (replaces washed-out baby-blue cast!)
-                ("Light_Reactor_Bay", new Vector3(0f, 1.45f, -15.6f), new Color(0.90f, 0.95f, 1.0f), 1.15f, 13f),
-                // GI4-02: Dedicated 4800K overhead spotlight inside the Reactor<->Prawn spacecraft airlock vestibule (Shots 61/62!)
-                ("Light_Airlock_Vestibule", new Vector3(0f, 1.55f, -19.65f), new Color(0.95f, 0.96f, 1.0f), 1.25f, 6.8f),
-                ("Light_Prawn_Bay", new Vector3(0f, 1.4f, -23.0f), new Color(0.86f, 0.95f, 1.0f), 1.35f, 12f)
+                ("Light_Bridge_Upper", new Vector3(0f, 2.0f, 21.5f), warmBridge, 1.25f, 11f),
+                ("Light_Bridge_Lower", new Vector3(0f, -0.8f, 21.5f), warmBridge, 1.08f, 10f),
+                ("Light_Torpedo_Bay", new Vector3(0f, -0.5f, 13.0f), warmLower, 1.15f, 12f),
+                ("Light_UpperHall_Fwd", new Vector3(0f, 2.2f, 3.0f), warmCabin, 1.35f, 14f),
+                ("Light_UpperHall_Aft", new Vector3(0f, 2.2f, -7.0f), warmCabin, 1.35f, 14f),
+                ("Light_Warehouse_Fwd", new Vector3(0f, -0.5f, 3.0f), warmLower, 1.28f, 14f),
+                ("Light_Warehouse_Aft", new Vector3(0f, -0.5f, -7.0f), warmLower, 1.28f, 14f),
+                ("Light_Reactor_Bay", new Vector3(0f, 1.45f, -15.6f), warmCabin, 1.12f, 13f),
+                ("Light_Airlock_Vestibule", new Vector3(0f, 1.55f, -19.65f), warmCabin, 1.18f, 6.8f),
+                ("Light_Prawn_Bay", new Vector3(0f, 1.4f, -23.0f), warmCabin, 1.25f, 12f)
             };
 
             foreach (var s in specs)
@@ -1028,7 +1142,14 @@ namespace AlfaSubMod.Core
             UpdateConningPeriscopeMast(dt);
             UpdateFloodlightVolumetricViewFade();
             UpdateSafeImeGuard();
-            UpdateBridgeConsoleTilesVisuals();
+            string hoveredTile = Time.unscaledTime - AlfaBridgeButtonTarget.LastHoverTime < 0.12f
+                ? AlfaBridgeButtonTarget.LastHoveredTileKey : null;
+            if (Time.unscaledTime >= _nextBridgeTileRefresh || hoveredTile != _lastBridgeHoveredTile)
+            {
+                _lastBridgeHoveredTile = hoveredTile;
+                _nextBridgeTileRefresh = Time.unscaledTime + 0.05f;
+                UpdateBridgeConsoleTilesVisuals();
+            }
             _skySyncTimer += dt;
             if (_skySyncTimer >= 1.5f)
             {
@@ -1743,11 +1864,13 @@ namespace AlfaSubMod.Core
                     PlayVoiceAlert(AlfaVoiceAlert.DecoyDeployed, true);
                 }
             }
-            else if (Input.GetKeyDown(KeyCode.T))
+            else if ((Input.GetKeyDown(KeyCode.T) || (!inExtCam && Input.GetMouseButtonDown(0))) && !uiBlockingMouse && !IsAnyTextInputFocused())
             {
-                BroadcastMessage("FireNextTorpedo", SendMessageOptions.DontRequireReceiver);
+                FirePilotTorpedo();
             }
         }
+
+        internal void FirePilotTorpedo() => GetComponent<Modules.RevolverTorpedoSystem>()?.FireNext();
 
         // ==================== PUBLIC CONTROL API (Also callable by InGameTestHarness) ====================
 
@@ -1867,8 +1990,8 @@ namespace AlfaSubMod.Core
                 if (_upgradeConsole != null && !_upgradeConsole.HasShieldModule)
                 {
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
-                        "Hull Shield requires Cyclops Shield Generator Module.",
-                        "船体能量护盾需要安装独眼巨人护盾发生器模块。"));
+                        "Hull Shield requires Shield Generator Module.",
+                        "船体能量护盾需要安装能量护盾发生器模块。", "Для защиты корпуса требуется модуль генератора щита."));
                     return;
                 }
             }
@@ -2204,9 +2327,9 @@ namespace AlfaSubMod.Core
             // [B1-06] Darken cabin _interiorSkyApplier diffuse & specular intensity to 0.10f during 0% power blackout
             ApplyInteriorSkyBlackoutDimming(!powered, forceRefresh: false);
 
-            // Interior deck lighting: crisp Alterra white normally, moody deep burgundy-crimson in Silent Running,
-            // and faint emergency dim light during 0% power blackout so crew retains orientation while main lights are OFF!
-            Color emergencyBlackoutDim = new Color(0.42f, 0.12f, 0.10f);
+            // NEXT-17: Interior deck lighting — cozy ~3350K Alterra warm-white/warm-amber normally, moody deep burgundy-crimson
+            // in Silent Running, and faint warm emergency dim light during 0% power blackout!
+            Color emergencyBlackoutDim = new Color(0.45f, 0.18f, 0.10f);
             foreach (Light il in InteriorLightSources)
             {
                 if (il == null) continue;
@@ -2298,10 +2421,17 @@ namespace AlfaSubMod.Core
 
                     if (!_originalEmissiveColors.ContainsKey(m))
                     {
+                        bool isCabinFixture = mn.IndexOf("Interior_Cove", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                              mn.IndexOf("Bridge_Light", StringComparison.OrdinalIgnoreCase) >= 0;
                         Color orig = m.HasProperty("_GlowColor") ? m.GetColor("_GlowColor")
                             : m.HasProperty("_EmissionColor") ? m.GetColor("_EmissionColor")
                             : m.HasProperty("_Color") ? m.GetColor("_Color")
-                            : new Color(0.84f, 0.96f, 1.0f);
+                            : new Color(1.00f, 0.87f, 0.66f, 1f);
+                        if (isCabinFixture && orig.b >= orig.r)
+                        {
+                            // NEXT-17: Ensure cabin luminaire/cove strips always default to cozy ~3350K warm-gold
+                            orig = new Color(1.00f, 0.87f, 0.66f, 1f);
+                        }
                         _originalEmissiveColors[m] = orig;
                     }
 
@@ -2492,6 +2622,9 @@ namespace AlfaSubMod.Core
                 Debug.Log("[AlfaVanillaCyclops] Cyclops prefab not available yet; retaining clean Alterra fallback pedestals.");
             }
 
+            if (transform.Find("Alfa_OfficialVanillaCyclopsBridgePanels") == null)
+                MountOfficialCyclopsBridgePanelsFromPrefab(null);
+
             // R-14 (BaseStatus / Sign wall screens) & R-18 (Tactical desk console module accents)
             yield return MountOfficialWallScreensAndTacticalAccentsRoutine();
 
@@ -2520,6 +2653,7 @@ namespace AlfaSubMod.Core
                 {
                     name = "Alfa705_OfficialCyclops_HexShield_Mat"
                 };
+                _ownedRuntimeMaterials.Add(hexMat);
 
                 // [A1-03] True conformal 60m capsule + Conning Sail hull shield envelope:
                 // guarantees R >= 4.52m across Z in [-24.5, +24.5] (never cuts into R=4.0m cylindrical hull at Z=±22m!),
@@ -2730,27 +2864,27 @@ namespace AlfaSubMod.Core
             panelsRoot.transform.SetParent(transform, false);
 
             // Discover official Unknown Worlds Cyclops bridge panel components
-            var fireBtn = cyclopsPrefab.GetComponentInChildren<CyclopsFireSuppressionSystemButton>(true);
-            var lightingPanel = cyclopsPrefab.GetComponentInChildren<CyclopsLightingPanel>(true);
-            var engineState = cyclopsPrefab.GetComponentInChildren<CyclopsEngineChangeState>(true);
-            var motorMode = cyclopsPrefab.GetComponentInChildren<CyclopsMotorModeButton>(true);
-            var extCamsPanel = cyclopsPrefab.GetComponentInChildren<CyclopsExternalCamsPanel>(true);
-            var extCamsBtn = cyclopsPrefab.GetComponentInChildren<CyclopsExternalCamsButton>(true);
-            var sonarBtn = cyclopsPrefab.GetComponentInChildren<CyclopsSonarButton>(true);
-            var subNameScreen = cyclopsPrefab.GetComponentInChildren<CyclopsSubNameScreen>(true);
-            var holoHud = cyclopsPrefab.GetComponentInChildren<CyclopsHolographicHUD>(true);
-            var sonarDisplay = cyclopsPrefab.GetComponentInChildren<CyclopsSonarDisplay>(true);
+            var fireBtn = cyclopsPrefab?.GetComponentInChildren<CyclopsFireSuppressionSystemButton>(true);
+            var lightingPanel = cyclopsPrefab?.GetComponentInChildren<CyclopsLightingPanel>(true);
+            var engineState = cyclopsPrefab?.GetComponentInChildren<CyclopsEngineChangeState>(true);
+            var motorMode = cyclopsPrefab?.GetComponentInChildren<CyclopsMotorModeButton>(true);
+            var extCamsPanel = cyclopsPrefab?.GetComponentInChildren<CyclopsExternalCamsPanel>(true);
+            var extCamsBtn = cyclopsPrefab?.GetComponentInChildren<CyclopsExternalCamsButton>(true);
+            var sonarBtn = cyclopsPrefab?.GetComponentInChildren<CyclopsSonarButton>(true);
+            var subNameScreen = cyclopsPrefab?.GetComponentInChildren<CyclopsSubNameScreen>(true);
+            var holoHud = cyclopsPrefab?.GetComponentInChildren<CyclopsHolographicHUD>(true);
+            var sonarDisplay = cyclopsPrefab?.GetComponentInChildren<CyclopsSonarDisplay>(true);
 
             Debug.Log($"[AlfaVanillaCyclops] Discovered vanilla Cyclops bridge components: " +
-                      $"FireBtn={GetHierarchyPath(fireBtn?.transform, cyclopsPrefab.transform)}, " +
-                      $"Lighting={GetHierarchyPath(lightingPanel?.transform, cyclopsPrefab.transform)}, " +
-                      $"Engine={GetHierarchyPath(engineState?.transform, cyclopsPrefab.transform)}, " +
-                      $"MotorMode={GetHierarchyPath(motorMode?.transform, cyclopsPrefab.transform)}, " +
-                      $"ExtCamsPanel={GetHierarchyPath(extCamsPanel?.transform, cyclopsPrefab.transform)}, " +
-                      $"SonarBtn={GetHierarchyPath(sonarBtn?.transform, cyclopsPrefab.transform)}, " +
-                      $"SubName={GetHierarchyPath(subNameScreen?.transform, cyclopsPrefab.transform)}, " +
-                      $"HoloHUD={GetHierarchyPath(holoHud?.transform, cyclopsPrefab.transform)}, " +
-                      $"SonarDisplay={GetHierarchyPath(sonarDisplay?.transform, cyclopsPrefab.transform)}");
+                      $"FireBtn={GetHierarchyPath(fireBtn?.transform, cyclopsPrefab?.transform)}, " +
+                      $"Lighting={GetHierarchyPath(lightingPanel?.transform, cyclopsPrefab?.transform)}, " +
+                      $"Engine={GetHierarchyPath(engineState?.transform, cyclopsPrefab?.transform)}, " +
+                      $"MotorMode={GetHierarchyPath(motorMode?.transform, cyclopsPrefab?.transform)}, " +
+                      $"ExtCamsPanel={GetHierarchyPath(extCamsPanel?.transform, cyclopsPrefab?.transform)}, " +
+                      $"SonarBtn={GetHierarchyPath(sonarBtn?.transform, cyclopsPrefab?.transform)}, " +
+                      $"SubName={GetHierarchyPath(subNameScreen?.transform, cyclopsPrefab?.transform)}, " +
+                      $"HoloHUD={GetHierarchyPath(holoHud?.transform, cyclopsPrefab?.transform)}, " +
+                      $"SonarDisplay={GetHierarchyPath(sonarDisplay?.transform, cyclopsPrefab?.transform)}");
 
             int mounted = 0;
             _bridgeConsoleTiles.Clear();
@@ -2788,10 +2922,10 @@ namespace AlfaSubMod.Core
                 return (nameHints != null && nameHints.Length > 0) ? null : fallback;
             }
 
-            // 1. USER-FIX-54 + USER-FIX-70 (#527) + USER-FIX-100: SINGLE Unified Port Wing Control Pedestal rotated 90 deg inward facing
-            //    Bridge center (+X_u): (-2.557, 1.223, +20.950), Euler(30, -90, 0), 0.46x0.34m full-bleed 4x2 touch console!
+            // 1. NEXT-43: SINGLE Unified Port Wing Control Pedestal rotated 90 deg inward facing Bridge center (+X_u),
+            //    coaxial Z=+20.750f with Upper 2x2 Wall Screen and enlarged to 1.426m x 0.560m so all 8 tiles equal 0.3283m x 0.2247m!
             {
-                Vector3 unifiedPos = new Vector3(-2.557f, 1.223f, +20.950f);
+                Vector3 unifiedPos = new Vector3(-2.557f, 1.223f, +20.750f);
                 Quaternion unifiedRot = Quaternion.Euler(30f, -90f, 0f);
                 var tiles = new (string title, string badge, Color bgCol, Color accentCol, Sprite icon)[]
                 {
@@ -2809,7 +2943,7 @@ namespace AlfaSubMod.Core
                     panelsRoot.transform,
                     unifiedPos,
                     unifiedRot,
-                    0.46f, 0.34f,
+                    1.426f, 0.560f,
                     cols: 4, rows: 2,
                     headerTitle: "Alfa_Helm_WingHeader",
                     tiles: tiles);
@@ -2853,12 +2987,12 @@ namespace AlfaSubMod.Core
             //    at (+2.360, +1.520, +18.192) facing forward (+Z_u) into the Bridge with live SubNameInput + uGUI_ColorPicker + 4 presets!
             Component subNameAnchorComp = (subNameScreen != null && subNameScreen.GetComponentInChildren<SubNameInput>(true) != null)
                 ? (Component)subNameScreen
-                : (Component)cyclopsPrefab.GetComponentInChildren<SubNameInput>(true) ?? subNameScreen;
-            Transform subNameSrc = FindCleanCyclopsVisualRoot(subNameAnchorComp, cyclopsPrefab.transform, maxDim: 1.5f);
+                : (Component)cyclopsPrefab?.GetComponentInChildren<SubNameInput>(true) ?? subNameScreen;
+            Transform subNameSrc = FindCleanCyclopsVisualRoot(subNameAnchorComp, cyclopsPrefab?.transform, maxDim: 1.5f);
             if (subNameSrc != null)
             {
                 Quaternion stbdWallRot = Quaternion.LookRotation(Vector3.back, Vector3.up);
-                Vector3 stbdWallCenter = new Vector3(+2.360f, 1.520f, 18.192f);
+                Vector3 stbdWallCenter = new Vector3(-1.22f, 1.520f, 18.192f);
                 if (MountInteractiveCyclopsSubNameScreen(
                     "VanillaCyclops_StbdWall_SubNameScreen",
                     subNameSrc,
@@ -2934,8 +3068,11 @@ namespace AlfaSubMod.Core
             SubNameInput subNameInput = clone.GetComponentInChildren<SubNameInput>(true);
             if (subNameInput != null)
             {
-                // Prevent SubNameInput.Awake() from touching the Cyclops prefab's serialized SubName reference
+                // Prevent SubNameInput.Awake() from touching the Cyclops prefab's serialized SubName reference,
+                // and immediately replace "CyclopsNameConsole" with bilingual "Alfa_SubNameConsole" (NEXT-03)!
                 subNameInput.target = null;
+                subNameInput.hoverTextKey = "Alfa_SubNameConsole";
+                subNameInput.acceptedMouseButtonsForActivation = new[] { true, false, false };
             }
 
             if (screenContentRoot != null)
@@ -2975,13 +3112,29 @@ namespace AlfaSubMod.Core
                 cg.blocksRaycasts = true;
             }
 
+            static void ConfigureWorldUiRaycaster(GameObject canvasObj)
+            {
+                if (canvasObj == null) return;
+                uGUI_GraphicRaycaster rc = canvasObj.GetComponent<uGUI_GraphicRaycaster>()
+                                           ?? canvasObj.AddComponent<uGUI_GraphicRaycaster>();
+                rc.guiCameraSpace = false;
+                rc.interactionDistance = 5.0f;
+                rc.blockingObjects = GraphicRaycaster.BlockingObjects.None;
+            }
+
             if (primaryCanvas != null)
             {
-                uGUI_GraphicRaycaster raycaster = primaryCanvas.GetComponent<uGUI_GraphicRaycaster>()
-                                                  ?? primaryCanvas.gameObject.AddComponent<uGUI_GraphicRaycaster>();
-                raycaster.guiCameraSpace = false;
-                raycaster.interactionDistance = 4.5f;
-                raycaster.blockingObjects = GraphicRaycaster.BlockingObjects.None;
+                ConfigureWorldUiRaycaster(primaryCanvas.gameObject);
+            }
+
+            // NEXT-03: uGUI_InputGroup.Raycast calls this.GetComponentInChildren<BaseRaycaster>()!
+            // Ensure SubNameInput ALWAYS has an active uGUI_GraphicRaycaster in its own subtree even when primaryCanvas is an ancestor!
+            if (subNameInput != null && subNameInput.GetComponentInChildren<BaseRaycaster>(true) == null)
+            {
+                Canvas subCv = subNameInput.GetComponent<Canvas>() ?? subNameInput.gameObject.AddComponent<Canvas>();
+                subCv.renderMode = RenderMode.WorldSpace;
+                subCv.enabled = true;
+                ConfigureWorldUiRaycaster(subNameInput.gameObject);
             }
 
             clone.transform.localPosition = Vector3.zero;
@@ -2990,6 +3143,17 @@ namespace AlfaSubMod.Core
 
             // Activate clone so uGUI_ColorPicker.Awake() generates textureSpectrum & textureGrayscale!
             clone.SetActive(true);
+
+            if (subNameInput != null)
+            {
+                // NEXT-03: SubNameInput.Awake() hardcodes terminationSqrDistance = 9.0f (3.0m), causing instant Frame-1 Deselect()
+                // when clicked from 2.7..4.5m! Override to 36.0f (6.0m radius > 5.0m raycaster range) so it stays cleanly open!
+                subNameInput.hoverTextKey = "Alfa_SubNameConsole";
+                subNameInput.terminationSqrDistance = 36f;
+                subNameInput.acceptedMouseButtonsForActivation = new[] { true, false, false };
+                if (subNameInput.uiActive != null) subNameInput.uiActive.SetActive(true);
+                if (subNameInput.uiInactive != null) subNameInput.uiInactive.SetActive(false);
+            }
 
             uGUI_ColorPicker picker = clone.GetComponentInChildren<uGUI_ColorPicker>(true);
             if (picker != null)
@@ -3008,10 +3172,33 @@ namespace AlfaSubMod.Core
                 }
             }
 
+            // NEXT-03: Apply crisp Aller SDF font & scrub any residual "Cyclops" / "独眼巨人" strings anywhere inside the cloned screen!
+            string alfaTitle = AlfaLoc.Pick("Alfa-Class Customization", "阿尔法级自定义", "Настройка подлодки «Альфа»");
             TMP_Text[] tmps = clone.GetComponentsInChildren<TMP_Text>(true);
             for (int i = 0; i < tmps.Length; i++)
             {
-                AlfaVanillaUiTheme.ApplyTmpFont(tmps[i]);
+                TMP_Text t = tmps[i];
+                if (t == null) continue;
+                AlfaVanillaUiTheme.ApplyTmpFont(t);
+                if (!string.IsNullOrEmpty(t.text) &&
+                    (t.text.IndexOf("Cyclops", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     t.text.IndexOf("Циклоп", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                     t.text.IndexOf("独眼巨人", StringComparison.Ordinal) >= 0))
+                {
+                    t.text = alfaTitle;
+                }
+            }
+            Text[] legacyTexts = clone.GetComponentsInChildren<Text>(true);
+            for (int i = 0; i < legacyTexts.Length; i++)
+            {
+                Text lt = legacyTexts[i];
+                if (lt == null || string.IsNullOrEmpty(lt.text)) continue;
+                if (lt.text.IndexOf("Cyclops", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    lt.text.IndexOf("Циклоп", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    lt.text.IndexOf("独眼巨人", StringComparison.Ordinal) >= 0)
+                {
+                    lt.text = alfaTitle;
+                }
             }
 
             if (CustomizationSystem == null)
@@ -3025,9 +3212,13 @@ namespace AlfaSubMod.Core
                 CustomizationSystem.BindInteractiveSubNameScreen(subNameInput, adapter);
             }
 
+            // NEXT-03: Wire the panel's native "完成" / "Done" button (excluding the 4 color-channel tab buttons!)
+            // so clicking "完成" / "Done" cleanly exits & unlocks movement just like Esc / Right-Click!
+            WireSubNameScreenDoneButtons(clone, subNameInput);
+
             if (primaryCanvas != null)
             {
-                AddInteractivePresetBezelButtons(primaryCanvas);
+                AddInteractivePresetBezelButtons(primaryCanvas, subNameInput);
             }
 
             if (!TryComputeVisualAndUiBounds(clone, mountAnchor.transform, out Vector3 min1, out Vector3 max1))
@@ -3083,6 +3274,8 @@ namespace AlfaSubMod.Core
                     if (mb == null) continue;
 
                     if (mb is CyclopsSubNameScreen ||
+                        mb is GenericHandTarget ||
+                        mb is HandTarget ||
                         mb is SubName ||
                         mb is SubRoot ||
                         mb is LiveMixin ||
@@ -3129,11 +3322,73 @@ namespace AlfaSubMod.Core
             }
         }
 
-        private void AddInteractivePresetBezelButtons(Canvas primaryCanvas)
+        private void WireSubNameScreenDoneButtons(GameObject clone, SubNameInput subNameInput)
+        {
+            if (clone == null) return;
+            Button[] buttons = clone.GetComponentsInChildren<Button>(true);
+            for (int i = 0; i < buttons.Length; i++)
+            {
+                Button b = buttons[i];
+                if (b == null) continue;
+
+                // Preserve the 4 color-channel tab buttons (wired to SubNameInput.SetSelected)
+                bool isColorChannelTab = false;
+                if (subNameInput != null && subNameInput.colorData != null)
+                {
+                    for (int c = 0; c < subNameInput.colorData.Length; c++)
+                    {
+                        Graphic cdImg = subNameInput.colorData[c].image;
+                        if (cdImg != null && (cdImg.transform == b.transform || cdImg.transform.IsChildOf(b.transform)))
+                        {
+                            isColorChannelTab = true;
+                            break;
+                        }
+                    }
+                }
+                int persistentCount = b.onClick.GetPersistentEventCount();
+                bool hasNullTarget = false;
+                for (int p = 0; p < persistentCount; p++)
+                {
+                    string mName = b.onClick.GetPersistentMethodName(p) ?? string.Empty;
+                    if (mName.IndexOf("SetSelected", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        isColorChannelTab = true;
+                    }
+                    if (b.onClick.GetPersistentTarget(p) == null)
+                    {
+                        hasNullTarget = true;
+                    }
+                }
+                if (isColorChannelTab) continue;
+
+                string bn = b.gameObject.name.ToLowerInvariant();
+                TMP_Text bt = b.GetComponentInChildren<TMP_Text>(true);
+                string lbl = bt != null && bt.text != null ? bt.text : string.Empty;
+                bool looksLikeDoneBtn = hasNullTarget ||
+                                        bn.Contains("done") || bn.Contains("submit") || bn.Contains("apply") ||
+                                        bn.Contains("close") || bn.Contains("finish") || bn.Contains("button") ||
+                                        lbl.IndexOf("Done", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        lbl.IndexOf("Готово", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                        lbl.IndexOf("完成", StringComparison.Ordinal) >= 0;
+                if (looksLikeDoneBtn)
+                {
+                    b.onClick.AddListener(() =>
+                    {
+                        AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                        CustomizationSystem?.CloseCustomizationUI();
+                    });
+                }
+            }
+        }
+
+        private void AddInteractivePresetBezelButtons(Canvas primaryCanvas, SubNameInput subNameInput)
         {
             if (primaryCanvas == null) return;
 
-            Matrix4x4 worldToCanvas = primaryCanvas.transform.worldToLocalMatrix;
+            // NEXT-03: Parent preset row under subNameInput.transform when available so GetComponentInParent<uGUI_InputGroup>()
+            // resolves to subNameInput and clicking any preset button NEVER deselects the active customization session!
+            Transform rowParent = subNameInput != null ? subNameInput.transform : primaryCanvas.transform;
+            Matrix4x4 worldToParent = rowParent.worldToLocalMatrix;
             Vector3 cMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
             Vector3 cMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
             bool found = false;
@@ -3149,14 +3404,14 @@ namespace AlfaSubMod.Core
                 grt.GetWorldCorners(corners);
                 for (int c = 0; c < 4; c++)
                 {
-                    EncapsulateBoundsPoint(worldToCanvas.MultiplyPoint3x4(corners[c]), ref cMin, ref cMax);
+                    EncapsulateBoundsPoint(worldToParent.MultiplyPoint3x4(corners[c]), ref cMin, ref cMax);
                     found = true;
                 }
             }
 
             if (!found)
             {
-                RectTransform crt = primaryCanvas.GetComponent<RectTransform>();
+                RectTransform crt = rowParent.GetComponent<RectTransform>() ?? primaryCanvas.GetComponent<RectTransform>();
                 if (crt != null && crt.rect.width > 0.001f && crt.rect.height > 0.001f)
                 {
                     cMin = new Vector3(crt.rect.xMin, crt.rect.yMin, 0f);
@@ -3179,7 +3434,7 @@ namespace AlfaSubMod.Core
             float gapY = contentH * 0.04f;
 
             GameObject rowGo = new GameObject("Alfa_PresetBezelRow");
-            rowGo.transform.SetParent(primaryCanvas.transform, false);
+            rowGo.transform.SetParent(rowParent, false);
             RectTransform rowRt = rowGo.AddComponent<RectTransform>();
             rowRt.anchorMin = new Vector2(0.5f, 0.5f);
             rowRt.anchorMax = new Vector2(0.5f, 0.5f);
@@ -3283,19 +3538,20 @@ namespace AlfaSubMod.Core
 
             CreatePanelDarkBacking(mountName + "_Backing", mountAnchor.transform, Vector3.zero, Quaternion.identity, widthMeters, heightMeters, 0.018f);
 
-            const float canvasW = 920f;
+            // NEXT-43: Scale canvas pixel width proportionally for 4-column pedestal (1822px vs 920px at 0.7513 mm/px)
+            // so pad, gap, header bar, typography, and single-tile size (0.3283m x 0.2247m) match the 2x2 wall screen 1:1!
+            float canvasW = cols >= 4 ? 1822f : 920f;
             float canvasH = Mathf.Round(canvasW * (heightMeters / Mathf.Max(0.05f, widthMeters)));
 
-            GameObject canvasGo = new GameObject(mountName + "_FullBleedCanvas");
+            GameObject canvasGo = new GameObject(mountName + "_FullBleedCanvas", typeof(RectTransform), typeof(Canvas));
+            Canvas canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.overrideSorting = true;
+            canvas.sortingOrder = 10;
             canvasGo.transform.SetParent(mountAnchor.transform, false);
-            // Proud +14mm along -Z (facing viewer!) so zero z-fighting with dark glass plate
-            canvasGo.transform.localPosition = new Vector3(0f, 0f, -0.014f);
+            canvasGo.transform.localPosition = new Vector3(0f, 0f, -0.018f);
             canvasGo.transform.localRotation = Quaternion.identity;
             canvasGo.transform.localScale = new Vector3((widthMeters * 0.96f) / canvasW, (heightMeters * 0.96f) / canvasH, 0.001f);
-
-            Canvas canvas = canvasGo.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.WorldSpace;
-            canvas.sortingOrder = 10;
 
             RectTransform rootRt = canvasGo.GetComponent<RectTransform>();
             rootRt.sizeDelta = new Vector2(canvasW, canvasH);
@@ -3342,7 +3598,7 @@ namespace AlfaSubMod.Core
                 hdr.transform,
                 "HeaderText",
                 AlfaLoc.Get(headerTitle),
-                cols >= 4 ? 22f : 26f,
+                26f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Center,
                 FontStyles.Bold,
@@ -3457,12 +3713,12 @@ namespace AlfaSubMod.Core
                     iconImg.color = new Color(spec.accentCol.r, spec.accentCol.g, spec.accentCol.b, 0.85f);
                 }
 
-                // Bold primary button title (Subnautica Aller SDF TextMeshProUGUI)
+                // Bold primary button title (Subnautica Aller SDF TextMeshProUGUI — 1:1 matched across 2x2 & enlarged 4x2!)
                 TextMeshProUGUI lbl = AlfaVanillaUiTheme.CreateTmpText(
                     card.transform,
                     "Title",
                     spec.title,
-                    cols >= 4 ? 28f : 38f,
+                    38f,
                     AlfaVanillaUiTheme.TextBright,
                     TextAlignmentOptions.Center,
                     FontStyles.Bold,
@@ -3472,12 +3728,12 @@ namespace AlfaSubMod.Core
                 lbl.rectTransform.offsetMin = Vector2.zero;
                 lbl.rectTransform.offsetMax = Vector2.zero;
 
-                // Crisp status badge subtitle (Subnautica Aller SDF TextMeshProUGUI)
+                // Crisp status badge subtitle (Subnautica Aller SDF TextMeshProUGUI — 1:1 matched across 2x2 & enlarged 4x2!)
                 TextMeshProUGUI sub = AlfaVanillaUiTheme.CreateTmpText(
                     card.transform,
                     "Badge",
                     spec.badge,
-                    cols >= 4 ? 19f : 25f,
+                    25f,
                     spec.accentCol,
                     TextAlignmentOptions.Center,
                     FontStyles.Bold,
@@ -3504,6 +3760,9 @@ namespace AlfaSubMod.Core
 
             Debug.Log($"[AlfaVanillaCyclops] USER-FIX-110 built rounded TMP {cols}x{rows} console '{mountName}' ({widthMeters:F2}x{heightMeters:F2}m, {tiles.Length} tiles).");
         }
+
+        private float _nextBridgeTileRefresh;
+        private string _lastBridgeHoveredTile;
 
         private void UpdateBridgeConsoleTilesVisuals()
         {
@@ -3576,94 +3835,94 @@ namespace AlfaSubMod.Core
                 switch (t.Key)
                 {
                     case "ENGINE":
-                        titleStr = AlfaLoc.Pick("ENGINE", "主引擎");
+                        titleStr = AlfaLoc.Pick("ENGINE", "主引擎", "ДВИГАТЕЛЬ");
                         isActive = powered && EngineRunning;
                         badge = !powered
-                            ? AlfaLoc.Pick("0% PWR", "断电")
-                            : (isActive ? AlfaLoc.Pick("ONLINE", "在线") : AlfaLoc.Pick("OFFLINE", "停机"));
+                            ? AlfaLoc.Pick("0% PWR", "断电", "НЕТ ПИТ.")
+                            : (isActive ? AlfaLoc.Pick("ONLINE", "在线", "В СЕТИ") : AlfaLoc.Pick("OFFLINE", "停机", "ОТКЛ."));
                         break;
                     case "SLOW":
-                        titleStr = AlfaLoc.Pick("SLOW", "慢速");
+                        titleStr = AlfaLoc.Pick("SLOW", "慢速", "МАЛЫЙ");
                         isActive = powered && EngineRunning && SpeedMode == AlfaSpeedMode.AheadSlow;
-                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "当前") : "1 / 3");
+                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "当前", "АКТИВНО") : "1 / 3");
                         break;
                     case "STD":
-                        titleStr = AlfaLoc.Pick("STD", "标准");
+                        titleStr = AlfaLoc.Pick("STD", "标准", "СРЕДНИЙ");
                         isActive = powered && EngineRunning && SpeedMode == AlfaSpeedMode.AheadStandard;
-                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "当前") : "2 / 3");
+                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "当前", "АКТИВНО") : "2 / 3");
                         break;
                     case "FLANK":
-                        titleStr = AlfaLoc.Pick("FLANK", "全速");
+                        titleStr = AlfaLoc.Pick("FLANK", "全速", "ПОЛНЫЙ");
                         isActive = powered && EngineRunning && SpeedMode == AlfaSpeedMode.AheadFlank;
-                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "过载") : AlfaLoc.Pick("MAX", "极速"));
+                        badge = !powered ? "--" : (isActive ? AlfaLoc.Pick("ACTIVE", "过载", "АКТИВНО") : AlfaLoc.Pick("MAX", "极速", "МАКС."));
                         break;
                     case "SILENT":
-                        titleStr = AlfaLoc.Pick("SILENT", "静默");
+                        titleStr = AlfaLoc.Pick("SILENT", "静默", "ТИХИЙ ХОД");
                         isActive = powered && SilentRunning;
-                        badge = isActive ? AlfaLoc.Pick("ACTIVE", "开启") : AlfaLoc.Pick("OFF", "关闭");
+                        badge = isActive ? AlfaLoc.Pick("ACTIVE", "开启", "АКТИВНО") : AlfaLoc.Pick("OFF", "关闭", "ВЫКЛ.");
                         break;
                     case "SONAR":
-                        titleStr = AlfaLoc.Pick("SONAR", "声呐");
+                        titleStr = AlfaLoc.Pick("SONAR", "声呐", "СОНАР");
                         isActive = powered && ARDomeController != null && ARDomeController.IsSonarPulseActive;
                         badge = !powered
-                            ? AlfaLoc.Pick("OFFLINE", "离线")
-                            : (isActive ? AlfaLoc.Pick("PINGING", "扫描中") : AlfaLoc.Pick("READY", "就绪"));
+                            ? AlfaLoc.Pick("OFFLINE", "离线", "ОТКЛ.")
+                            : (isActive ? AlfaLoc.Pick("PINGING", "扫描中", "ПОИСК") : AlfaLoc.Pick("READY", "就绪", "ГОТОВО"));
                         break;
                     case "SHIELD":
-                        titleStr = AlfaLoc.Pick("SHIELD", "护盾");
+                        titleStr = AlfaLoc.Pick("SHIELD", "护盾", "ЩИТ");
                         isActive = powered && ShieldActive;
-                        badge = isActive ? AlfaLoc.Pick("ON", "开启") : AlfaLoc.Pick("OFF", "关闭");
+                        badge = isActive ? AlfaLoc.Pick("ON", "开启", "ВКЛ.") : AlfaLoc.Pick("OFF", "关闭", "ВЫКЛ.");
                         break;
                     case "EXT CAM":
-                        titleStr = AlfaLoc.Pick("EXT CAM", "外摄");
+                        titleStr = AlfaLoc.Pick("EXT CAM", "外摄", "КАМЕРЫ");
                         isActive = powered && ExternalCameras != null && ExternalCameras.IsViewingCamera;
                         if (!powered)
                         {
-                            badge = AlfaLoc.Pick("OFFLINE", "离线");
+                            badge = AlfaLoc.Pick("OFFLINE", "离线", "ОТКЛ.");
                         }
                         else if (isActive)
                         {
                             int camNum = Mathf.Clamp(ExternalCameras.ActiveCameraIndex + 1, 1, 3);
-                            badge = AlfaLoc.Pick($"CAM {camNum}", $"机位 {camNum}");
+                            badge = AlfaLoc.Pick($"CAM {camNum}", $"机位 {camNum}", $"КАМ {camNum}");
                         }
                         else
                         {
-                            badge = AlfaLoc.Pick("READY", "就绪");
+                            badge = AlfaLoc.Pick("READY", "就绪", "ГОТОВО");
                         }
                         break;
                     case "FIRE SUPPRESS":
-                        titleStr = AlfaLoc.Pick("FIRE SUPPRESS", "自动灭火");
+                        titleStr = AlfaLoc.Pick("FIRE SUPPRESS", "自动灭火", "ПОЖАРОТУШЕНИЕ");
                         if (fireWarnFlash)
                         {
                             float blink = 0.5f + 0.5f * Mathf.Sin(Time.unscaledTime * 22f);
                             useAmberWarn = blink > 0.35f;
                             isActive = false;
-                            badge = AlfaLoc.Pick("NO MOD", "缺模块");
+                            badge = AlfaLoc.Pick("NO MOD", "缺模块", "НЕТ МОД.");
                         }
                         else
                         {
                             isActive = powered && fireSuppressRunning;
                             badge = isActive
-                                ? AlfaLoc.Pick("ACTIVE", "喷淋中")
-                                : (hasFireMod ? AlfaLoc.Pick("READY", "就绪") : AlfaLoc.Pick("NO MOD", "缺模块"));
+                                ? AlfaLoc.Pick("ACTIVE", "喷淋中", "АКТИВНО")
+                                : (hasFireMod ? AlfaLoc.Pick("READY", "就绪", "ГОТОВО") : AlfaLoc.Pick("NO MOD", "缺模块", "НЕТ МОД."));
                         }
                         break;
                     case "CABIN LIGHTS":
-                        titleStr = AlfaLoc.Pick("CABIN LIGHTS", "舱内照明");
+                        titleStr = AlfaLoc.Pick("CABIN LIGHTS", "舱内照明", "СВЕТ В ОТСЕКАХ");
                         isActive = powered && InteriorLightsOn;
                         badge = !powered
-                            ? AlfaLoc.Pick("EMERG", "应急光")
-                            : (isActive ? AlfaLoc.Pick("ON", "开启") : AlfaLoc.Pick("OFF", "关闭"));
+                            ? AlfaLoc.Pick("EMERG", "应急光", "АВАР.")
+                            : (isActive ? AlfaLoc.Pick("ON", "开启", "ВКЛ.") : AlfaLoc.Pick("OFF", "关闭", "ВЫКЛ."));
                         break;
                     case "FLOODLIGHTS":
-                        titleStr = AlfaLoc.Pick("FLOODLIGHTS", "探照灯");
+                        titleStr = AlfaLoc.Pick("FLOODLIGHTS", "探照灯", "ПРОЖЕКТОРЫ");
                         isActive = powered && FloodlightsOn && !SilentRunning;
-                        badge = isActive ? AlfaLoc.Pick("ON", "开启") : AlfaLoc.Pick("OFF", "关闭");
+                        badge = isActive ? AlfaLoc.Pick("ON", "开启", "ВКЛ.") : AlfaLoc.Pick("OFF", "关闭", "ВЫКЛ.");
                         break;
                     case "SUB HORN":
-                        titleStr = AlfaLoc.Pick("SUB HORN", "深海汽笛");
+                        titleStr = AlfaLoc.Pick("SUB HORN", "深海汽笛", "ГУДОК");
                         isActive = Time.unscaledTime - _lastHornTime < 1.35f;
-                        badge = isActive ? AlfaLoc.Pick("SOUNDING", "鸣笛中") : AlfaLoc.Pick("READY", "就绪");
+                        badge = isActive ? AlfaLoc.Pick("SOUNDING", "鸣笛中", "СИГНАЛ") : AlfaLoc.Pick("READY", "就绪", "ГОТОВО");
                         break;
                 }
 
@@ -4427,12 +4686,16 @@ namespace AlfaSubMod.Core
             Renderer r = plate.GetComponent<Renderer>();
             if (r != null)
             {
-                // GI4-09: Sleek backlit Cyclops deep-navy glass (#0D1E2E) instead of pitch-black dead-zone!
-                Material glassBack = CreateSafeMeshMaterial(
-                    "Alfa_VanillaPanelBacking_Mat", new Color(0.055f, 0.125f, 0.195f, 1f), false, 0.24f);
-                if (glassBack.HasProperty("_SpecInt")) glassBack.SetFloat("_SpecInt", 0.42f);
-                if (glassBack.HasProperty("_Shininess")) glassBack.SetFloat("_Shininess", 5.5f);
-                r.sharedMaterial = glassBack;
+                // GI4-09: Sleek backlit Cyclops deep-navy glass (#0D1E2E) shared across all bridge panel backings (0 duplicate mats!)
+                if (_sharedPanelBackingMaterial == null)
+                {
+                    _sharedPanelBackingMaterial = CreateSafeMeshMaterial(
+                        "Alfa_VanillaPanelBacking_Mat", new Color(0.055f, 0.125f, 0.195f, 1f), false, 0.24f);
+                    if (_sharedPanelBackingMaterial.HasProperty("_SpecInt")) _sharedPanelBackingMaterial.SetFloat("_SpecInt", 0.42f);
+                    if (_sharedPanelBackingMaterial.HasProperty("_Shininess")) _sharedPanelBackingMaterial.SetFloat("_Shininess", 5.5f);
+                    _sharedPanelBackingMaterial.hideFlags = HideFlags.DontUnloadUnusedAsset;
+                }
+                r.sharedMaterial = _sharedPanelBackingMaterial;
                 r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
             }
         }
@@ -4579,10 +4842,12 @@ namespace AlfaSubMod.Core
             ParticleSystemRenderer psr = dustGo.GetComponent<ParticleSystemRenderer>();
             if (psr != null)
             {
-                psr.sharedMaterial = CreateSafeParticleMaterial(
+                Material planktonMat = CreateSafeParticleMaterial(
                     $"Alfa_FloodlightPlankton_Mat_{index}",
                     new Color(0.78f, 0.96f, 1.0f, 0.30f),
                     additive: false);
+                _ownedRuntimeMaterials.Add(planktonMat);
+                psr.sharedMaterial = planktonMat;
                 psr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
                 psr.receiveShadows = false;
             }
@@ -4864,11 +5129,16 @@ namespace AlfaSubMod.Core
                 return;
             }
 
-            Material tiMat = (Rig != null ? Rig.GetSharedMaterial("MAT_Brushed_Titanium") : null)
-                             ?? CreateSafeMeshMaterial("Alfa_Periscope_Titanium_Mat", new Color(0.80f, 0.85f, 0.90f, 1f), false, 0f);
-            Material darkMat = (Rig != null ? Rig.GetSharedMaterial("MAT_Anodized_Charcoal") : null)
-                               ?? CreateSafeMeshMaterial("Alfa_Periscope_Charcoal_Mat", new Color(0.22f, 0.26f, 0.32f, 1f), false, 0f);
+            Material sharedTi = Rig != null ? Rig.GetSharedMaterial("MAT_Brushed_Titanium") : null;
+            Material tiMat = sharedTi ?? CreateSafeMeshMaterial("Alfa_Periscope_Titanium_Mat", new Color(0.80f, 0.85f, 0.90f, 1f), false, 0f);
+            if (sharedTi == null) _ownedRuntimeMaterials.Add(tiMat);
+
+            Material sharedDark = Rig != null ? Rig.GetSharedMaterial("MAT_Anodized_Charcoal") : null;
+            Material darkMat = sharedDark ?? CreateSafeMeshMaterial("Alfa_Periscope_Charcoal_Mat", new Color(0.22f, 0.26f, 0.32f, 1f), false, 0f);
+            if (sharedDark == null) _ownedRuntimeMaterials.Add(darkMat);
+
             Material lensMat = CreateSafeMeshMaterial("Alfa_Periscope_Lens_Mat", new Color(0.10f, 0.82f, 0.98f, 1f), false, 1.35f);
+            _ownedRuntimeMaterials.Add(lensMat);
 
             static GameObject MakePart(string name, PrimitiveType prim, Transform parent, Vector3 pos, Vector3 scale, Material mat)
             {

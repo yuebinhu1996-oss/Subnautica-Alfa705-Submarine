@@ -21,7 +21,7 @@ namespace AlfaSubMod
     {
         public const string PluginGuid = "com.user.subnautica.alfasubmod";
         public const string PluginName = "Project 705 Alfa-Class Mobile Base Submarine";
-        public const string PluginVersion = "1.0.0";
+        public const string PluginVersion = "1.2.0";
 
         internal static ManualLogSource Log { get; private set; }
         internal static bool IsAutomatedTestRunning { get; set; }
@@ -61,6 +61,7 @@ namespace AlfaSubMod
             try
             {
                 AlfaCustomModulesCraftable.RegisterAll();
+                AlfaWorkshop.Register();
             }
             catch (Exception ex)
             {
@@ -174,7 +175,7 @@ namespace AlfaSubMod
                 if (torp != null)
                 {
                     if (torp.TotalLoadedTorpedoes == 0) torp.LoadAllChambers();
-                    torp.FireNext(salvo: true, ignoreCooldown: true);
+                    torp.FireNext();
                 }
             };
         }
@@ -835,8 +836,8 @@ namespace AlfaSubMod
             // 3. Decoys: 5 Creature Decoys loaded
             decoys?.LoadDecoy(5);
 
-            // 4. Weapons: 16 Torpedoes (8 Whirlpool Port + 8 Gas Starboard)
-            torpedoes?.LoadAllChambers(TechType.WhirlpoolTorpedo, TechType.GasTorpedo);
+            // 4. Weapons: stock both tubes and both drums.
+            torpedoes?.LoadAllChambers();
 
             // 5. Lights, Engine, AR Dome, Diagnostics
             if (ctrl != null)
@@ -1195,7 +1196,9 @@ namespace AlfaSubMod
                     bool swimmerFogOk = arDome.IsNaturalSwimmerFogMode &&
                                         arDome.SwimmerVisibilityMeters >= 45f &&
                                         arDome.SwimmerVisibilityMeters <= 125f &&
-                                        camFarClip >= 80f && camFarClip <= 160f;
+                                        (arDome.IsSonarPulseActive
+                                            ? camFarClip >= 450f
+                                            : camFarClip >= 80f && camFarClip <= 160f);
                     bool ar2xOk = arDome.Is2xSphericalProjectionActive &&
                                   Mathf.Abs(arDome.FovMultiplier - 1.5f) < 0.05f &&
                                   swimmerFogOk &&
@@ -1381,6 +1384,7 @@ namespace AlfaSubMod
                          LogisticsArmSystem.TiersPerLocker == 3 &&
                          drawerCount == 0 &&
                          noCatNames &&
+                         logistics.ChuteClamshellDoorCount == 4 &&
                          boundDoors >= LogisticsArmSystem.TotalCompartments &&
                          clipViolations == 0 &&
                          doorCycles >= 1 &&
@@ -1410,9 +1414,21 @@ namespace AlfaSubMod
                 float angleBefore = 0f, angleAfter = 0f;
                 bool capOpened = false;
                 int firedCount = 0;
+                float MeasureRadius(float speed, float degreesPerSecond)
+                {
+                    const float dt = 0.02f;
+                    var next = AlfaBeamRidingTorpedoGuidance.TurnTowards(Vector3.forward, Vector3.right, degreesPerSecond, dt);
+                    float chordFactor = (next - Vector3.forward).magnitude;
+                    return speed * dt / chordFactor;
+                }
+                float oldPilot = MeasureRadius(40f, 82f);
+                float newPilot = MeasureRadius(RevolverTorpedoSystem.TorpedoLaunchSpeed, AlfaBeamRidingTorpedoGuidance.PilotTurnRate(1f));
+                float oldAcoustic = MeasureRadius(40f, 42f);
+                float newAcoustic = MeasureRadius(RevolverTorpedoSystem.TorpedoLaunchSpeed, AlfaBeamRidingTorpedoGuidance.AcousticTurnRate(1f));
                 if (torpedoes != null)
                 {
-                    torpedoes.LoadAllChambers(TechType.WhirlpoolTorpedo, TechType.GasTorpedo);
+                    torpedoes.LoadAllChambers();
+                    bool full = torpedoes.TotalLoadedTorpedoes == 18 && torpedoes.LeftTube == AlfaCustomModulesCraftable.ExplosiveRound;
                     angleBefore = torpedoes.CurrentLeftDrumAngle;
                     bool firedL = torpedoes.FireSide(isLeft: true, ignoreCooldown: true);
                     bool firedR = torpedoes.FireSide(isLeft: false, ignoreCooldown: true);
@@ -1421,16 +1437,56 @@ namespace AlfaSubMod
                     capOpened = torpedoes.IsLeftMuzzleCapOpen || torpedoes.LeftMuzzleCapAngle > 2f;
                     firedCount = torpedoes.TotalFiredCount;
                     float deltaAngle = Mathf.Abs(Mathf.DeltaAngle(angleBefore, angleAfter));
-                    ok = firedL && firedR && firedCount >= 2 && deltaAngle >= 20f;
+                    ok = full && firedL && firedR && firedCount >= 2 && deltaAngle >= 20f &&
+                        torpedoes.TotalLoadedTorpedoes == 16 && torpedoes.LeftLoadedCount == 7 && torpedoes.RightLoadedCount == 7 &&
+                        Mathf.Abs(newPilot / oldPilot - 0.5f) < 0.001f && Mathf.Abs(newAcoustic / oldAcoustic - 0.5f) < 0.001f;
+                    // Mid-feed snapshots commit the transfer exactly once. Legacy snapshots have empty tubes.
+                    var left = torpedoes.GetChamberSnapshot(true);
+                    var right = torpedoes.GetChamberSnapshot(false);
+                    var lt = torpedoes.LeftTube;
+                    var rt = torpedoes.RightTube;
+                    int li = torpedoes.LeftDrumIndex, ri = torpedoes.RightDrumIndex;
+                    torpedoes.RestoreChambers(left, right, li, ri);
+                    ok &= torpedoes.TotalLoadedTorpedoes == 14 && torpedoes.LeftTube == TechType.None;
+                    torpedoes.RestoreChambers(left, right, li, ri, lt, rt);
+                    ok &= torpedoes.TotalLoadedTorpedoes == 16;
+                    var empty = new TechType[RevolverTorpedoSystem.ChambersPerDrum];
+                    torpedoes.RestoreChambers(empty, empty, 0, 0);
+                    ok &= !torpedoes.FireNext(salvo: true, ignoreCooldown: true);
+                    string legacyPath = Environment.GetEnvironmentVariable("ALFA_LEGACY_SAVE_FIXTURE");
+                    if (!string.IsNullOrEmpty(legacyPath))
+                    {
+                        bool migrated = false;
+                        string detail;
+                        try
+                        {
+                            var legacy = Newtonsoft.Json.JsonConvert.DeserializeObject<AlfaSubSaveState>(File.ReadAllText(legacyPath));
+                            AlfaPersistence.RestoreTorpedoState(legacy, torpedoes);
+                            migrated = torpedoes.TotalLoadedTorpedoes == 7 && torpedoes.LeftLoadedCount == 3 &&
+                                torpedoes.RightLoadedCount == 4 && torpedoes.LeftDrumIndex == 5 && torpedoes.RightDrumIndex == 4 &&
+                                torpedoes.LeftTube == TechType.None && torpedoes.RightTube == TechType.None &&
+                                torpedoes.GetChamberSnapshot(true).Select(t => t.ToString()).SequenceEqual(legacy.TorpedoLeftChambers) &&
+                                torpedoes.GetChamberSnapshot(false).Select(t => t.ToString()).SequenceEqual(legacy.TorpedoRightChambers);
+                            detail = torpedoes.GetDiagnosticsSummary();
+                        }
+                        catch (Exception ex) { detail = ex.Message; }
+                        InGameTestHarness.AddCheck(report, "R2-LEGACY-AMMO", "Migrate slot0003 drum contents", migrated, detail);
+                        ok &= migrated;
+                    }
+                    torpedoes.RestoreChambers(left, right, li, ri, lt, rt);
                 }
                 InGameTestHarness.AddCheck(report, "FEAT-10", "Twin 2x8 Revolver Torpedoes (45 deg Drum & Launch)", ok,
                     $"Fired={firedCount}, DrumL={angleBefore:F1}->{angleAfter:F1} deg, MuzzleCapOpen={capOpened}, LastTorp={(torpedoes?.LastFiredTorpedo != null ? torpedoes.LastFiredTorpedo.name : "null")}",
                     new Dictionary<string, object>
                     {
                         ["fired_count"] = firedCount,
+                        ["pilot_radius_old_m"] = oldPilot, ["pilot_radius_new_m"] = newPilot,
+                        ["acoustic_radius_old_m"] = oldAcoustic, ["acoustic_radius_new_m"] = newAcoustic,
                         ["drum_angle_after"] = Math.Round(angleAfter, 1)
                     });
             }
+
+            yield return R2TorpedoChecks.Run(report, torpedoes);
 
             // 11. Prawn Suit Spherical Docking Bay (Spawn below X=53m, Auto-Dock, 3-Door Lock, 4 Arms, Recharge/Repair, Undock, Re-dock for Shot 10!)
             {
@@ -1593,7 +1649,7 @@ namespace AlfaSubMod
                     if (MainCameraControl.main != null) MainCameraControl.main.enabled = false;
                     mainCam.transform.SetParent(null, true);
 
-                    bool TestRealTargeting(Vector3 camWorld, Vector3 targetWorld, float maxDist, out IHandTarget foundTarget, out string hitDesc)
+                    bool TestRealTargeting(Vector3 camWorld, Vector3 targetWorld, float maxDist, string expectedName, out IHandTarget foundTarget, out string hitDesc)
                     {
                         foundTarget = null;
                         hitDesc = "miss";
@@ -1604,7 +1660,17 @@ namespace AlfaSubMod
                         {
                             hitDesc = $"{resultGo.name}@{hitDist:F2}m";
                             foundTarget = resultGo.GetComponentInParent<IHandTarget>();
-                            return foundTarget != null;
+                            var owner = foundTarget as Component;
+                            bool matches = owner != null && owner.transform.IsChildOf(sub.transform)
+                                && string.Equals(owner.name, expectedName, StringComparison.Ordinal);
+                            if (!matches)
+                            {
+                                var path = resultGo.name;
+                                for (Transform t = resultGo.transform.parent; t != null; t = t.parent)
+                                    path = t.name + "/" + path;
+                                hitDesc += $" [{path}, local={sub.transform.InverseTransformPoint(resultGo.transform.position)}]";
+                            }
+                            return matches;
                         }
                         return false;
                     }
@@ -1637,7 +1703,7 @@ namespace AlfaSubMod
                     interior?.ExitSubmarine(Player.main, airlockEye);
                     yield return new WaitForFixedUpdate();
 
-                    bool airlockRayOk = TestRealTargeting(airlockEye, airlockTarget, 6.0f, out IHandTarget airlockHt, out string airlockHit);
+                    bool airlockRayOk = TestRealTargeting(airlockEye, airlockTarget, 6.0f, "Interact_ForwardAirlock_Exterior", out IHandTarget airlockHt, out string airlockHit);
                     bool airlockBoarded = false;
                     bool feetFlushOnDeck = false;
                     float feetLocalY = -99f;
@@ -1829,13 +1895,13 @@ namespace AlfaSubMod
                     var stationResults = new Dictionary<string, string>();
                     int stationsHit = 0;
 
-                    void CheckStation(string label, Vector3 camLocalOrWorld, Vector3 targetWorld, float reach, bool camIsWorld, bool tryClick = false)
+                    void CheckStation(string label, string expectedName, Vector3 camLocalOrWorld, Vector3 targetWorld, float reach, bool camIsWorld, bool tryClick = false)
                     {
                         Vector3 camW = camIsWorld ? camLocalOrWorld : sub.transform.TransformPoint(camLocalOrWorld);
-                        bool ok = TestRealTargeting(camW, targetWorld, reach, out IHandTarget ht, out string hitInfo);
+                        bool ok = TestRealTargeting(camW, targetWorld, reach, expectedName, out IHandTarget ht, out string hitInfo);
                         if (ok && tryClick && ht != null)
                         {
-                            try { ht.OnHandClick(Player.main.guiHand); } catch { }
+                            try { ht.OnHandClick(Player.main.guiHand); } catch (Exception ex) { ok = false; hitInfo += $" click failed: {ex.Message}"; }
                         }
                         if (ok) stationsHit++;
                         stationResults[label] = ok ? $"OK({hitInfo})" : $"MISS({hitInfo})";
@@ -1849,67 +1915,108 @@ namespace AlfaSubMod
                     Vector3 conningT = (ladders != null && ladders.ConningHatchExteriorCollider != null)
                         ? ladders.ConningHatchExteriorCollider.bounds.center
                         : FindInteractCenter(new[] { "ConningHatch_Exterior" }, sub.transform.TransformPoint(new Vector3(0f, 5.25f, 7.2f)));
-                    CheckStation("02_ConningHatch", conningT + sub.transform.up * 2.0f, conningT, 5.5f, true);
+                    CheckStation("02_ConningHatch", "Interact_ConningHatch_Exterior", conningT + sub.transform.up * 2.0f, conningT, 5.5f, true);
 
                     // Enter interior cleanly for stations 3..15
                     interior?.EnterSubmarine(Player.main, AlfaInteriorController.BridgeUpperSpawnLocal);
                     yield return new WaitForFixedUpdate();
 
                     // 3. Elevating Pilot Chair
-                    Vector3 chairT = FindInteractCenter(new[] { "PilotChair" },
+                    Vector3 chairT = FindInteractCenter(new[] { "PilotChair_UseableTarget" },
                         rig.PilotChairPivot != null ? rig.PilotChairPivot.position + sub.transform.up * 0.45f : sub.transform.TransformPoint(new Vector3(0f, 0.45f, 22.0f)));
-                    CheckStation("03_PilotChair", chairT - sub.transform.forward * 2.0f + sub.transform.up * 0.5f, chairT, 5.5f, true);
+                    CheckStation("03_PilotChair", "PilotChair_UseableTarget", chairT - sub.transform.forward * 2.0f + sub.transform.up * 0.5f, chairT, 5.5f, true);
 
                     // 4. Vertical Ladder #1 (aim from lower bridge centerline straight at Ladder 1 proud collider!)
                     Vector3 ladT = (ladders != null && ladders.LadderBottomColliders != null && ladders.LadderBottomColliders.Count > 0 && ladders.LadderBottomColliders[0] != null)
                         ? ladders.LadderBottomColliders[0].bounds.center
                         : FindInteractCenter(new[] { "Ladder_" }, sub.transform.TransformPoint(new Vector3(-1.55f, -1.47f, 18.60f)));
                     Vector3 ladEyeLocal = sub.transform.InverseTransformPoint(ladT);
-                    CheckStation("04_Ladder", new Vector3(0f, ladEyeLocal.y, ladEyeLocal.z), ladT, 5.0f, false);
+                    CheckStation("04_Ladder", "Interact_Ladder_1_Bottom", new Vector3(0f, ladEyeLocal.y, ladEyeLocal.z), ladT, 5.0f, false);
+
+                    // Coordinates sampled on the exported top rung and adjacent
+                    // curved scanner-room wall, independent of trigger bounds.
+                    Vector3 ladderEye = sub.transform.TransformPoint(new Vector3(-0.62f, 1.52f, 17.28f));
+                    const string ladderTopName = "Interact_Ladder_2_Top";
+                    bool rungHit = TestRealTargeting(ladderEye,
+                        sub.transform.TransformPoint(new Vector3(-1.99f, 0.26f, 17.28f)), 3.8f,
+                        ladderTopName, out _, out string rungInfo);
+                    bool wallLeftHit = TestRealTargeting(ladderEye,
+                        sub.transform.TransformPoint(new Vector3(-3.60f, 1.04f, 17.03f)), 3.8f,
+                        ladderTopName, out _, out string wallLeftInfo);
+                    bool wallRightHit = TestRealTargeting(ladderEye,
+                        sub.transform.TransformPoint(new Vector3(-3.60f, 1.04f, 17.53f)), 3.8f,
+                        ladderTopName, out _, out string wallRightInfo);
+                    InGameTestHarness.AddCheck(report, "R3-03", "Scanner-room top rung is actionable and adjacent wall rays do not select ladder 2",
+                        rungHit && !wallLeftHit && !wallRightHit, $"rung={rungInfo}, wall left={wallLeftInfo}, wall right={wallRightInfo}");
 
                     // 5. Watertight Bulkhead Door (click to toggle!)
-                    Vector3 doorT = FindInteractCenter(new[] { "BulkheadDoor" }, sub.transform.TransformPoint(new Vector3(0f, 0.9f, 12.0f)));
-                    CheckStation("05_BulkheadDoor", doorT + sub.transform.forward * 1.6f, doorT, 5.0f, true, tryClick: true);
+                    Vector3 doorT = FindInteractCenter(new[] { "Interact_BulkheadDoor_1_Leaf" }, sub.transform.TransformPoint(new Vector3(0f, 0.9f, 12.0f)));
+                    CheckStation("05_BulkheadDoor", "Interact_BulkheadDoor_1_Leaf", doorT + sub.transform.forward * 1.6f, doorT, 5.0f, true, tryClick: true);
 
                     // 6. Super-Deep Alterra Locker
                     Vector3 locT = (logistics != null && logistics.BuiltInLockers != null && logistics.BuiltInLockers.Count > 0 && logistics.BuiltInLockers[0] != null)
                         ? (logistics.BuiltInLockers[0].GetComponent<Collider>()?.bounds.center ?? logistics.BuiltInLockers[0].transform.position)
                         : FindInteractCenter(new[] { "Locker" }, sub.transform.TransformPoint(new Vector3(1.55f, -1.25f, 6.40f)));
-                    CheckStation("06_AlterraLocker", locT - sub.transform.right * 1.4f, locT, 4.5f, true);
+                    CheckStation("06_AlterraLocker", "AlfaLocker_01", locT + sub.transform.right * 1.4f, locT, 4.5f, true);
 
                     // 7. Exterior Top & Bottom Logistics Chute Hatches (both must hit!)
                     Vector3 cTopT = FindInteractCenter(new[] { "ExteriorChuteTopHatch" },
                         rig.ChuteTopHatchMount != null ? rig.ChuteTopHatchMount.position : sub.transform.TransformPoint(new Vector3(0f, 4.45f, -11.25f)));
                     Vector3 cBotT = FindInteractCenter(new[] { "ExteriorChuteBottomHatch" },
                         rig.ChuteBottomHatchMount != null ? rig.ChuteBottomHatchMount.position : sub.transform.TransformPoint(new Vector3(0f, -4.45f, -11.25f)));
-                    bool cTopOk = TestRealTargeting(cTopT + sub.transform.up * 2.0f, cTopT, 5.5f, out _, out string cTopInfo);
-                    bool cBotOk = TestRealTargeting(cBotT - sub.transform.up * 2.0f, cBotT, 5.5f, out _, out string cBotInfo);
+                    bool cTopOk = TestRealTargeting(cTopT + sub.transform.up * 2.0f, cTopT, 5.5f, "Interact_ExteriorChuteTopHatch", out _, out string cTopInfo);
+                    // Sample actual swimming positions below the hatch. A neighbouring wreck or
+                    // rock can obstruct one approach despite the hatch remaining reachable from its rim.
+                    var bottomApproaches = new[]
+                    {
+                        new Vector3(0f, -2f, 0f),
+                        new Vector3(-1.30f, -1.50f, 0f),
+                        new Vector3(1.30f, -1.50f, 0f)
+                    };
+                    var bottomHits = new List<string>();
+                    int bottomReachable = 0;
+                    foreach (Vector3 offset in bottomApproaches)
+                    {
+                        Vector3 eye = cBotT + sub.transform.TransformDirection(offset);
+                        // A swimming player's head must fit at the sampled viewpoint.
+                        if (Physics.CheckSphere(eye, 0.22f, Physics.DefaultRaycastLayers & ~(1 << LayerID.Useable),
+                            QueryTriggerInteraction.Ignore))
+                        {
+                            bottomHits.Add($"blocked eye {offset}");
+                            continue;
+                        }
+                        bool exact = TestRealTargeting(eye, cBotT, 3.0f, "Interact_ExteriorChuteBottomHatch", out _, out string hit);
+                        if (exact) bottomReachable++;
+                        bottomHits.Add($"{offset}:{hit}");
+                    }
+                    bool cBotOk = bottomReachable > 0;
+                    string cBotInfo = $"{bottomReachable}/3 swim approaches: {string.Join(", ", bottomHits)}";
                     if (cTopOk && cBotOk) stationsHit++;
                     stationResults["07_ExtChuteTopBot"] = (cTopOk && cBotOk) ? $"OK({cTopInfo}&{cBotInfo})" : $"MISS(Top={cTopInfo},Bot={cBotInfo})";
 
                     // 8. Revolver Torpedo Loader Console
-                    Vector3 torpT = FindInteractCenter(new[] { "Torpedo", "DrumLoader" }, sub.transform.TransformPoint(new Vector3(1.5f, -1.2f, 13.0f)));
-                    CheckStation("08_TorpedoLoader", torpT - sub.transform.right * 1.5f, torpT, 5.0f, true);
+                    Vector3 torpT = FindInteractCenter(new[] { "Interact_TorpedoDrumLoader_R" }, sub.transform.TransformPoint(new Vector3(1.5f, -1.2f, 13.0f)));
+                    CheckStation("08_TorpedoLoader", "Interact_TorpedoDrumLoader_R", torpT - sub.transform.right * 1.5f, torpT, 5.0f, true);
 
                     // 9. Nuclear Reactor Fuel Rod Console (aim from Upper Reactor EntryBridge Z=-12.35m straight aft at reactor console -> clears Bulkhead_X42 & C-14!)
                     Vector3 reactT = FindInteractCenter(new[] { "NuclearReactorConsole", "Reactor", "Nuclear" },
                         sub.transform.TransformPoint(new Vector3(0f, 0.25f, -13.25f)));
-                    CheckStation("09_NuclearReactor", new Vector3(0f, 0.85f, -12.35f), reactT, 5.0f, false);
+                    CheckStation("09_NuclearReactor", "Interact_NuclearReactorConsole", new Vector3(0f, 1.35f, -12.35f), reactT, 5.0f, false);
 
                     // 10. 8-Slot Cyclops Upgrade Console (IT5-03: aim from Reactor-side walkway straight forward at Upgrade Console aft face!)
                     Vector3 upgT = FindInteractCenter(new[] { "UpgradeConsole8Slot", "UpgradeConsole", "Upgrade" },
                         sub.transform.TransformPoint(new Vector3(0.10f, -0.75f, -12.80f)));
-                    CheckStation("10_UpgradeConsole", upgT - sub.transform.forward * 1.45f + sub.transform.up * 0.15f, upgT, 5.0f, true);
+                    CheckStation("10_UpgradeConsole", "Interact_UpgradeConsole8Slot", upgT - sub.transform.forward * 1.45f + sub.transform.up * 0.15f, upgT, 5.0f, true);
 
                     // 11. Creature Decoy Loading Tube (IT5-03 + #543 P0-07: Starboard tower at (+2.05, 1.25, 16.35)!)
                     Vector3 decoyT = FindInteractCenter(new[] { "DecoyLoadingTube", "Decoy" },
                         sub.transform.TransformPoint(new Vector3(2.05f, 1.25f, 16.35f)));
                     Vector3 decoyLocal = sub.transform.InverseTransformPoint(decoyT);
-                    CheckStation("11_DecoyTube", new Vector3(0f, Mathf.Max(1.30f, decoyLocal.y), decoyLocal.z), decoyT, 5.0f, false);
+                    CheckStation("11_DecoyTube", "Interact_DecoyLoadingTube", new Vector3(0f, Mathf.Max(1.30f, decoyLocal.y), decoyLocal.z), decoyT, 5.0f, false);
 
                     // 12. Wall Fire Extinguisher / Fire Suppression Lever
-                    Vector3 fireT = FindInteractCenter(new[] { "FireExtinguisher", "FireSuppression" }, sub.transform.TransformPoint(new Vector3(1.8f, 0.8f, 12.0f)));
-                    CheckStation("12_FireStation", fireT - sub.transform.right * 1.4f, fireT, 5.0f, true);
+                    Vector3 fireT = FindInteractCenter(new[] { "Interact_FireExtinguisher_1" }, sub.transform.TransformPoint(new Vector3(1.8f, 0.8f, 12.0f)));
+                    CheckStation("12_FireStation", "Interact_FireExtinguisher_1", fireT - sub.transform.right * 1.4f, fireT, 5.0f, true);
 
                     // 13. Customization / Naming Terminal (USER-FIX-89: relocated onto flat rear Bulkhead_X12 @ (+2.360, 1.520, 18.210) facing +Z_u!)
                     Vector3 custT = FindInteractCenter(new[] { "Customization" },
@@ -1918,17 +2025,17 @@ namespace AlfaSubMod
                     Vector3 custCam = Mathf.Abs(custLocal.x) > 2.65f
                         ? custT - Mathf.Sign(custLocal.x) * sub.transform.right * 1.25f - sub.transform.up * 0.35f
                         : custT + sub.transform.forward * 0.72f;
-                    CheckStation("13_Customization", custCam, custT, 5.0f, true);
+                    CheckStation("13_Customization", rig.CustomizationTerminalMount?.name, custCam, custT, 5.0f, true);
 
                     // 14. Unified Port Bridge Wing Control Pedestal (USER-FIX-54/70: rotated 90 deg INWARD facing +X_u @ (-2.557, 1.223, 20.950), 30 deg tilt!)
                     Vector3 wingT = FindInteractCenter(new[] { "Btn_EngineToggle", "Btn_SilentRunning", "Btn_", "BridgeWing", "HelmControl", "SilentRunning", "EngineToggle", "Floodlight", "Horn" },
                         sub.transform.TransformPoint(new Vector3(-2.557f, 1.223f, 20.950f)));
-                    CheckStation("14_BridgeWing", wingT + sub.transform.right * 1.15f + sub.transform.up * 0.45f, wingT, 5.0f, true);
+                    CheckStation("14_BridgeWing", "Btn_EngineToggle", wingT + sub.transform.right * 1.15f + sub.transform.up * 0.45f, wingT, 5.0f, true);
 
                     // 15. Prawn Bay Terminal
-                    Vector3 prawnT = FindInteractCenter(new[] { "Prawn", "DropHatch" },
+                    Vector3 prawnT = FindInteractCenter(new[] { "Interact_PrawnStorageTerminal" },
                         rig.PrawnDockCenter != null ? rig.PrawnDockCenter.position + sub.transform.right * 1.9f : sub.transform.TransformPoint(new Vector3(1.9f, 0.5f, -23.0f)));
-                    CheckStation("15_PrawnTerminal", prawnT - sub.transform.right * 1.4f, prawnT, 5.0f, true);
+                    CheckStation("15_PrawnTerminal", "Interact_PrawnStorageTerminal", prawnT - sub.transform.right * 1.4f, prawnT, 5.0f, true);
 
                     // 16. Mobile Scanner Room Control Screen (USER-FIX-32 / USER-FIX-37: stand strictly inboard from whichever side wall holds ScannerScreenCollider!)
                     Vector3 scanScreenT = scanner != null && scanner.ScannerScreenCollider != null
@@ -1936,12 +2043,37 @@ namespace AlfaSubMod
                         : FindInteractCenter(new[] { "Interact_MobileScannerScreen", "MobileScannerScreen" },
                             sub.transform.TransformPoint(new Vector3(2.50f, 1.21f, 12.58f)));
                     float scanSideSign = sub.transform.InverseTransformPoint(scanScreenT).x >= 0f ? 1f : -1f;
-                    CheckStation("16_MobileScannerRoom", scanScreenT - scanSideSign * sub.transform.right * 1.15f, scanScreenT, 4.5f, true);
+                    CheckStation("16_MobileScannerRoom", "Interact_MobileScannerScreen", scanScreenT - scanSideSign * sub.transform.right * 1.15f, scanScreenT, 4.5f, true);
 
+                    foreach (string targetName in new[] { "Interact_ReactorServiceFuel", "Interact_ReactorServiceRepair" })
+                    {
+                        Transform service = sub.transform.Find(targetName);
+                        if (service == null) { stationResults[targetName] = "MISSING"; continue; }
+                        Vector3 approach = service.position + sub.transform.forward * 0.65f;
+                        CheckStation(targetName, targetName, approach, service.position, 2f, true);
+                    }
+                    int stationTotal = stationResults.Count;
                     string summary = string.Join(", ", stationResults.Select(kv => $"{kv.Key}:{kv.Value}"));
-                    InGameTestHarness.AddCheck(report, "REAL-04", "Real Targeting.GetTarget 16-Station Crosshair Audit", stationsHit >= 15,
-                        $"{stationsHit}/16 HIT | {summary}",
-                        new Dictionary<string, object> { ["stations_hit"] = stationsHit, ["stations_total"] = 16 });
+                    InGameTestHarness.AddCheck(report, "REAL-04", "Exact hand-target crosshair audit", stationsHit == stationTotal,
+                        $"{stationsHit}/{stationTotal} HIT | {summary}",
+                        new Dictionary<string, object> { ["stations_hit"] = stationsHit, ["stations_total"] = stationTotal });
+
+                    var holoContacts = sub.GetComponentsInChildren<Transform>(true)
+                        .FirstOrDefault(t => t.name == "Topography_GlowingOrangeBlips");
+                    int visibleContacts = holoContacts == null ? -1
+                        : holoContacts.Cast<Transform>().Count(t => t.gameObject.activeInHierarchy);
+                    int expectedContacts = scanner != null && scanner.IsScanningActive && ctrl != null && ctrl.HasPower
+                        ? Mathf.Min(24, scanner.LastScanContactCount) : 0;
+                    InGameTestHarness.AddCheck(report, "R2-SCANNER", "Scanner table shows actual resource contacts",
+                        scanner != null && visibleContacts == expectedContacts,
+                        $"Visible={visibleContacts}, expected={expectedContacts}");
+
+                    var reactorReadout = sub.transform.Find("ReactorServicePanel/ReactorReadout")?.GetComponent<TMPro.TextMeshProUGUI>();
+                    bool readable = reactorReadout != null && reactorReadout.isActiveAndEnabled && !string.IsNullOrWhiteSpace(reactorReadout.text);
+                    InGameTestHarness.AddCheck(report, "R2-REACTOR", "Fuel and repair controls plus live readout",
+                        readable && stationResults["Interact_ReactorServiceFuel"].StartsWith("OK(")
+                        && stationResults["Interact_ReactorServiceRepair"].StartsWith("OK("),
+                        $"Readout={readable}, fuel={stationResults["Interact_ReactorServiceFuel"]}, repair={stationResults["Interact_ReactorServiceRepair"]}");
 
                     // Restore camera cleanly
                     mainCam.transform.SetParent(origCamParent, false);
@@ -2612,11 +2744,32 @@ namespace AlfaSubMod
                 };
 
                 int laddersClear = 0;
+                int screenRays = 0, screenHits = 0;
+                Vector3 arcOrigin = sub.transform.TransformPoint(new Vector3(0f, 0f, 22f));
+                for (float elevation = -39f; elevation <= 39f; elevation += 6.5f)
+                {
+                    for (float yaw = -90f; yaw <= 90f; yaw += 7.5f)
+                    {
+                        Vector3 direction = sub.transform.TransformDirection(Quaternion.Euler(-elevation, yaw, 0f) * Vector3.forward);
+                        var arcHits = Physics.RaycastAll(arcOrigin + direction * 3f, direction, 1.05f, ~0, QueryTriggerInteraction.Ignore);
+                        screenRays++;
+                        if (Array.Exists(arcHits, h => h.collider.transform.IsChildOf(sub.transform)
+                            && h.collider.name.StartsWith("Contain_ARScreen_", StringComparison.Ordinal))) screenHits++;
+                    }
+                }
+                InGameTestHarness.AddCheck(report, "R2-DOME", "Screen collider coverage at facet centers and seams",
+                    screenHits == screenRays, $"Protected rays={screenHits}/{screenRays}");
                 int laddersClimbedToUpper = 0;
                 var c5xFailures = new List<string>();
                 for (int li = 0; li < ladderShafts.Length; li++)
                 {
                     var ls = ladderShafts[li];
+                    bool climbed = false;
+                    if (ladders != null && Player.main != null && ls.ladderIdx < ladders.LadderCount)
+                    {
+                        Player.main.SetPosition(ladders.GetLadderLandingWorldPosition(ls.ladderIdx, false));
+                        climbed = ladders.ClimbLadder(ls.ladderIdx, climbUp: true);
+                    }
                     Vector3 lowW = sub.transform.TransformPoint(new Vector3(ls.shaftXZ.x, -2.05f, ls.shaftXZ.z));
                     Vector3 upDir = sub.transform.up;
                     string blocker = null;
@@ -2626,6 +2779,8 @@ namespace AlfaSubMod
                         var hc = hits[hi].collider;
                         if (hc == null) continue;
                         if (Player.main != null && hc.transform.IsChildOf(Player.main.transform)) continue;
+                        if (climbed && hc.name == $"Walk_UpperDeck_LadderGuardCap_{li + 1}" &&
+                            Player.main.GetComponentsInChildren<Collider>().Any(c => Physics.GetIgnoreCollision(c, hc))) continue;
                         if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
                         if (hc.gameObject.name.IndexOf("Exterior_Collider", StringComparison.OrdinalIgnoreCase) >= 0) continue;
                         blocker = hc.gameObject.name;
@@ -2637,7 +2792,8 @@ namespace AlfaSubMod
                     // Execute real ClimbLadder to Upper Deck & verify player lands on Upper Deck (Y in [0.0..2.2m]) and aisle toward X=0 is open!
                     if (ladders != null && Player.main != null && ls.ladderIdx < ladders.LadderCount)
                     {
-                        bool climbed = ladders.ClimbLadder(ls.ladderIdx, climbUp: true, instantForTest: true);
+                        float deadline = Time.realtimeSinceStartup + 4f;
+                        while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < deadline) yield return null;
                         Vector3 pLocal = sub.transform.InverseTransformPoint(Player.main.transform.position);
                         bool onUpper = climbed && pLocal.y >= -0.05f && pLocal.y <= 2.35f;
                         if (onUpper)
@@ -2667,6 +2823,34 @@ namespace AlfaSubMod
                         {
                             c5xFailures.Add($"CLIMB_FAIL({ls.name}:climbed={climbed},y={pLocal.y:F2})");
                         }
+                    }
+                }
+
+                // Exercise the real dry motor. Only the starting pose is set;
+                // every measured step must be resolved by the player's capsule.
+                var passageFailures = new List<string>();
+                void CheckPortalPassage(string label, Vector3 threshold, bool open)
+                {
+                    for (int side = -1; side <= 1; side += 2)
+                    {
+                        if (Player.main == null || interior == null) { passageFailures.Add(label + ": no player"); return; }
+                        Vector3 start = threshold + new Vector3(0f, 1.33f, side * 0.53f);
+                        interior.EnterSubmarine(Player.main, start);
+                        Physics.SyncTransforms();
+                        CharacterController motor = Player.main.groundMotor?.GetComponent<CharacterController>();
+                        if (motor == null || !motor.enabled || !motor.detectCollisions) { passageFailures.Add(label + ": no active colliding dry capsule"); return; }
+                        var contacts = motor.gameObject.AddComponent<PortalContactRecorder>();
+                        try
+                        {
+                            Vector3 axis = sub.transform.forward * -side;
+                            Vector3 initial = motor.transform.position;
+                            for (int step = 0; step < 12; step++)
+                                motor.Move(axis * 0.09f - sub.transform.up * 0.002f);
+                            float distance = Vector3.Dot(motor.transform.position - initial, axis);
+                            if (open ? distance < 0.98f : distance > 0.60f)
+                                passageFailures.Add($"{label} open={open}, side={side}, moved={distance:F2}m, first={contacts.FirstSideHit}");
+                        }
+                        finally { UnityEngine.Object.DestroyImmediate(contacts); }
                     }
                 }
 
@@ -2751,6 +2935,9 @@ namespace AlfaSubMod
                         // Measure Closed -> Open real pivot swing angle
                         if (ladders.IsBulkheadDoorOpen(di)) ladders.ToggleBulkheadDoor(di);
                         Quaternion closedRot = piv.localRotation;
+                        Vector3 threshold = bulkheadDoorCenters[di];
+                        threshold.y = di == 1 || di == 3 || di >= 6 ? -2.44f : 0.06f;
+                        CheckPortalPassage(bulkheadPivotNames[di], threshold, false);
                         if (!ladders.IsBulkheadDoorOpen(di)) ladders.ToggleBulkheadDoor(di);
                         Quaternion openRot = piv.localRotation;
                         float swingDeg = Quaternion.Angle(closedRot, openRot);
@@ -2775,19 +2962,35 @@ namespace AlfaSubMod
                             break;
                         }
 
+                        CheckPortalPassage(bulkheadPivotNames[di], threshold, true);
                         if (swingDeg >= 88.0f && doorBlocker == null) doorsSwingOk++;
                         else doorFailures.Add($"{bulkheadPivotNames[di]}:swing={swingDeg:F0}deg,blk={doorBlocker ?? "none"}");
                     }
                 }
                 if (prawnBay != null && prawnBay.reactorAirlockFwdGate != null && prawnBay.reactorTunnelVaultGate != null)
                 {
-                    prawnBay.SetMechanicalPoseForShowcase(0f, 0f, 0f, 1f);
+                    prawnBay.SetAirlockVestibuleDoors(0f, 0f);
+                    CheckPortalPassage("C09 forward", new Vector3(0f, -1.26f, -18.92f), false);
+                    CheckPortalPassage("C09 aft", new Vector3(0f, -1.26f, -20.08f), false);
                     Quaternion fwdClosed = prawnBay.reactorAirlockFwdGate.localRotation;
                     Quaternion aftClosed = prawnBay.reactorTunnelVaultGate.localRotation;
-                    prawnBay.SetMechanicalPoseForShowcase(0f, 0f, 1f, 1f);
+                    var leftLeaf = prawnBay.reactorAirlockFwdLeftGate;
+                    var rightLeaf = prawnBay.reactorAirlockFwdGate;
+                    Vector3 edgeL = leftLeaf == null ? Vector3.zero : leftLeaf.InverseTransformVector(sub.transform.right * .45f);
+                    Vector3 edgeR = rightLeaf.InverseTransformVector(-sub.transform.right * .45f);
+                    prawnBay.SetAirlockVestibuleDoors(1f, 0f);
+                    CheckPortalPassage("C09 forward", new Vector3(0f, -1.26f, -18.92f), true);
                     float fwdSwing = Quaternion.Angle(fwdClosed, prawnBay.reactorAirlockFwdGate.localRotation);
+                    bool aftSealed = Quaternion.Angle(aftClosed, prawnBay.reactorTunnelVaultGate.localRotation) < 1f;
+                    bool towardReactor = leftLeaf != null && Vector3.Dot(leftLeaf.TransformVector(edgeL), sub.transform.forward) > .40f
+                        && Vector3.Dot(rightLeaf.TransformVector(edgeR), sub.transform.forward) > .40f;
+                    prawnBay.SetAirlockVestibuleDoors(0f, 1f);
+                    CheckPortalPassage("C09 aft", new Vector3(0f, -1.26f, -20.08f), true);
                     float aftSwing = Quaternion.Angle(aftClosed, prawnBay.reactorTunnelVaultGate.localRotation);
-                    if (fwdSwing >= 88.0f) doorsSwingOk++;
+                    InGameTestHarness.AddCheck(report, "R2-C09", "Both forward leaves swing into reactor with interlock",
+                        towardReactor && aftSealed && Quaternion.Angle(fwdClosed, rightLeaf.localRotation) < 1f,
+                        $"Forward swing={fwdSwing:F1}, aft swing={aftSwing:F1}, toward reactor={towardReactor}, aft sealed={aftSealed}");
+                    if (fwdSwing >= 88.0f && aftSealed) doorsSwingOk++;
                     else doorFailures.Add($"C09_Airlock_Fwd:swing={fwdSwing:F0}deg");
                     if (aftSwing >= 88.0f) doorsSwingOk++;
                     else doorFailures.Add($"C09_Airlock_Aft:swing={aftSwing:F0}deg");
@@ -2803,6 +3006,8 @@ namespace AlfaSubMod
                     rig.Rigidbody.interpolation = prev5xInterp;
                 }
 
+                InGameTestHarness.AddCheck(report, "R3-PORTALS", "Real walking capsule is stopped by ten closed doors and crosses each open door in both directions",
+                    passageFailures.Count == 0 && doorsSwingOk == 10, string.Join(" | ", passageFailures));
                 int activeUiScreens = (hasUiReactor ? 1 : 0) + (hasUiTacLeft ? 1 : 0) + (hasUiTacRight ? 1 : 0) + (hasUiPrawn ? 1 : 0) + (hasUiScanner ? 1 : 0);
                 bool c5xPass = degenerateUvMeshes == 0 && missingMainTexMats == 0 && activeUiScreens >= 5 && laddersClear == 3 && laddersClimbedToUpper == 3 && solidCovered >= 10 && doorsSwingOk == 10;
                 string c5xExtras = "";
@@ -3010,6 +3215,47 @@ namespace AlfaSubMod
                     }
                 }
 
+                // Follow the stern boarding route without resetting the player between the hatch and ladder.
+                bool sternBoarded = false;
+                bool sternClimbed = false;
+                bool sternReturned = false;
+                if (prawnBay != null)
+                {
+                    Vector3 sternWater = sub.transform.TransformPoint(new Vector3(0f, -4.25f, -23f));
+                    interior.ExitSubmarine(Player.main, sternWater);
+                    if (ClickLiveTarget(FindLiveHandTarget("Interact_PrawnBottomGate_Exterior"), "SternBoard"))
+                    {
+                        float deadline = Time.realtimeSinceStartup + 10f;
+                        while (prawnBay.IsPersonnelTransitActive && Time.realtimeSinceStartup < deadline) yield return null;
+                        yield return new WaitForSeconds(0.6f);
+                        sternBoarded = AtSternLanding(false);
+                    }
+                    bool AtSternLanding(bool upper)
+                    {
+                        Vector3 offset = sub.transform.InverseTransformPoint(Player.main.transform.position)
+                            - ladders.GetLadderLandingLocal(3, upper);
+                        return Player.main.GetCurrentSub() == subRootComp && interior.IsPlayerInside
+                            && !Player.main.IsUnderwater() && Mathf.Abs(offset.y) < 0.55f
+                            && new Vector2(offset.x, offset.z).magnitude < 1.1f;
+                    }
+                    for (int leg = 0; leg < 2; leg++)
+                    {
+                        bool up = leg == 0;
+                        int count = ladders.TotalLadderClimbs;
+                        if (!ClickLiveTarget(FindLiveHandTarget(up ? "Interact_Ladder_4_Bottom" : "Interact_Ladder_4_Top"), "SternLadder")) break;
+                        float deadline = Time.realtimeSinceStartup + 5f;
+                        while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < deadline) yield return null;
+                        yield return new WaitForSeconds(0.6f);
+                        bool reached = AtSternLanding(up) && ladders.TotalLadderClimbs == count + 1;
+                        if (up) sternClimbed = reached;
+                        else sternReturned = reached;
+                    }
+                }
+                InGameTestHarness.AddCheck(report, "R2-STERN", "Bottom gate and ladder 4 round trip",
+                    sternBoarded && sternClimbed && sternReturned,
+                    $"Board={sternBoarded}, Climb={sternClimbed}, Return={sternReturned}");
+                yield return R2ChairExitTest.Run(ctrl, report);
+
                 // --- Phase 4: Real Animated Ladder 1 Climb Up & Down (OnHandClick, instantForTest=false -> 0.80s anim + 1.0s free physics!) ---
                 interior.ExitSubmarine(Player.main, fwdOutPos);
                 EnsureFreePlayerPhysics();
@@ -3077,10 +3323,96 @@ namespace AlfaSubMod
                 float pilotExitBootsY = -99f;
                 if (arDome != null && ClickLiveTarget(FindLiveHandTarget("PilotChair_UseableTarget"), "PilotChair_Sit"))
                 {
-                    yield return new WaitForSeconds(0.45f);
+                    float seatDeadline = Time.realtimeSinceStartup + 6f;
+                    while (!arDome.IsPlayerSeated && Time.realtimeSinceStartup < seatDeadline) yield return null;
                     bool seatedOk = arDome.IsPlayerSeated;
-                    arDome.ExitPilotSeat(PilotChairDeckMode.UpperDeck);
-                    EnsureFreePlayerPhysics();
+                    yield return new WaitForEndOfFrame();
+                    var marker = arDome.transform.Find("Alfa_PilotHelm_uGUI/HullForwardReference") as RectTransform;
+                    Camera helmCam = MainCamera.camera != null ? MainCamera.camera : Camera.main;
+                    var bowSamples = new List<string>();
+                    Vector2 expectedBow = Vector2.zero;
+                    bool CheckBowPixel(string phase)
+                    {
+                        if (!seatedOk || marker == null || helmCam == null) return false;
+                        Vector3 projected = helmCam.WorldToScreenPoint(helmCam.transform.position + ctrl.transform.forward * 100f);
+                        expectedBow = projected;
+                        Vector2 actual = RectTransformUtility.WorldToScreenPoint(null, marker.position);
+                        float error = Vector2.Distance(actual, expectedBow);
+                        bool active = marker.gameObject.activeInHierarchy;
+                        bowSamples.Add($"{phase}: active={active}, depth={projected.z:F1}, expected={expectedBow}, drawn={actual}, err={error:F1}px");
+                        return active && projected.z > 0f && helmCam.pixelRect.Contains(expectedBow) && error <= 3f;
+                    }
+                    var viewControl = MainCameraControl.main;
+                    var body = rig.Rigidbody;
+                    var storedRot = body != null ? body.rotation : Quaternion.identity;
+                    var storedPos = body != null ? body.position : Vector3.zero;
+                    bool wasKinematic = body != null && body.isKinematic;
+                    bool oldFlight = pumpJets != null && pumpJets.IsFlightModeActive;
+                    float yawBefore = viewControl != null ? viewControl.rotationX : 0f;
+                    float pitchBefore = viewControl != null ? viewControl.rotationY : 0f;
+                    bool headingOk = false;
+                    try
+                    {
+                        pumpJets?.SetFlightMode(false, notify: false);
+                        if (viewControl != null) { viewControl.rotationX = 0f; viewControl.rotationY = 0f; }
+                        yield return null;
+                        yield return new WaitForEndOfFrame();
+                        // The upper chair deliberately seats the player facing the gangway, then
+                        // swivels 180 degrees over 0.66s. Check both sides of this real transition.
+                        float rearDot = helmCam != null ? Vector3.Dot(helmCam.transform.forward, ctrl.transform.forward) : 0f;
+                        bool rearHidden = rearDot < 0f && marker != null && !marker.gameObject.activeInHierarchy;
+                        bowSamples.Add($"boarding aft dot={rearDot:F2}, hidden={rearHidden}");
+                        float swivelDeadline = Time.realtimeSinceStartup + 2f;
+                        while (helmCam != null && Vector3.Dot(helmCam.transform.forward, ctrl.transform.forward) < 0.999f
+                            && Time.realtimeSinceStartup < swivelDeadline) yield return null;
+                        yield return new WaitForEndOfFrame();
+                        bool centerOk = CheckBowPixel("forward");
+                        Vector2 centerPixel = expectedBow;
+                        if (viewControl != null) viewControl.rotationX = 18f;
+                        yield return null;
+                        yield return new WaitForEndOfFrame();
+                        bool lookOk = CheckBowPixel("head");
+                        float headShift = Vector2.Distance(centerPixel, expectedBow);
+                        if (viewControl != null) viewControl.rotationX = 0f;
+                        Vector3 initialBow = ctrl.transform.forward;
+                        if (body != null) body.isKinematic = false;
+                        pumpJets?.SetControlInputs(Vector3.zero, 1f, 0f, 1.0f);
+                        yield return new WaitForSeconds(0.85f);
+                        yield return new WaitForEndOfFrame();
+                        float hullAngle = Vector3.Angle(initialBow, ctrl.transform.forward);
+                        bool turnOk = CheckBowPixel("steering");
+                        pumpJets?.ClearControlInputs();
+                        bool cameraEntered = extCams != null && extCams.EnterCameraView(0);
+                        yield return null;
+                        yield return new WaitForEndOfFrame();
+                        bool cameraHidden = cameraEntered && marker != null && !marker.gameObject.activeInHierarchy;
+                        bowSamples.Add($"look delta={headShift:F1}px, hull yaw={hullAngle:F1}deg, external hidden={cameraHidden}");
+                        headingOk = rearHidden && centerOk && lookOk && headShift > 10f && turnOk && hullAngle > 1f && cameraHidden;
+                    }
+                    finally
+                    {
+                        if (extCams != null && extCams.IsViewingCamera) extCams.ExitCameraView();
+                        pumpJets?.ClearControlInputs();
+                        pumpJets?.SetFlightMode(oldFlight, notify: false);
+                        if (body != null)
+                        {
+                            body.velocity = Vector3.zero;
+                            body.angularVelocity = Vector3.zero;
+                            body.position = storedPos;
+                            body.rotation = storedRot;
+                            body.isKinematic = wasKinematic;
+                        }
+                        if (viewControl != null) { viewControl.rotationX = yawBefore; viewControl.rotationY = pitchBefore; }
+                    }
+                    InGameTestHarness.AddCheck(report, "R2-BOW", "Seated HUD indicates projected hull bow direction",
+                        headingOk, string.Join(" | ", bowSamples));
+                    // Allow the restored helm pose to propagate before using the normal animated exit.
+                    Physics.SyncTransforms();
+                    yield return new WaitForFixedUpdate();
+                    yield return new WaitForEndOfFrame();
+                    arDome.RequestExitPilotSeat(PilotChairDeckMode.UpperDeck);
+                    seatDeadline = Time.realtimeSinceStartup + 8f;
+                    while (arDome.IsExitingPilotSeat && Time.realtimeSinceStartup < seatDeadline) yield return null;
                     float peak = -99f;
                     float dwellEnd = Time.realtimeSinceStartup + 0.80f;
                     while (Time.realtimeSinceStartup < dwellEnd)
@@ -3093,6 +3425,11 @@ namespace AlfaSubMod
                     pilotExitBootsY = SampleLiveBootsY();
                     pilotSitExitOk = seatedOk && !arDome.IsPlayerSeated && interior.IsPlayerInside && pilotExitBootsY >= -0.25f && pilotExitBootsY <= 0.65f && peak < 2.20f;
                     if (!pilotSitExitOk) liveFails.Add($"PilotChair(seated={seatedOk},stillSeated={arDome.IsPlayerSeated},boots={pilotExitBootsY:F2}m,peak={peak:F2}m)");
+                }
+
+                else
+                {
+                    InGameTestHarness.AddCheck(report, "R2-BOW", "Seated HUD indicates projected hull bow direction", false, "Pilot seat interaction failed");
                 }
 
                 // --- Phase 6: Real Interactive Console Clicks (10 Core Ship Controls & Subsystems) ---
@@ -3165,6 +3502,87 @@ namespace AlfaSubMod
                 if (ClickLiveTarget(FindLiveHandTarget("Interact_PrawnLaunchControl"), "PrawnLaunchControl"))
                 {
                     consoleClicksOk++;
+                }
+
+                if (logistics != null)
+                {
+                    var pickups = new List<string>();
+                    int passed = 0;
+                    for (int deck = 0; deck < 2; deck++)
+                    {
+                        bool upper = deck == 1;
+                        string name = upper ? "Interact_LogisticsChuteUpper" : "Interact_LogisticsChuteInterior";
+                        float deckY = upper ? 0.06f : -2.44f;
+                        interior.EnterSubmarine(Player.main, new Vector3(0f, deckY + 1.33f, -9.85f));
+                        Physics.SyncTransforms();
+                        Transform target = sub.transform.Find(name);
+                        bool supplied = false;
+                        yield return logistics.SpawnItemIntoLockerAsync(TechType.Titanium, deck, res => supplied = res);
+                        int before = Inventory.main.container.GetCount(TechType.Titanium);
+                        Camera cam = Camera.main;
+                        float hitDistance = -1f;
+                        bool clicked = false;
+                        if (cam != null && target != null)
+                        {
+                            Vector3 savedPos = cam.transform.position;
+                            Quaternion savedRot = cam.transform.rotation;
+                            try
+                            {
+                                cam.transform.position = sub.transform.TransformPoint(new Vector3(0f, deckY + 1.6f, -9.85f));
+                                cam.transform.LookAt(target.position, sub.transform.up);
+                                if (Targeting.GetTarget(Player.main.gameObject, 2f, out GameObject hit, out hitDistance) &&
+                                    hit != null && hit.GetComponentInParent<AlfaActionHandTarget>()?.transform == target)
+                                {
+                                    target.GetComponent<AlfaActionHandTarget>().OnHandClick(Player.main.guiHand);
+                                    clicked = true;
+                                }
+                            }
+                            finally { cam.transform.SetPositionAndRotation(savedPos, savedRot); }
+                        }
+                        yield return new WaitForSeconds(0.40f);
+                        float open = upper ? logistics.ChuteUpperDoorsOpen01 : logistics.ChuteLowerDoorsOpen01;
+                        Transform a = upper ? logistics.chuteDoorUpperLeft : logistics.chuteDoorLowerLeft;
+                        Transform b = upper ? logistics.chuteDoorUpperRight : logistics.chuteDoorLowerRight;
+                        bool moved = a != null && b != null && Quaternion.Angle(a.localRotation,b.localRotation) > 80f;
+                        bool visible = a != null && b != null && a.GetComponentInChildren<MeshRenderer>() != null && b.GetComponentInChildren<MeshRenderer>() != null;
+                        int got = clicked && logistics.IsUIOpen ? logistics.RetrieveItemToPlayer(TechType.Titanium, 1) : 0;
+                        int delta = Inventory.main.container.GetCount(TechType.Titanium) - before;
+                        if (supplied && clicked && open > .95f && moved && visible && got == 1 && delta == 1) passed++;
+                        pickups.Add($"{name}: target={clicked}@{hitDistance:F2}m, open={open:F2}, leaves={moved}/{visible}, transfer={got}, inventory delta={delta}");
+                        logistics.CloseUnifiedLogisticsUI();
+                        yield return new WaitForSeconds(0.35f);
+                    }
+                    InGameTestHarness.AddCheck(report, "R3-10", "Hand targeting, both curved leaves and item pickup on each deck", passed == 2, string.Join(" | ", pickups));
+
+                    logistics.ResetShowcasePose();
+                    Physics.SyncTransforms();
+                    var solids = logistics.GetComponentsInChildren<BoxCollider>().Where(c => c.name == "Solid_LogisticsArm").ToArray();
+                    var startCenters = solids.Select(c => c.bounds.center).ToArray();
+                    int confirmed = 0;
+                    int movingJaws = 0;
+                    foreach (int col in new[] {2, 26})
+                    {
+                        logistics.SetShowcaseSingleDoorPickupPose(col, 0);
+                        Physics.SyncTransforms();
+                        for (int k = 0; k < solids.Length; k++)
+                        {
+                            BoxCollider shape = solids[k];
+                            MeshFilter mesh = shape.transform.parent.GetComponent<MeshFilter>();
+                            if (mesh == null) continue;
+                            Vector3 center = mesh.transform.TransformPoint(mesh.sharedMesh.bounds.center);
+                            bool moved = Vector3.Distance(center, startCenters[k]) > .20f;
+                            bool hit = shape.Raycast(new Ray(center + shape.transform.right * 3f, -shape.transform.right), out _, 4f);
+                            if (!shape.isTrigger && shape.enabled && Vector3.Distance(center, shape.bounds.center) < .015f && hit)
+                            {
+                                confirmed++;
+                                if (moved && mesh.name.Contains("Jaw")) movingJaws++;
+                            }
+                        }
+                    }
+                    logistics.ResetShowcasePose();
+                    InGameTestHarness.AddCheck(report, "R3-22", "Moving logistics links and jaws keep ray-hittable solids on their meshes",
+                        solids.Length == 12 && confirmed == 24 && movingJaws >= 4,
+                        $"two arm poses: {confirmed}/24 ray contacts, solids={solids.Length}, moved jaws={movingJaws}");
                 }
 
                 // Re-dock Prawn Suit cleanly after PrawnLaunchControl live click & seed showcase cargo/modules so Shots 66-70

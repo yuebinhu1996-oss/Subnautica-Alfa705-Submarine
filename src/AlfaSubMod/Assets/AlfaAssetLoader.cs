@@ -74,8 +74,8 @@ namespace AlfaSubMod.Assets
             var namedNodes = new Dictionary<string, Transform>(bundle.Nodes.Length + 16, StringComparer.Ordinal);
             var rendererMatNames = new Dictionary<Renderer, string[]>(bundle.MeshCount);
             var nodeTransforms = new Transform[bundle.Nodes.Length];
-            Collider exteriorCollider = null;
-            var exteriorColliders = new List<Collider>(4);
+
+
             GameObject modelRoot = null;
 
             for (int i = 0; i < bundle.Nodes.Length; i++)
@@ -105,56 +105,7 @@ namespace AlfaSubMod.Assets
                 {
                     if (string.Equals(def.Name, "Exterior_Collider", StringComparison.OrdinalIgnoreCase))
                     {
-                        // #177 CRITICAL FIX: Place Exterior_Collider compound primitives on LayerID.NotUseable
-                        // so PhysX still collides with terrain, creatures, and swimming players, while
-                        // Subnautica's Targeting.GetTarget raycast NEVER blocks exterior HandTargets
-                        // (Forward Airlock Hatch, Conning Hatch, Top/Bottom Logistics Chute Hatches)!
-                        int hullColLayer = LayerID.NotUseable;
-                        go.layer = hullColLayer;
-
-                        // [A2-10] Two-stage stern-tapered compound Exterior_Collider:
-                        //   1) Cylindrical midbody + bow cap: Z ∈ [-19.4, +29.8], R = 3.92m
-                        //   2) Tapered stern Prawn-sphere / tailcone section: Z = -22.8, R = 3.05m (eliminates 1.35m invisible air wall!)
-                        var mainHull = go.AddComponent<CapsuleCollider>();
-                        mainHull.direction = 2; // Z-axis (Z = -19.4m to +29.8m)
-                        mainHull.center = new Vector3(0f, 0f, 5.20f);
-                        mainHull.radius = 3.92f; // 8cm inset from R=4.0m so flush hull hatches protrude cleanly!
-                        mainHull.height = 49.20f;
-                        mainHull.isTrigger = false;
-                        exteriorCollider = mainHull;
-                        exteriorColliders.Add(mainHull);
-
-                        var sternTaperGo = new GameObject("Exterior_Collider_SternTaper");
-                        sternTaperGo.transform.SetParent(tf, false);
-                        sternTaperGo.transform.localPosition = new Vector3(0f, 0f, -22.80f);
-                        sternTaperGo.layer = hullColLayer;
-                        var sternTaperCap = sternTaperGo.AddComponent<CapsuleCollider>();
-                        sternTaperCap.direction = 2;
-                        sternTaperCap.radius = 3.05f;
-                        sternTaperCap.height = 9.20f;
-                        sternTaperCap.isTrigger = false;
-                        exteriorColliders.Add(sternTaperCap);
-
-                        var sailGo = new GameObject("Exterior_Collider_ConningTower");
-                        sailGo.transform.SetParent(tf, false);
-                        sailGo.transform.localPosition = new Vector3(0f, 4.25f, 7.50f);
-                        sailGo.layer = hullColLayer;
-                        var sailBox = sailGo.AddComponent<BoxCollider>();
-                        sailBox.size = new Vector3(3.10f, 1.38f, 14.60f); // keeps top emergency hatch (Y=4.95) clear!
-                        sailBox.isTrigger = false;
-                        exteriorColliders.Add(sailBox);
-
-                        var sternGo = new GameObject("Exterior_Collider_PumpJetRing");
-                        sternGo.transform.SetParent(tf, false);
-                        sternGo.transform.localPosition = new Vector3(0f, 0f, -28.0f);
-                        sternGo.layer = hullColLayer;
-                        var sternCap = sternGo.AddComponent<CapsuleCollider>();
-                        sternCap.direction = 2;
-                        sternCap.radius = 3.45f;
-                        sternCap.height = 4.20f;
-                        sternCap.isTrigger = false;
-                        exteriorColliders.Add(sternCap);
-
+                        // Bind the physical shell after all six moving pump-jet pivots exist.
                         continue;
                     }
 
@@ -188,6 +139,8 @@ namespace AlfaSubMod.Assets
                 }
             }
 
+            Collider[] exteriorColliders = AlfaExteriorHull.Attach(namedNodes);
+
             // Build hollow primitive walkable interior colliders & dry interior trigger volume
             var walkColliders = BuildWalkableInteriorColliders(parent, out Collider dryTrigger);
 
@@ -205,8 +158,8 @@ namespace AlfaSubMod.Assets
                 ModelRoot = modelRoot,
                 NamedNodes = namedNodes,
                 RendererMaterialNames = rendererMatNames,
-                ExteriorCollider = exteriorCollider,
-                ExteriorColliders = exteriorColliders.ToArray(),
+                ExteriorCollider = exteriorColliders[0],
+                ExteriorColliders = exteriorColliders,
                 InteriorWalkColliders = walkColliders,
                 InteriorDryTrigger = dryTrigger,
                 MeshCount = bundle.MeshCount,
@@ -513,14 +466,13 @@ namespace AlfaSubMod.Assets
 
             // =========================================================================
             // 3. NUCLEAR REACTOR CATWALK, HELICAL ARC STAIR RAMPS & UNIFIED -1.26m C-09 AIRLOCK VESTIBULE
-            //    USER-FIX-92/94 + USER-FIX-107/108 + USER-FIX-101:
-            //      - Complete 7-sector-per-side annular Upper Catwalk fan (Walk_Reactor_UpperArc_L/R_1..7, R=2.66..3.78m)
-            //        + extended Walk_Reactor_EntryBridge (aft to Z_u = -13.25m) -> ZERO fall-through anywhere!
-            //      - Widened Upper Helical Arc Ramps (R_mid = 3.19m, sx = 1.06m -> R = 2.66..3.72m) flush at ±60 deg
-            //      - Symmetric Lower Helical Arc Stair Ramps (Walk_Reactor_LowerRamp_L/R_1..4, theta = ±70 -> ±24 deg,
-            //        Y_top = -2.43 -> -1.26m) + Walk_Reactor_To_Prawn_Tunnel extended forward to Z_u = -17.76m!
+            //    NEXT-14 + NEXT-15 + NEXT-20:
+            //      - Tightened Walk_Reactor_LowerDeck + hull-conforming Contain_ReactorBilge_* & Contain_ReactorUnderStair_*
+            //        eliminating curved lower hull wall & under-stair clipping!
+            //      - Retracted reactor pedestal skirt (R=1.56m) + widened 7-segment Lower Helical Arc Stair Ramps
+            //        (R_mid = 2.25m, sx = 1.28m -> R = [1.61..2.89m]) stepping seamlessly onto extended C-09 platform!
             // =========================================================================
-            AddBox("Walk_Reactor_LowerDeck", new Vector3(0f, -2.50f, -15.90f), new Vector3(7.50f, 0.14f, 7.60f));
+            AddBox("Walk_Reactor_LowerDeck", new Vector3(0f, -2.50f, -15.55f), new Vector3(6.30f, 0.14f, 7.10f));
             AddBox("Walk_Reactor_Catwalk_L", new Vector3(-3.26f, 0.00f, -14.70f), new Vector3(1.18f, 0.12f, 5.00f));
             AddBox("Walk_Reactor_Catwalk_R", new Vector3(+3.26f, 0.00f, -14.70f), new Vector3(1.18f, 0.12f, 5.00f));
             AddBox("Walk_Reactor_EntryBridge", new Vector3(0.00f, 0.00f, -12.555f), new Vector3(6.80f, 0.12f, 1.39f));
@@ -541,36 +493,36 @@ namespace AlfaSubMod.Assets
             AddRotatedWallOrRamp("Walk_Reactor_UpperArc_R_6", new Vector3(+1.9602f, 0.0000f, -13.0954f), new Vector3(1.120f, 0.120f, 0.980f), new Vector3(0.00f, -232.50f, 0.00f));
             AddRotatedWallOrRamp("Walk_Reactor_UpperArc_R_7", new Vector3(+1.2322f, 0.0000f, -12.6751f), new Vector3(1.120f, 0.120f, 0.980f), new Vector3(0.00f, -247.50f, 0.00f));
 
-            // Widened Upper Helical Stair Ramps (R_mid = 3.19m, sx = 1.06m -> R = [2.66 .. 3.72m], flush top at ±60 deg!)
-            AddRotatedWallOrRamp("Walk_Reactor_CatwalkEnd_L", new Vector3(-2.8423f,  0.0000f, -17.0982f), new Vector3(1.060f, 0.120f, 0.5400f), new Vector3( 0.00f, +153.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_CatwalkEnd_R", new Vector3(+2.8423f,  0.0000f, -17.0982f), new Vector3(1.060f, 0.120f, 0.5400f), new Vector3( 0.00f, -153.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_1", new Vector3(-2.6134f, -0.1995f, -17.4799f), new Vector3(1.060f, 0.120f, 0.5600f), new Vector3(+36.54f, +145.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_2", new Vector3(-2.3886f, -0.4652f, -17.7570f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, +138.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_3", new Vector3(-2.0727f, -0.7982f, -18.0690f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, +130.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_4", new Vector3(-1.7165f, -1.1332f, -18.3339f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, +122.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_1", new Vector3(+2.6134f, -0.1995f, -17.4799f), new Vector3(1.060f, 0.120f, 0.5600f), new Vector3(+36.54f, -145.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_2", new Vector3(+2.3886f, -0.4652f, -17.7570f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, -138.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_3", new Vector3(+2.0727f, -0.7982f, -18.0690f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, -130.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_4", new Vector3(+1.7165f, -1.1332f, -18.3339f), new Vector3(1.060f, 0.120f, 0.7250f), new Vector3(+36.54f, -122.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_Apron_L",      new Vector3(-1.2835f, -1.3200f, -18.5706f), new Vector3(1.060f, 0.120f, 0.6400f), new Vector3( 0.00f, +113.73f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_Apron_R",      new Vector3(+1.2835f, -1.3200f, -18.5706f), new Vector3(1.060f, 0.120f, 0.6400f), new Vector3( 0.00f, -113.73f, 0.00f));
+            // Widened Upper Helical Stair Ramps (R_mid = 3.22m, sx = 1.12m -> R = [2.66 .. 3.78m] flush to wall!)
+            AddRotatedWallOrRamp("Walk_Reactor_CatwalkEnd_L", new Vector3(-2.8690f,  0.0000f, -17.1100f), new Vector3(1.120f, 0.120f, 0.5400f), new Vector3( 0.00f, +153.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_CatwalkEnd_R", new Vector3(+2.8690f,  0.0000f, -17.1100f), new Vector3(1.120f, 0.120f, 0.5400f), new Vector3( 0.00f, -153.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_1", new Vector3(-2.6380f, -0.1995f, -17.4970f), new Vector3(1.120f, 0.120f, 0.5600f), new Vector3(+36.54f, +145.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_2", new Vector3(-2.4110f, -0.4652f, -17.7770f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, +138.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_3", new Vector3(-2.0920f, -0.7982f, -18.0930f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, +130.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_L_4", new Vector3(-1.7320f, -1.1332f, -18.3610f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, +122.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_1", new Vector3(+2.6380f, -0.1995f, -17.4970f), new Vector3(1.120f, 0.120f, 0.5600f), new Vector3(+36.54f, -145.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_2", new Vector3(+2.4110f, -0.4652f, -17.7770f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, -138.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_3", new Vector3(+2.0920f, -0.7982f, -18.0930f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, -130.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_SideRamp_R_4", new Vector3(+1.7320f, -1.1332f, -18.3610f), new Vector3(1.120f, 0.120f, 0.7250f), new Vector3(+36.54f, -122.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_Apron_L",      new Vector3(-1.2950f, -1.3200f, -18.5750f), new Vector3(1.120f, 0.120f, 0.6400f), new Vector3( 0.00f, +113.73f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_Apron_R",      new Vector3(+1.2950f, -1.3200f, -18.5750f), new Vector3(1.120f, 0.120f, 0.6400f), new Vector3( 0.00f, -113.73f, 0.00f));
 
-            // [A2-04] Widened & densified 7-segment Lower Helical Arc Stair Ramps (R_mid = 2.58m, sx = 0.860m -> R = [2.15..3.01m],
+            // NEXT-15: Widened 7-segment Lower Helical Arc Stair Ramps (R_mid = 2.26m, sx = 1.260m -> R = [1.63..2.89m],
             // theta = 70.5 -> 21.5 deg, ascending Y_top = -2.435 -> -1.260m with gentle 0.168m sub-step delta!)
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_1", new Vector3(-2.3749f, -2.4040f, -16.6581f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +157.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_2", new Vector3(-2.2343f, -2.2362f, -16.9400f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +150.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_3", new Vector3(-2.0605f, -2.0683f, -17.2027f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +143.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_4", new Vector3(-1.8559f, -1.9005f, -17.4422f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +136.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_5", new Vector3(-1.6236f, -1.7326f, -17.6550f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +129.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_6", new Vector3(-1.3672f, -1.5647f, -17.8380f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +122.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_7", new Vector3(-1.0904f, -1.3969f, -17.9883f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, +115.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_1", new Vector3(+2.3749f, -2.4040f, -16.6581f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -157.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_2", new Vector3(+2.2343f, -2.2362f, -16.9400f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -150.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_3", new Vector3(+2.0605f, -2.0683f, -17.2027f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -143.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_4", new Vector3(+1.8559f, -1.9005f, -17.4422f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -136.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_5", new Vector3(+1.6236f, -1.7326f, -17.6550f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -129.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_6", new Vector3(+1.3672f, -1.5647f, -17.8380f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -122.00f, 0.00f));
-            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_7", new Vector3(+1.0904f, -1.3969f, -17.9883f), new Vector3(0.860f, 0.120f, 0.5771f), new Vector3(-28.04f, -115.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_1", new Vector3(-2.0803f, -2.4040f, -16.5331f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +157.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_2", new Vector3(-1.9572f, -2.2362f, -16.7800f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +150.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_3", new Vector3(-1.8049f, -2.0683f, -17.0101f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +143.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_4", new Vector3(-1.6257f, -1.9005f, -17.2199f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +136.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_5", new Vector3(-1.4223f, -1.7326f, -17.4063f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +129.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_6", new Vector3(-1.1976f, -1.5647f, -17.5666f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +122.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_L_7", new Vector3(-0.9551f, -1.3969f, -17.6982f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, +115.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_1", new Vector3(+2.0803f, -2.4040f, -16.5331f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -157.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_2", new Vector3(+1.9572f, -2.2362f, -16.7800f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -150.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_3", new Vector3(+1.8049f, -2.0683f, -17.0101f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -143.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_4", new Vector3(+1.6257f, -1.9005f, -17.2199f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -136.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_5", new Vector3(+1.4223f, -1.7326f, -17.4063f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -129.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_6", new Vector3(+1.1976f, -1.5647f, -17.5666f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -122.00f, 0.00f));
+            AddRotatedWallOrRamp("Walk_Reactor_LowerRamp_R_7", new Vector3(+0.9551f, -1.3969f, -17.6982f), new Vector3(1.260f, 0.120f, 0.5950f), new Vector3(-28.04f, -115.00f, 0.00f));
 
             // [A2-04] Outer curved anti-fall guardrails along R ≈ 3.02m of Lower Helical Stairs (sx = 0.08m, sy = 0.88m, sloped)
             AddRotatedWallOrRamp("Solid_ReactorLowerRail_L_1", new Vector3(-2.7825f, -2.0141f, -16.8239f), new Vector3(0.080f, 0.880f, 0.4709f), new Vector3(-24.46f, +157.12f, 0.00f));
@@ -582,18 +534,23 @@ namespace AlfaSubMod.Assets
             AddRotatedWallOrRamp("Solid_ReactorLowerRail_R_3", new Vector3(+2.4316f, -1.6903f, -17.4411f), new Vector3(0.080f, 0.880f, 0.4709f), new Vector3(-24.46f, -143.62f, 0.00f));
             AddRotatedWallOrRamp("Solid_ReactorLowerRail_R_4", new Vector3(+2.2042f, -1.5285f, -17.7144f), new Vector3(0.080f, 0.880f, 0.4709f), new Vector3(-24.46f, -136.88f, 0.00f));
 
-            // Unified flush Y_top = -1.26m depressed center corridor + C-09 platform extended forward to Z_u = -17.76m!
-            AddBox("Walk_Reactor_To_Prawn_Tunnel", new Vector3(0f, -1.32f, -19.50f), new Vector3(2.28f, 0.12f, 3.48f));
-            AddBox("Solid_Vestibule_Wall_L", new Vector3(-1.40f, +0.20f, -19.71f), new Vector3(0.68f, 2.90f, 1.42f));
-            AddBox("Solid_Vestibule_Wall_R", new Vector3(+1.40f, +0.20f, -19.71f), new Vector3(0.68f, 2.90f, 1.42f));
-            AddBox("Solid_Vestibule_Roof",   new Vector3(0.00f, +1.72f, -19.65f), new Vector3(3.60f, 0.28f, 1.90f));
+            // Unified flush Y_top = -1.26m depressed center corridor + C-09 platform extended forward to Z_u = -17.24m for widened lower stairs!
+            // Keep the approach narrow until the two sloping flights reach deck height.
+            // A full-width rectangular lip intersects a climbing capsule at ~34 degrees.
+            AddBox("Walk_Reactor_To_Prawn_Tunnel", new Vector3(0f, -1.32f, -19.69f), new Vector3(2.32f, 0.12f, 3.10f));
+            AddBox("Walk_Reactor_LandingNose", new Vector3(0f, -1.32f, -17.72f), new Vector3(1.22f, 0.12f, 0.96f));
+            AddBox("Walk_Reactor_LandingJoin", new Vector3(0f, -1.32f, -17.965f), new Vector3(1.58f, 0.12f, 0.43f));
+            AddBox("Walk_Reactor_LandingFlare", new Vector3(0f, -1.32f, -18.095f), new Vector3(1.88f, 0.12f, 0.17f));
+            AddBox("Solid_Vestibule_Wall_L", new Vector3(-1.40f, +0.20f, -19.52f), new Vector3(0.68f, 2.90f, 1.24f));
+            AddBox("Solid_Vestibule_Wall_R", new Vector3(+1.40f, +0.20f, -19.52f), new Vector3(0.68f, 2.90f, 1.24f));
+            AddBox("Solid_Vestibule_Roof",   new Vector3(0.00f, +1.72f, -19.52f), new Vector3(3.60f, 0.28f, 1.46f));
 
             // =========================================================================
             // 4. PRAWN SPHERICAL DOCKING BAY ANNULAR CATWALK (Flush Y_top = -1.26m matching C-09 1:1!)
-            //    [A2-01] Extended Walk_PrawnBay_Catwalk_Fwd to Z = -20.95 (sz = 1.46 -> Z=[-21.68..-20.22])
-            //    closing the 0.46m floor gap to Solid_PrawnBay_FwdBulkhead!
+            //    NEXT-20: Extended Walk_PrawnBay_Catwalk_Fwd forward to Z = -20.88 (sz = 1.64 -> Z=[-21.70..-20.06])
+            //    meeting the recessed Z = -20.08m C-09 Aft Double Door with 0.0mm seam!
             // =========================================================================
-            AddBox("Walk_PrawnBay_Catwalk_Fwd", new Vector3(0f, -1.32f, -20.95f), new Vector3(5.40f, 0.12f, 1.46f));
+            AddBox("Walk_PrawnBay_Catwalk_Fwd", new Vector3(0f, -1.32f, -20.88f), new Vector3(5.40f, 0.12f, 1.64f));
             AddBox("Walk_PrawnBay_Catwalk_Aft", new Vector3(0f, -1.32f, -25.10f), new Vector3(5.40f, 0.12f, 1.40f));
             AddBox("Walk_PrawnBay_Catwalk_L", new Vector3(-2.12f, -1.32f, -23.00f), new Vector3(1.66f, 0.12f, 5.40f));
             AddBox("Walk_PrawnBay_Catwalk_R", new Vector3(+2.12f, -1.32f, -23.00f), new Vector3(1.66f, 0.12f, 5.40f));
@@ -611,11 +568,11 @@ namespace AlfaSubMod.Assets
             AddBox("Solid_Bulkhead_X42_CenterPillar", new Vector3(0.00f, 0.0f, -12.00f), new Vector3(1.80f, 6.40f, 0.24f));
             AddBox("Solid_Bulkhead_X42_OuterPier_L", new Vector3(-3.22f, 0.0f, -12.00f), new Vector3(1.12f, 6.40f, 0.24f));
             AddBox("Solid_Bulkhead_X42_OuterPier_R", new Vector3(+3.22f, 0.0f, -12.00f), new Vector3(1.12f, 6.40f, 0.24f));
-            // Bulkhead_X50 (Reactor Aft Z=-19.22 & Prawn Bay Fwd Z=-20.22) solid flanks sealing 100% of the blind wedge outside C-09!
+            // Bulkhead_X50 (Reactor Aft Z=-19.22 & Prawn Bay Fwd recessed to Z=-20.06 for NEXT-20!) solid flanks sealing 100% of the blind wedge outside C-09!
             AddBox("Solid_Reactor_AftBulkhead_L", new Vector3(-2.65f, 0.0f, -19.22f), new Vector3(2.74f, 6.40f, 0.28f));
             AddBox("Solid_Reactor_AftBulkhead_R", new Vector3(+2.65f, 0.0f, -19.22f), new Vector3(2.74f, 6.40f, 0.28f));
-            AddBox("Solid_PrawnBay_FwdBulkhead_L", new Vector3(-2.35f, 0.0f, -20.22f), new Vector3(2.34f, 5.80f, 0.28f));
-            AddBox("Solid_PrawnBay_FwdBulkhead_R", new Vector3(+2.35f, 0.0f, -20.22f), new Vector3(2.34f, 5.80f, 0.28f));
+            AddBox("Solid_PrawnBay_FwdBulkhead_L", new Vector3(-2.35f, 0.0f, -20.06f), new Vector3(2.34f, 5.80f, 0.24f));
+            AddBox("Solid_PrawnBay_FwdBulkhead_R", new Vector3(+2.35f, 0.0f, -20.06f), new Vector3(2.34f, 5.80f, 0.24f));
 
             // 30 Super-Deep Warehouse 3-Tier Hull-Flush Locker Banks (15 Port + 15 Stbd, Z = -10.04 .. +6.72m; inner aisle face at |X|=1.66m!)
             AddBox("Solid_Lockers_Bank_Port", new Vector3(+2.68f, -1.30f, -1.66f), new Vector3(2.04f, 2.25f, 16.76f));
@@ -642,7 +599,7 @@ namespace AlfaSubMod.Assets
             // USER-FIX-40: Slimmed C-14 Reactor 3+3 PowerCell & 8-Slot Upgrade Dual Cabinets (|X|<=0.88m -> >=50mm clear of BOTH X=42m doorways!)
             AddBox("Solid_C14_ReactorDualCabinets", new Vector3(0.00f, -1.56f, -12.50f), new Vector3(1.76f, 1.76f, 0.52f));
             // Forward Warehouse Smart Terminal & Prawn Bay Wall Arm Rack (Aft Pedestal & Floor Prawn Pedestals removed per user request!)
-            AddBox("Solid_LogisticsTerminal_Fwd", new Vector3(-1.42f, -1.75f, +7.30f), new Vector3(0.56f, 1.38f, 0.56f));
+            AddBox("Solid_LogisticsTerminal_Fwd", new Vector3(-2.02f, -1.75f, +7.61f), new Vector3(0.56f, 1.38f, 0.40f));
             AddBox("Solid_PrawnArmRack",          new Vector3(+2.66f, +0.15f, -23.00f), new Vector3(0.28f, 1.28f, 1.62f));
 
             // P0-03: Replace PhysX sphere-inflating CapsuleCollider (which hung -0.53m into Lower Torpedo Bay!) with 4 crossed
@@ -664,8 +621,8 @@ namespace AlfaSubMod.Assets
             AddBox("Solid_ScannerRoom_Table",   new Vector3(0.00f, +0.48f, 13.00f), new Vector3(1.52f, 0.84f, 2.24f));
             AddBox("Solid_ScannerRoom_Table_B", new Vector3(0.00f, +0.48f, 13.00f), new Vector3(2.24f, 0.84f, 1.52f));
 
-            // USER-FIX-54/55/70: Single Unified Port Wing Pedestal (-2.72, 0.54, +20.95, top Y=1.02 < 1.22 HUD -> 0 click block!) + single-row C-04 pedestals!
-            AddBox("Solid_BridgeWing_Port", new Vector3(-2.72f, 0.54f, 20.95f), new Vector3(0.62f, 0.96f, 0.62f));
+            // NEXT-43: Enlarged Unified Port Wing Pedestal (-2.72, 0.52, +20.75, sz=1.50m matching 4x2 HUD cowl, top Y=0.98 < 1.22 HUD -> 0 click block!) + single-row C-04 pedestals!
+            AddBox("Solid_BridgeWing_Port", new Vector3(-2.72f, 0.52f, 20.75f), new Vector3(0.58f, 0.92f, 1.50f));
             AddBox("Solid_HoloPedestal_Stbd", new Vector3(-2.72f, 0.54f, 19.45f), new Vector3(0.74f, 0.96f, 0.74f));
             AddBox("Solid_NoiseRadar_Port", new Vector3(+2.75f, 0.54f, 21.05f), new Vector3(0.74f, 0.96f, 0.74f));
 
@@ -677,14 +634,14 @@ namespace AlfaSubMod.Assets
             AddBox("Solid_BridgeGangwayRail_L",   new Vector3(-0.68f, 0.46f, 21.56f), new Vector3(0.08f, 0.80f, 0.45f));
             AddBox("Solid_BridgeGangwayRail_R",   new Vector3(+0.68f, 0.46f, 21.56f), new Vector3(0.08f, 0.80f, 0.45f));
 
-            // Giant Nuclear Reactor Containment Core (USER-FIX-101: Z=-15.65, R=2.02m tightened for Lower Helical Stairs R=2.22..2.65m!)
+            // NEXT-15: Retracted Nuclear Reactor Containment Core (Z=-15.65, R=1.56m freeing wide R=1.66..2.82m Lower Helical Stairs!)
             var rxGo = new GameObject("Solid_ReactorCore_Containment");
             rxGo.transform.SetParent(colRoot.transform, false);
             rxGo.transform.localPosition = new Vector3(0f, -0.30f, -15.65f);
             rxGo.layer = 0;
             var rxCap = rxGo.AddComponent<CapsuleCollider>();
             rxCap.direction = 1; // Y-axis
-            rxCap.radius = 2.02f;
+            rxCap.radius = 1.56f;
             rxCap.height = 5.60f;
             list.Add(rxCap);
 
@@ -721,12 +678,16 @@ namespace AlfaSubMod.Assets
             };
             for (int pk = 0; pk < 8; pk++)
             {
+                if (pk == 4) continue; // Ladder opening in the aft balustrade.
                 float angDeg = pk * 45f;
                 float rad = angDeg * Mathf.Deg2Rad;
                 float px = Mathf.Sin(rad) * 1.58f;
                 float pz = -23.00f + Mathf.Cos(rad) * 1.58f;
                 AddRotatedBox(prawnRailNames[pk], new Vector3(px, -0.76f, pz), new Vector3(1.24f, 0.98f, 0.08f), angDeg);
             }
+
+            AddBox("Solid_PrawnRail_Aft_L", new Vector3(-0.54f, -0.76f, -24.58f), new Vector3(0.16f, 0.98f, 0.08f));
+            AddBox("Solid_PrawnRail_Aft_R", new Vector3(+0.54f, -0.76f, -24.58f), new Vector3(0.16f, 0.98f, 0.08f));
 
             // =========================================================================
             // 6. WATERTIGHT TAPER-CONFORMING INTERIOR CONTAINMENT SHELL
@@ -737,6 +698,30 @@ namespace AlfaSubMod.Assets
             AddBox("Contain_Wall_Right", new Vector3(+3.86f, 0.0f, 3.30f), new Vector3(0.22f, 6.80f, 45.20f));
             AddRotatedBox("Contain_BowCheek_L", new Vector3(-3.18f, 0.0f, 24.30f), new Vector3(2.60f, 6.20f, 0.24f), -62f);
             AddRotatedBox("Contain_BowCheek_R", new Vector3(+3.18f, 0.0f, 24.30f), new Vector3(2.60f, 6.20f, 0.24f), +62f);
+
+            // NEXT-14: Hull-conforming Reactor Lower-Deck bilge chines & under-stair pocket seals (prevents walking through curved lower hull or under upper helical stairs!)
+            AddRotatedWallOrRamp("Contain_ReactorBilge_L",      new Vector3(-3.52f, -1.48f, -15.57f), new Vector3(0.16f, 2.24f, 7.26f), new Vector3(0f, 0f, -12f));
+            AddRotatedWallOrRamp("Contain_ReactorBilge_R",      new Vector3(+3.52f, -1.48f, -15.57f), new Vector3(0.16f, 2.24f, 7.26f), new Vector3(0f, 0f, +12f));
+            // Keep the pocket sealed down to -2.49 m, with its top below the crossing ramp.
+            AddRotatedWallOrRamp("Contain_ReactorUnderStair_L", new Vector3(-2.93f, -1.72f, -18.40f), new Vector3(0.14f, 1.54f, 2.18f), new Vector3(0f, +42f, 0f));
+            AddRotatedWallOrRamp("Contain_ReactorUnderStair_R", new Vector3(+2.93f, -1.72f, -18.40f), new Vector3(0.14f, 1.54f, 2.18f), new Vector3(0f, -42f, 0f));
+
+            // Close the outer arc above both flights. These overlapping tangents sit
+            // outside the 3.22m ramp centreline and follow the rounded pressure wall.
+            for (int side = -1; side <= 1; side += 2)
+            {
+                for (int segment = 0; segment < 10; segment++)
+                {
+                    float degrees = 24f + 6f * segment;
+                    float theta = degrees * Mathf.Deg2Rad;
+                    const float radius = 3.84f;
+                    Vector3 normal = new Vector3(side * Mathf.Sin(theta), 0f, -Mathf.Cos(theta));
+                    Vector3 center = new Vector3(0f, 0.58f, -15.65f) + radius * normal;
+                    float yaw = Mathf.Atan2(normal.x, normal.z) * Mathf.Rad2Deg;
+                    AddRotatedWallOrRamp($"Contain_ReactorOuterStair_{side}_{segment}", center,
+                        new Vector3(0.45f, 3.28f, 0.12f), new Vector3(0f, yaw, 0f));
+                }
+            }
 
             AddBox("Contain_PrawnWall_Left", new Vector3(-2.78f, 0.0f, -23.0f), new Vector3(0.22f, 5.20f, 5.60f));
             AddBox("Contain_PrawnWall_Right", new Vector3(+2.78f, 0.0f, -23.0f), new Vector3(0.22f, 5.20f, 5.60f));
@@ -774,6 +759,22 @@ namespace AlfaSubMod.Assets
             AddBox("Contain_Ceiling", new Vector3(0f, 3.35f, 3.30f), new Vector3(7.80f, 0.24f, 45.20f));
             AddBox("Contain_PrawnCeiling", new Vector3(0f, 2.75f, -23.0f), new Vector3(5.40f, 0.24f, 5.60f));
             AddBox("Contain_KeelFloor", new Vector3(0f, -3.10f, 3.30f), new Vector3(7.40f, 0.24f, 45.20f));
+            // Tangent facets follow the screen across its full accessible height.
+            const float screenRadius = 3.73f;
+            for (int band = -3; band <= 3; band++)
+            {
+                float elevation = 13f * band;
+                float pitch = elevation * Mathf.Deg2Rad;
+                for (int sector = -6; sector <= 6; sector++)
+                {
+                    float yaw = sector * 15f;
+                    Quaternion rotation = Quaternion.Euler(-elevation, yaw, 0f);
+                    Vector3 center = new Vector3(0f, 0f, 22f) + rotation * Vector3.forward * screenRadius;
+                    float width = 2f * screenRadius * Mathf.Cos(pitch) * Mathf.Tan(7.5f * Mathf.Deg2Rad) + 0.07f;
+                    AddRotatedWallOrRamp($"Contain_ARScreen_{band}_{sector}", center,
+                        new Vector3(width, 0.92f, 0.10f), rotation.eulerAngles);
+                }
+            }
             AddBox("Contain_BowStop", new Vector3(0f, 0.0f, 25.80f), new Vector3(6.40f, 6.20f, 0.25f));
             AddBox("Contain_SternStop", new Vector3(0f, 0.0f, -25.78f), new Vector3(5.20f, 5.20f, 0.25f));
 

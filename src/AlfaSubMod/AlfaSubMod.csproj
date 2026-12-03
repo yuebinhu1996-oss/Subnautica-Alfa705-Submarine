@@ -4,7 +4,7 @@
     <TargetFramework>net472</TargetFramework>
     <AssemblyName>AlfaSubMod</AssemblyName>
     <RootNamespace>AlfaSubMod</RootNamespace>
-    <Version>0.1.0</Version>
+    <Version>1.2.0</Version>
     <LangVersion>11</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <RestoreAdditionalProjectSources>
@@ -16,10 +16,11 @@
     <SubnauticaDir Condition="'$(SubnauticaDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Subnautica</SubnauticaDir>
     <BepInExDir>$(SubnauticaDir)\BepInEx</BepInExDir>
     <ManagedDir>$(SubnauticaDir)\Subnautica_Data\Managed</ManagedDir>
-    <DeployToGame Condition="'$(DeployToGame)' == ''">true</DeployToGame>
+    <DeployToGame Condition="'$(DeployToGame)' == ''">false</DeployToGame>
   </PropertyGroup>
 
   <ItemGroup>
+    <EmbeddedResource Include="Assets/AlfaExteriorHull.bin" LogicalName="AlfaExteriorHull.bin" />
     <PackageReference Include="BepInEx.Analyzers" Version="1.*" PrivateAssets="all" />
     <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.2" PrivateAssets="all" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />

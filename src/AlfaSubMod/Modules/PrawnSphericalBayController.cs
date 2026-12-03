@@ -55,7 +55,7 @@ namespace AlfaSubMod.Modules
 
         private sealed class AlfaPrawnBayHandTarget : HandTarget, IHandTarget
         {
-            public string StaticHoverText = "Interact";
+            private static string DefaultHoverText => AlfaLoc.Pick("Interact", "交互", "Взаимодействовать");
             public Func<string> DynamicHoverText;
             public Func<string> DynamicSubscript;
             public Action OnLeftClick;
@@ -72,7 +72,7 @@ namespace AlfaSubMod.Modules
             {
                 if (HandReticle.main != null)
                 {
-                    string mainTxt = DynamicHoverText != null ? DynamicHoverText() : StaticHoverText;
+                    string mainTxt = DynamicHoverText != null ? DynamicHoverText() : DefaultHoverText;
                     string subTxt = DynamicSubscript != null ? DynamicSubscript() : string.Empty;
                     HandReticle.main.SetText(HandReticle.TextType.Hand, mainTxt ?? string.Empty, false, GameInput.Button.LeftHand);
                     HandReticle.main.SetText(HandReticle.TextType.HandSubscript, subTxt ?? string.Empty, false, GameInput.Button.None);
@@ -100,8 +100,10 @@ namespace AlfaSubMod.Modules
         public Transform outerPetalLeft;
         public Transform outerPetalRight;
         public Transform innerBlastGate;
+        public Transform reactorAirlockFwdLeftGate;
         public Transform reactorAirlockFwdGate;
         public Transform reactorTunnelVaultGate;
+        public Transform reactorAirlockAftRightGate;
 
         [Header("Docking Anchors & 4 Extended Claw Arms")]
         public Transform prawnDockCenter;
@@ -113,8 +115,10 @@ namespace AlfaSubMod.Modules
         private Quaternion _petalRBaseRot = Quaternion.identity;
         private Quaternion _innerGateBaseRot = Quaternion.identity;
         private Vector3 _innerGateBasePos;
+        private Quaternion _airlockFwdLeftBaseRot = Quaternion.identity;
         private Quaternion _airlockFwdGateBaseRot = Quaternion.identity;
         private Quaternion _vaultGateBaseRot = Quaternion.identity;
+        private Quaternion _airlockAftRightBaseRot = Quaternion.identity;
         private readonly Quaternion[] _clawBaseRots = new Quaternion[4];
         private float _airlockManualFwdTarget = 0f;
         private float _airlockManualAftTarget = 0f;
@@ -142,12 +146,15 @@ namespace AlfaSubMod.Modules
         private bool _dropPlayerInside;
         private bool _initialized;
         private bool _officialArmsRequested;
+        private BaseUpgradeConsoleGeometry _nativeVehicleConsole;
+        private Exosuit _nativeConsoleVehicle;
+        private float _nativeConsoleRefresh;
         private readonly List<GameObject> _mountedOfficialRackArms = new List<GameObject>(4);
         private readonly Collider[] _individualRackArmTriggers = new Collider[4];
         private bool _armSwapBusy;
         private bool _lastSyncedDockedState;
         private BaySequenceState _lastSyncedBayState = BaySequenceState.IdleEmpty;
-        private bool _lastSyncedLangZh;
+        private string _lastSyncedLanguage;
         private bool _hasSyncedConsoleStateOnce;
         private bool _hasBuiltWallUguiScreens;
 
@@ -181,6 +188,23 @@ namespace AlfaSubMod.Modules
         private float _seatedInputGraceTimer;
         private bool _wasPlayerInBayPrawn;
         private readonly RaycastHit[] _seabedCheckHits = new RaycastHit[16];
+
+        // NEXT-36 & NEXT-18: Bottom Blast Gate Personnel Ingress/Egress, Walkable Safety Deck & Aft Straight Boarding Ladder
+        private BoxCollider _bottomGateWalkDeckCollider;
+        private Collider _bottomGateExteriorTrigger;
+        private Collider _bottomGateInteriorTrigger;
+        private Collider _bottomGateInteriorPanelTrigger;
+        private Collider _fallbackBoardingLadderBottomTrigger;
+        private Collider _fallbackBoardingLadderTopTrigger;
+        private GameObject _proceduralBoardingLadderRoot;
+        private Material _proceduralLadderTiMat;
+        private Material _proceduralLadderCyanMat;
+        private bool _isPersonnelGateTransiting;
+        private bool _isBoardingLadderClimbing;
+        private float _lastPersonnelGateInteractTime = -10f;
+
+        public bool IsPersonnelTransitActive => _isPersonnelGateTransiting || _isBoardingLadderClimbing;
+        public bool IsBottomWalkDeckActive => _bottomGateWalkDeckCollider != null && _bottomGateWalkDeckCollider.enabled;
 
         // WorldSpace uGUI Screen 1: WallHUD_Storage (980x620px)
         private TextMeshProUGUI _storageHeaderTitleText;
@@ -271,6 +295,7 @@ namespace AlfaSubMod.Modules
             EnsureC09AirlockSealColliders();
             EnsureFourExtendedClawArms();
             EnsureVentralGlideSlopeBeacon();
+            EnsureBottomGatePersonnelAccessAndBoardingLadder();
             CreateCatwalkTerminals();
             EnsureFlushWallScreensAndStatusOverlays();
             ApplyMechanicalAnimations();
@@ -278,13 +303,68 @@ namespace AlfaSubMod.Modules
         }
 
         /// <summary>
-        /// P1-04 (#543) + Iter 27: Builds solid Layer-0 physical seal colliders for both lowered Z=-1.26m C-09
-        /// Spacecraft Airlock Vestibule doors (Z=-18.92 Fwd & Z=-20.42 Aft, clear height Y=[-1.26..+0.87m]).
+        /// P1-04 (#543) + NEXT-20: Builds solid Layer-0 physical seal colliders for both lowered Z=-1.26m C-09
+        /// Spacecraft Airlock Vestibule doors (Z=-18.92 Fwd & recessed Z=-20.08 Aft, clear height Y=[-1.26..+0.87m]).
         /// </summary>
+        private IEnumerator MountNativeVehicleConsole()
+        {
+            GameObject piece = null;
+            yield return AlfaVanillaReuseLibrary.LoadBasePiecePrefabAsync(Base.Piece.MoonpoolUpgradeConsoleShort, p => piece = p);
+            if (piece == null)
+                yield return AlfaVanillaReuseLibrary.LoadBasePiecePrefabAsync(Base.Piece.MoonpoolUpgradeConsole, p => piece = p);
+            var source = piece != null ? piece.GetComponentInChildren<BaseUpgradeConsoleGeometry>(true) : null;
+            if (source == null || source.fabricator == null || source.subNameInput == null)
+            {
+                Debug.LogWarning("[Alfa] Native moonpool upgrade console geometry unavailable.");
+                yield break;
+            }
+            var mount = new GameObject("PrawnBay_VehicleUpgradeConsole").transform;
+            mount.SetParent(transform, false);
+            mount.localPosition = new Vector3(0.92f, 0.03f, -25.70f);
+            mount.localRotation = Quaternion.LookRotation(new Vector3(0.33f, 0f, -0.94f));
+            var clone = AlfaVanillaReuseLibrary.CloneInactiveSafe(source.gameObject, mount, "Vanilla_VehicleUpgradeConsole");
+            var console = clone.GetComponent<BaseUpgradeConsoleGeometry>();
+            // Keep the native crafter, naming/color input and vehicle status panel. This bay
+            // supplies its own docking state rather than a Base.Face and VehicleDockingBay.
+            console.enabled = false;
+            var logic = clone.GetComponent<CrafterLogic>() ?? clone.AddComponent<CrafterLogic>();
+            console.fabricator.crafterLogic = logic; // Crafter.Awake reads this serialized reference.
+            console.fabricator.powerRelay = GetComponent<PowerRelay>();
+            var uiFacing = clone.transform.InverseTransformDirection(console.subNameInput.transform.forward);
+            var up = clone.transform.InverseTransformDirection(console.subNameInput.transform.up);
+            clone.transform.localRotation = Quaternion.Inverse(Quaternion.LookRotation(uiFacing, up));
+            if (!AlfaVanillaReuseLibrary.FitCloneToBox(clone, mount, new Vector3(1.65f, 1.35f, 0.46f)))
+            {
+                Destroy(mount.gameObject);
+                yield break;
+            }
+            _nativeVehicleConsole = console;
+            AlfaVanillaReuseLibrary.RebindToSubSkyApplier(clone, transform);
+            clone.SetActive(true);
+            SyncVehicleConsole(true);
+        }
+
+        private void SyncVehicleConsole(bool force)
+        {
+            if (_nativeVehicleConsole == null) return;
+            if (force || _nativeConsoleVehicle != DockedPrawn)
+            {
+                _nativeConsoleVehicle = DockedPrawn;
+                _nativeVehicleConsole.subNameInput.SetTarget(DockedPrawn != null ? DockedPrawn.subName : null);
+                force = true;
+            }
+            if (force || Time.unscaledTime >= _nativeConsoleRefresh)
+            {
+                _nativeConsoleRefresh = Time.unscaledTime + 1f;
+                if (_nativeVehicleConsole.infoPanel != null)
+                    _nativeVehicleConsole.infoPanel.text = _nativeVehicleConsole.GetVehicleInfo(DockedPrawn);
+            }
+        }
+
         private void EnsureC09AirlockSealColliders()
         {
             _c09AirlockSealFwd = CreateOrFindAirlockSeal("C09_AirlockSeal_Fwd", new Vector3(0f, -0.20f, -18.92f));
-            _c09AirlockSealAft = CreateOrFindAirlockSeal("C09_AirlockSeal_Aft", new Vector3(0f, -0.20f, -20.42f));
+            _c09AirlockSealAft = CreateOrFindAirlockSeal("C09_AirlockSeal_Aft", new Vector3(0f, -0.20f, -20.08f));
             if (_c09AirlockSealFwd != null) _c09AirlockSealFwd.enabled = ReactorAirlockFwdGateOpen01 < 0.5f;
             if (_c09AirlockSealAft != null) _c09AirlockSealAft.enabled = ReactorVaultGateOpen01 < 0.5f;
         }
@@ -319,6 +399,7 @@ namespace AlfaSubMod.Modules
                 _officialArmsRequested = true;
                 StartCoroutine(MountOfficialVanillaPrawnArmsRoutine());
                 StartCoroutine(MountVanillaBayTerminalsAndClampTrimRoutine());
+                StartCoroutine(MountNativeVehicleConsole());
             }
         }
 
@@ -622,7 +703,7 @@ namespace AlfaSubMod.Modules
             RectTransform bodyRt = BuildBayScreenScaffold(
                 canvasRt,
                 AlfaLoc.Get("Alfa_Prawn_StorageHeader"),
-                AlfaLoc.Pick("[LMB] OPEN CARGO (PDA)  •  [R] OFFLOAD ALL TO SMART LOGISTICS", "[左键] 打开货舱 (PDA)  •  [R] 一键转入智能物流仓"),
+                AlfaLoc.Pick("[LMB] OPEN CARGO (PDA)  •  [R] OFFLOAD ALL TO SMART LOGISTICS", "[左键] 打开货舱 (PDA)  •  [R] 一键转入智能物流仓", "[ЛКМ] ОТКРЫТЬ ТРЮМ (КПК)  •  [R] ВЫГРУЗИТЬ ВСЁ НА СКЛАД"),
                 out _storageHeaderTitleText,
                 out _storageStatusPillBg,
                 out _storageStatusPillText,
@@ -807,7 +888,7 @@ namespace AlfaSubMod.Modules
             RectTransform bodyRt = BuildBayScreenScaffold(
                 canvasRt,
                 AlfaLoc.Get("Alfa_Prawn_StatusHeader"),
-                AlfaLoc.Pick("CLICK SCREEN TO BOARD & LAUNCH EXOSUIT", "点击屏幕登机并向下弹射海虾号"),
+                AlfaLoc.Pick("CLICK SCREEN TO BOARD & LAUNCH EXOSUIT", "点击屏幕登机并向下弹射海虾号", "НАЖМИТЕ НА ЭКРАН, ЧТОБЫ СЕСТЬ В «КРАБ» И ВЫЙТИ ИЗ ДОКА"),
                 out _statusHeaderTitleText,
                 out _statusPillBg,
                 out _statusPillText,
@@ -815,13 +896,13 @@ namespace AlfaSubMod.Modules
 
             // Left Radial360 Gauge: HULL INTEGRITY
             BuildRadialTelemetryGauge(
-                bodyRt, "HullIntegrityGauge", AlfaLoc.Pick("HULL INTEGRITY", "机甲壳体完整度"),
+                bodyRt, "HullIntegrityGauge", AlfaLoc.Pick("HULL INTEGRITY", "机甲壳体完整度", "ПРОЧНОСТЬ КОРПУСА"),
                 new Vector2(-304f, 18f),
                 out _statusHullRadialFill, out _statusHullValueText, out _statusHullCaptionText);
 
             // Right Radial360 Gauge: POWER CELLS
             BuildRadialTelemetryGauge(
-                bodyRt, "PowerCellsGauge", AlfaLoc.Pick("POWER CELLS", "动力电池电量"),
+                bodyRt, "PowerCellsGauge", AlfaLoc.Pick("POWER CELLS", "动力电池电量", "ЭНЕРГОЯЧЕЙКИ"),
                 new Vector2(+304f, 18f),
                 out _statusPowerRadialFill, out _statusPowerValueText, out _statusPowerCaptionText);
 
@@ -960,7 +1041,7 @@ namespace AlfaSubMod.Modules
             RectTransform bodyRt = BuildBayScreenScaffold(
                 canvasRt,
                 AlfaLoc.Get("Alfa_Prawn_UpgradeHeader"),
-                AlfaLoc.Pick("CLICK SCREEN FOR MODULES (PDA)  •  AIM AT STARBOARD RACK TO SWAP ARMS", "点击屏幕管理升级模块 (PDA)  •  瞄准右舷挂架左键/R换装机械臂"),
+                AlfaLoc.Pick("CLICK SCREEN FOR MODULES (PDA)  •  AIM AT STARBOARD RACK TO SWAP ARMS", "点击屏幕管理升级模块 (PDA)  •  瞄准右舷挂架左键/R换装机械臂", "НАЖМИТЕ НА ЭКРАН ДЛЯ ВЫБОРА МОДУЛЕЙ (КПК)  •  СМЕНА РУК — НА ПРАВОЙ СТОЙКЕ"),
                 out _upgradeHeaderTitleText,
                 out _upgradeStatusPillBg,
                 out _upgradeStatusPillText,
@@ -1131,7 +1212,7 @@ namespace AlfaSubMod.Modules
         private void SyncVanillaBayConsoleStatusText()
         {
             bool docked = HasDockedPrawn && DockedPrawn != null;
-            bool isZh = AlfaLoc.IsChineseLanguage();
+            string currentLanguage = Language.main?.GetCurrentLanguage();
             Color pillBgCol = docked
                 ? new Color(0.06f, 0.36f, 0.28f, 0.94f)
                 : AlfaVanillaUiTheme.CardIdleFill;
@@ -1139,8 +1220,8 @@ namespace AlfaSubMod.Modules
                 ? AlfaVanillaUiTheme.AccentEmerald
                 : AlfaVanillaUiTheme.TextMuted;
             string pillStr = docked
-                ? AlfaLoc.Pick("● DOCKED", "● 已锁紧")
-                : AlfaLoc.Pick("STANDBY", "待命空置");
+                ? AlfaLoc.Pick("● DOCKED", "● 已锁紧", "● ПРИСТЫКОВАН")
+                : AlfaLoc.Pick("STANDBY", "待命空置", "ОЖИДАНИЕ");
 
             // 1. Update WallHUD_Storage
             if (_storageHeaderTitleText != null) _storageHeaderTitleText.text = AlfaLoc.Get("Alfa_Prawn_StorageHeader");
@@ -1148,7 +1229,7 @@ namespace AlfaSubMod.Modules
             {
                 _storageFooterPromptText.text = AlfaLoc.Pick(
                     "[LMB] OPEN CARGO (PDA)  •  [R] OFFLOAD ALL TO SMART LOGISTICS",
-                    "[左键] 打开货舱 (PDA)  •  [R] 一键转入智能物流仓");
+                    "[左键] 打开货舱 (PDA)  •  [R] 一键转入智能物流仓", "[ЛКМ] ОТКРЫТЬ ТРЮМ (КПК)  •  [R] ВЫГРУЗИТЬ ВСЁ НА СКЛАД");
             }
             if (_storageStatusPillBg != null) _storageStatusPillBg.color = pillBgCol;
             if (_storageStatusPillText != null)
@@ -1160,13 +1241,13 @@ namespace AlfaSubMod.Modules
 
             // 2. Update WallHUD_Status
             if (_statusHeaderTitleText != null) _statusHeaderTitleText.text = AlfaLoc.Get("Alfa_Prawn_StatusHeader");
-            if (_statusHullCaptionText != null) _statusHullCaptionText.text = AlfaLoc.Pick("HULL INTEGRITY", "机甲壳体完整度");
-            if (_statusPowerCaptionText != null) _statusPowerCaptionText.text = AlfaLoc.Pick("POWER CELLS", "动力电池电量");
+            if (_statusHullCaptionText != null) _statusHullCaptionText.text = AlfaLoc.Pick("HULL INTEGRITY", "机甲壳体完整度", "ПРОЧНОСТЬ КОРПУСА");
+            if (_statusPowerCaptionText != null) _statusPowerCaptionText.text = AlfaLoc.Pick("POWER CELLS", "动力电池电量", "ЭНЕРГОЯЧЕЙКИ");
             if (_statusFooterPromptText != null)
             {
                 _statusFooterPromptText.text = docked
-                    ? AlfaLoc.Pick("CLICK SCREEN TO BOARD & LAUNCH EXOSUIT", "点击屏幕登机并向下弹射海虾号")
-                    : AlfaLoc.Pick("APPROACH BELOW STERN BAY IN EXOSUIT TO AUTO-DOCK", "驾驶海虾号靠近艇尾下方自动捕获入坞");
+                    ? AlfaLoc.Pick("CLICK SCREEN TO BOARD & LAUNCH EXOSUIT", "点击屏幕登机并向下弹射海虾号", "НАЖМИТЕ НА ЭКРАН, ЧТОБЫ СЕСТЬ В «КРАБ» И ВЫЙТИ ИЗ ДОКА")
+                    : AlfaLoc.Pick("APPROACH BELOW STERN BAY IN EXOSUIT TO AUTO-DOCK", "驾驶海虾号靠近艇尾下方自动捕获入坞", "ДЛЯ АВТОСТЫКОВКИ ПОДВЕДИТЕ «КРАБ» ПОД КОРМОВОЙ ДОК");
             }
             if (_statusPillBg != null) _statusPillBg.color = pillBgCol;
             if (_statusPillText != null)
@@ -1182,7 +1263,7 @@ namespace AlfaSubMod.Modules
             {
                 _upgradeFooterPromptText.text = AlfaLoc.Pick(
                     "CLICK SCREEN FOR MODULES (PDA)  •  AIM AT STARBOARD RACK TO SWAP ARMS",
-                    "点击屏幕管理升级模块 (PDA)  •  瞄准右舷挂架左键/R换装机械臂");
+                    "点击屏幕管理升级模块 (PDA)  •  瞄准右舷挂架左键/R换装机械臂", "НАЖМИТЕ НА ЭКРАН ДЛЯ ВЫБОРА МОДУЛЕЙ (КПК)  •  СМЕНА РУК — НА ПРАВОЙ СТОЙКЕ");
             }
             if (_upgradeStatusPillBg != null) _upgradeStatusPillBg.color = pillBgCol;
             if (_upgradeStatusPillText != null)
@@ -1194,7 +1275,7 @@ namespace AlfaSubMod.Modules
 
             _lastSyncedDockedState = docked;
             _lastSyncedBayState = State;
-            _lastSyncedLangZh = isZh;
+            _lastSyncedLanguage = currentLanguage;
             _hasSyncedConsoleStateOnce = true;
         }
 
@@ -1234,17 +1315,17 @@ namespace AlfaSubMod.Modules
             if (_storageSlotsLabel != null)
             {
                 _storageSlotsLabel.text = docked
-                    ? AlfaLoc.Pick($"{usedSlots} / {totalSlots} SLOTS", $"{usedSlots} / {totalSlots} 格容量")
-                    : AlfaLoc.Pick("0 / 24 SLOTS", "0 / 24 格容量");
+                    ? AlfaLoc.Pick($"{usedSlots} / {totalSlots} SLOTS", $"{usedSlots} / {totalSlots} 格容量", $"ЯЧЕЙКИ: {usedSlots} / {totalSlots}")
+                    : AlfaLoc.Pick("0 / 24 SLOTS", "0 / 24 格容量", "ЯЧЕЙКИ: 0 / 24");
                 _storageSlotsLabel.color = docked ? AlfaVanillaUiTheme.TextBright : AlfaVanillaUiTheme.TextMuted;
             }
             if (_storageSubNoteLabel != null)
             {
                 _storageSubNoteLabel.text = docked
                     ? (_scratchCargoItems.Count > 0
-                        ? AlfaLoc.Pick($"{_scratchCargoItems.Count} ITEM TYPES  •  [R] OFFLOAD", $"已装 {_scratchCargoItems.Count} 类物资  •  按[R]转仓")
-                        : AlfaLoc.Pick("EXOSUIT HOLD CLEAR", "机甲货舱已清空"))
-                    : AlfaLoc.Pick("AWAITING EXOSUIT DOCK", "等待海虾号入坞");
+                        ? AlfaLoc.Pick($"{_scratchCargoItems.Count} ITEM TYPES  •  [R] OFFLOAD", $"已装 {_scratchCargoItems.Count} 类物资  •  按[R]转仓", $"ВИДОВ ГРУЗА: {_scratchCargoItems.Count}  •  [R] ВЫГРУЗИТЬ")
+                        : AlfaLoc.Pick("EXOSUIT HOLD CLEAR", "机甲货舱已清空", "ТРЮМ «КРАБА» ПУСТ"))
+                    : AlfaLoc.Pick("AWAITING EXOSUIT DOCK", "等待海虾号入坞", "ОЖИДАЕТСЯ СТЫКОВКА");
             }
 
             for (int i = 0; i < _storagePreviewCells.Length; i++)
@@ -1273,7 +1354,7 @@ namespace AlfaSubMod.Modules
                     cell.IconBg.sprite = AlfaVanillaUiTheme.GetSolidDiscSprite();
                     cell.IconBg.color = new Color(0.12f, 0.36f, 0.48f, 0.32f);
                     cell.IconFg.gameObject.SetActive(false);
-                    cell.NameText.text = docked ? AlfaLoc.Pick("EMPTY", "空置") : "—";
+                    cell.NameText.text = docked ? AlfaLoc.Pick("EMPTY", "空置", "ПУСТО") : "—";
                     cell.NameText.color = AlfaVanillaUiTheme.TextMuted;
                     cell.QtyPillRoot.SetActive(false);
                 }
@@ -1336,8 +1417,8 @@ namespace AlfaSubMod.Modules
             {
                 string locState = FormatLocalizedBayState(State);
                 _statusClampBadgeText.text = docked
-                    ? AlfaLoc.Pick($"4 OVERHEAD CLAMPS LATCHED  •  {locState}", $"4 组天顶机械爪已锁紧  •  {locState}")
-                    : AlfaLoc.Pick($"BAY STANDBY  •  {locState}", $"球形船坞待命  •  {locState}");
+                    ? AlfaLoc.Pick($"4 OVERHEAD CLAMPS LATCHED  •  {locState}", $"4 组天顶机械爪已锁紧  •  {locState}", $"4 ВЕРХНИХ ЗАХВАТА ЗАМКНУТЫ  •  {locState}")
+                    : AlfaLoc.Pick($"BAY STANDBY  •  {locState}", $"球形船坞待命  •  {locState}", $"ДОК В РЕЖИМЕ ОЖИДАНИЯ  •  {locState}");
                 _statusClampBadgeText.color = docked ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan;
             }
             if (_statusFooterPromptText != null)
@@ -1348,21 +1429,20 @@ namespace AlfaSubMod.Modules
 
         private static string FormatLocalizedBayState(BaySequenceState st)
         {
-            if (!AlfaLoc.IsChineseLanguage()) return st.ToString().ToUpperInvariant();
             switch (st)
             {
-                case BaySequenceState.IdleEmpty: return "空置待命";
-                case BaySequenceState.OpeningOuterPetals: return "气闸闭锁准备";
-                case BaySequenceState.OpeningInnerBlastGate: return "开启底耐压门";
-                case BaySequenceState.CapturingPrawn: return "牵引捕获机甲";
-                case BaySequenceState.LatchingFourArms: return "四爪夹持锁紧";
-                case BaySequenceState.SealingBottomLock: return "密封底耐压门";
-                case BaySequenceState.OpeningVaultGate: return "舱压平衡就绪";
-                case BaySequenceState.DockedReady: return "快充整备就绪";
-                case BaySequenceState.ClosingVaultGateForDrop: return "密封气闸隔离";
-                case BaySequenceState.OpeningBottomForDrop: return "开启弹射底舱";
-                case BaySequenceState.ReleasingPrawn: return "释放投放机甲";
-                case BaySequenceState.ClosingAfterDrop: return "复位关闭底门";
+                case BaySequenceState.IdleEmpty: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "空置待命", "Док пуст");
+                case BaySequenceState.OpeningOuterPetals: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "气闸闭锁准备", "Подготовка шлюза");
+                case BaySequenceState.OpeningInnerBlastGate: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "开启底耐压门", "Открытие нижних ворот");
+                case BaySequenceState.CapturingPrawn: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "牵引捕获机甲", "Захват «КРАБа»");
+                case BaySequenceState.LatchingFourArms: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "四爪夹持锁紧", "Замыкание захватов");
+                case BaySequenceState.SealingBottomLock: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "密封底耐压门", "Герметизация нижних ворот");
+                case BaySequenceState.OpeningVaultGate: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "舱压平衡就绪", "Выравнивание давления");
+                case BaySequenceState.DockedReady: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "快充整备就绪", "Стыковка завершена");
+                case BaySequenceState.ClosingVaultGateForDrop: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "密封气闸隔离", "Изоляция шлюза");
+                case BaySequenceState.OpeningBottomForDrop: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "开启弹射底舱", "Открытие нижнего люка");
+                case BaySequenceState.ReleasingPrawn: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "释放投放机甲", "Выпуск «КРАБа»");
+                case BaySequenceState.ClosingAfterDrop: return AlfaLoc.Pick(st.ToString().ToUpperInvariant(), "复位关闭底门", "Закрытие нижних ворот");
                 default: return st.ToString();
             }
         }
@@ -1371,11 +1451,11 @@ namespace AlfaSubMod.Modules
         {
             if (_leftArmCard != null && _leftArmCard.MountHeaderText != null)
             {
-                _leftArmCard.MountHeaderText.text = AlfaLoc.Pick("PORT ARM MOUNT (LEFT)", "左舷机械臂挂点（左臂）");
+                _leftArmCard.MountHeaderText.text = AlfaLoc.Pick("PORT ARM MOUNT (LEFT)", "左舷机械臂挂点（左臂）", "ЛЕВЫЙ МАНИПУЛЯТОР");
             }
             if (_rightArmCard != null && _rightArmCard.MountHeaderText != null)
             {
-                _rightArmCard.MountHeaderText.text = AlfaLoc.Pick("STARBOARD ARM MOUNT (RIGHT)", "右舷机械臂挂点（右臂）");
+                _rightArmCard.MountHeaderText.text = AlfaLoc.Pick("STARBOARD ARM MOUNT (RIGHT)", "右舷机械臂挂点（右臂）", "ПРАВЫЙ МАНИПУЛЯТОР");
             }
             BindInstalledArmCard(_leftArmCard, docked, docked ? DockedPrawn.leftArmType : TechType.None);
             BindInstalledArmCard(_rightArmCard, docked, docked ? DockedPrawn.rightArmType : TechType.None);
@@ -1411,7 +1491,7 @@ namespace AlfaSubMod.Modules
                 if (!showSocket) continue;
                 if (sock.SlotTitleText != null)
                 {
-                    sock.SlotTitleText.text = AlfaLoc.Pick($"MOD {i + 1:00}", $"槽位 {i + 1:00}");
+                    sock.SlotTitleText.text = AlfaLoc.Pick($"MOD {i + 1:00}", $"槽位 {i + 1:00}", $"МОДУЛЬ {i + 1:00}");
                 }
 
                 TechType modTt = (docked && i < _scratchModuleTechs.Count) ? _scratchModuleTechs[i] : TechType.None;
@@ -1434,8 +1514,8 @@ namespace AlfaSubMod.Modules
                     sock.IconBg.color = new Color(0.12f, 0.36f, 0.48f, 0.34f);
                     sock.IconFg.gameObject.SetActive(false);
                     sock.ModuleNameText.text = docked
-                        ? AlfaLoc.Pick("EMPTY SOCKET", "空置模块槽")
-                        : AlfaLoc.Pick("STANDBY", "待命");
+                        ? AlfaLoc.Pick("EMPTY SOCKET", "空置模块槽", "СВОБОДНО")
+                        : AlfaLoc.Pick("STANDBY", "待命", "ОЖИДАНИЕ");
                     sock.ModuleNameText.color = AlfaVanillaUiTheme.TextMuted;
                 }
             }
@@ -1452,9 +1532,9 @@ namespace AlfaSubMod.Modules
                 card.IconBg.color = new Color(0.14f, 0.40f, 0.52f, 0.36f);
                 card.IconFg.sprite = AlfaVanillaUiTheme.GetTechSprite(TechType.Exosuit);
                 card.IconFg.color = new Color(0.55f, 0.78f, 0.88f, 0.40f);
-                card.ArmNameText.text = AlfaLoc.Pick("NO EXOSUIT DOCKED", "未停靠海虾号");
+                card.ArmNameText.text = AlfaLoc.Pick("NO EXOSUIT DOCKED", "未停靠海虾号", "«КРАБ» НЕ ПРИСТЫКОВАН");
                 card.ArmNameText.color = AlfaVanillaUiTheme.TextMuted;
-                card.StateSubText.text = AlfaLoc.Pick("AWAITING SPHERICAL BAY CAPTURE", "等待球形船坞捕获锁定");
+                card.StateSubText.text = AlfaLoc.Pick("AWAITING SPHERICAL BAY CAPTURE", "等待球形船坞捕获锁定", "ОЖИДАЕТСЯ ЗАХВАТ В СФЕРИЧЕСКОМ ДОКЕ");
                 return;
             }
 
@@ -1467,12 +1547,12 @@ namespace AlfaSubMod.Modules
             card.IconFg.sprite = AlfaVanillaUiTheme.GetTechSprite(iconTech);
             card.IconFg.color = Color.white;
             card.ArmNameText.text = isClawDefault
-                ? AlfaLoc.Pick("Standard Claw Arm", "标准液压机械爪")
+                ? AlfaLoc.Pick("Standard Claw Arm", "标准液压机械爪", "Стандартная клешня")
                 : GetFriendlyBayTechName(armTech);
             card.ArmNameText.color = AlfaVanillaUiTheme.TextBright;
             card.StateSubText.text = isClawDefault
-                ? AlfaLoc.Pick("DEFAULT HYDRAULIC MANIPULATOR", "默认通用抓取机械臂")
-                : AlfaLoc.Pick("SPECIALIZED EXOSUIT TOOL ONLINE", "专用重型作业机械臂在线");
+                ? AlfaLoc.Pick("DEFAULT HYDRAULIC MANIPULATOR", "默认通用抓取机械臂", "ШТАТНЫЙ ГИДРАВЛИЧЕСКИЙ МАНИПУЛЯТОР")
+                : AlfaLoc.Pick("SPECIALIZED EXOSUIT TOOL ONLINE", "专用重型作业机械臂在线", "СПЕЦИАЛЬНЫЙ ИНСТРУМЕНТ ГОТОВ");
         }
 
         private static string GetFriendlyBayTechName(TechType tt)
@@ -1510,9 +1590,14 @@ namespace AlfaSubMod.Modules
                 // USER-FIX-06: prefer explicit rear-hinged bottom pressure blast gate pivot if present
                 if (innerBlastGate == null)
                     innerBlastGate = rig.FindNode("Pivot_Prawn_BottomPressureGate_RearHinge") ?? rig.PrawnInnerBlastGate;
+                if (reactorAirlockFwdLeftGate == null)
+                    reactorAirlockFwdLeftGate = rig.FindNode("Pivot_Airlock_C09_Fwd_L");
                 if (reactorAirlockFwdGate == null)
-                    reactorAirlockFwdGate = rig.FindNode("Pivot_Airlock_ReactorPrawn_Fwd");
-                if (reactorTunnelVaultGate == null) reactorTunnelVaultGate = rig.ReactorTunnelVaultGate;
+                    reactorAirlockFwdGate = rig.FindNode("Pivot_Airlock_ReactorPrawn_Fwd") ?? rig.FindNode("Pivot_Airlock_C09_Fwd_R");
+                if (reactorTunnelVaultGate == null)
+                    reactorTunnelVaultGate = rig.ReactorTunnelVaultGate ?? rig.FindNode("Pivot_Airlock_C09_Aft_L");
+                if (reactorAirlockAftRightGate == null)
+                    reactorAirlockAftRightGate = rig.FindNode("Pivot_Airlock_C09_Aft_R");
                 if (prawnDockCenter == null) prawnDockCenter = rig.FindNode("Pivot_Prawn_Dock_Center") ?? rig.PrawnDockCenter;
                 if (prawnApproachPoint == null) prawnApproachPoint = rig.PrawnDropEntryZone;
             }
@@ -1523,10 +1608,16 @@ namespace AlfaSubMod.Modules
             if (innerBlastGate == null)
                 innerBlastGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Prawn_BottomPressureGate_RearHinge")
                               ?? NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Prawn_Inner_Blast_Gate");
+            if (reactorAirlockFwdLeftGate == null)
+                reactorAirlockFwdLeftGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_C09_Fwd_L");
             if (reactorAirlockFwdGate == null)
-                reactorAirlockFwdGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_ReactorPrawn_Fwd");
+                reactorAirlockFwdGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_ReactorPrawn_Fwd")
+                                     ?? NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_C09_Fwd_R");
             if (reactorTunnelVaultGate == null)
-                reactorTunnelVaultGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Reactor_Tunnel_Vault_Gate");
+                reactorTunnelVaultGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Reactor_Tunnel_Vault_Gate")
+                                      ?? NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_C09_Aft_L");
+            if (reactorAirlockAftRightGate == null)
+                reactorAirlockAftRightGate = NuclearPowerGridSystem.FindDeepChild(transform, "Pivot_Airlock_C09_Aft_R");
 
             // USER-FIX-01 & USER-FIX-12: Discover 3-segment/4-joint Moonpool-style long-reach side-clamping arm pivots
             // (Shoulder -> Upper Boom -> Elbow -> Forearm -> Wrist -> C-Clamp Pad, ~4.0m total reach!)
@@ -1601,8 +1692,10 @@ namespace AlfaSubMod.Modules
                 _innerGateBaseRot = innerBlastGate.localRotation;
                 _innerGateBasePos = innerBlastGate.localPosition;
             }
+            if (reactorAirlockFwdLeftGate != null) _airlockFwdLeftBaseRot = reactorAirlockFwdLeftGate.localRotation;
             if (reactorAirlockFwdGate != null) _airlockFwdGateBaseRot = reactorAirlockFwdGate.localRotation;
             if (reactorTunnelVaultGate != null) _vaultGateBaseRot = reactorTunnelVaultGate.localRotation;
+            if (reactorAirlockAftRightGate != null) _airlockAftRightBaseRot = reactorAirlockAftRightGate.localRotation;
 
             if (prawnDockCenter == null)
             {
@@ -1911,10 +2004,10 @@ namespace AlfaSubMod.Modules
                 new Vector3(1.10f, 0.76f, 0.24f),
                 Quaternion.Euler(0f, -135f, 0f),
                 () => HasDockedPrawn
-                    ? AlfaLoc.Pick("Access Exosuit Cargo Storage", "海虾号机甲货舱存储终端")
-                    : AlfaLoc.Pick("Exosuit Storage Terminal (Empty Bay)", "海虾号货舱终端（船坞空置）"),
+                    ? AlfaLoc.Pick("Access Exosuit Cargo Storage", "海虾号机甲货舱存储终端", "Открыть трюм «КРАБа»")
+                    : AlfaLoc.Pick("Exosuit Storage Terminal (Empty Bay)", "海虾号货舱终端（船坞空置）", "Грузовой терминал «КРАБа» (док пуст)"),
                 () => HasDockedPrawn
-                    ? AlfaLoc.Pick("[LMB] Open Cargo (PDA) • [R] Transfer All to Smart Logistics", "[左键] 打开货舱 (PDA) • [R] 一键转入智能物流仓")
+                    ? AlfaLoc.Pick("[LMB] Open Cargo (PDA) • [R] Transfer All to Smart Logistics", "[左键] 打开货舱 (PDA) • [R] 一键转入智能物流仓", "[ЛКМ] Открыть трюм (КПК) • [R] Переместить всё на склад")
                     : string.Empty,
                 OpenPrawnStorageUI,
                 () => OffloadDockedPrawnCargoToLogistics(),
@@ -1927,10 +2020,10 @@ namespace AlfaSubMod.Modules
                 new Vector3(1.10f, 0.76f, 0.24f),
                 Quaternion.Euler(0f, +135f, 0f),
                 () => HasDockedPrawn
-                    ? AlfaLoc.Pick("Board & Launch Docked Exosuit", "登机并弹射释放海虾号")
-                    : AlfaLoc.Pick("Spherical Docking Bay (Empty)", "球形停靠船坞（空置待命）"),
+                    ? AlfaLoc.Pick("Board & Launch Docked Exosuit", "登机并弹射释放海虾号", "Сесть в «КРАБ» и выйти из дока")
+                    : AlfaLoc.Pick("Spherical Docking Bay (Empty)", "球形停靠船坞（空置待命）", "Сферический док (пуст)"),
                 () => HasDockedPrawn
-                    ? AlfaLoc.Pick($"Status: {FormatLocalizedBayState(State)}", $"当前状态：{FormatLocalizedBayState(State)}")
+                    ? AlfaLoc.Pick($"Status: {FormatLocalizedBayState(State)}", $"当前状态：{FormatLocalizedBayState(State)}", $"Состояние: {FormatLocalizedBayState(State)}")
                     : string.Empty,
                 () => UndockPrawn(true),
                 null,
@@ -1943,8 +2036,8 @@ namespace AlfaSubMod.Modules
                 new Vector3(1.26f, 0.78f, 0.24f),
                 Quaternion.Euler(0f, +90f, 0f),
                 () => HasDockedPrawn
-                    ? AlfaLoc.Pick("Exosuit Upgrade Modules & Arms (PDA)", "海虾号升级模块与机械臂终端")
-                    : AlfaLoc.Pick("Exosuit Upgrade Console (Empty Bay)", "海虾号升级模块终端（船坞空置）"),
+                    ? AlfaLoc.Pick("Exosuit Upgrade Modules & Arms (PDA)", "海虾号升级模块与机械臂终端", "Модули и манипуляторы «КРАБа» (КПК)")
+                    : AlfaLoc.Pick("Exosuit Upgrade Console (Empty Bay)", "海虾号升级模块终端（船坞空置）", "Пульт улучшений «КРАБа» (док пуст)"),
                 () => string.Empty,
                 OpenPrawnUpgradesAndArmsUI,
                 null,
@@ -1978,8 +2071,8 @@ namespace AlfaSubMod.Modules
                     Quaternion.identity,
                     () => GetLocalizedRackArmTitle(armTech),
                     () => HasDockedPrawn
-                        ? AlfaLoc.Pick("[LMB] Equip Left Arm • [R] Equip Right Arm", "[左键] 换装左臂 • [R] 换装右臂")
-                        : AlfaLoc.Pick("Dock Exosuit in Spherical Bay to swap arms", "停靠海虾号后可点选换装"),
+                        ? AlfaLoc.Pick("[LMB] Equip Left Arm • [R] Equip Right Arm", "[左键] 换装左臂 • [R] 换装右臂", "[ЛКМ] Установить слева • [R] Установить справа")
+                        : AlfaLoc.Pick("Dock Exosuit in Spherical Bay to swap arms", "停靠海虾号后可点选换装", "Для замены манипуляторов пристыкуйте «КРАБ»"),
                     () => RequestSwapDockedPrawnArm(armTech, isLeftArm: true),
                     () => RequestSwapDockedPrawnArm(armTech, isLeftArm: false),
                     HandReticle.IconType.Hand);
@@ -1990,61 +2083,61 @@ namespace AlfaSubMod.Modules
                 new Vector3(-0.98f, -0.10f, -18.70f),
                 new Vector3(0.55f, 1.25f, 0.55f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）", "Дверь шлюза со стороны реактора"),
                 () => _airlockManualFwdTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(true), null, HandReticle.IconType.Hand);
 
             SpawnPrawnBayInteractiveTrigger("Interact_ReactorPrawnAirlock_Fwd_Inner",
                 new Vector3(-0.78f, -0.10f, -19.22f),
                 new Vector3(0.35f, 1.25f, 0.45f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）", "Дверь шлюза со стороны реактора"),
                 () => _airlockManualFwdTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(true), null, HandReticle.IconType.Hand);
 
             _c09AirlockLeafTriggerFwd = SpawnPrawnBayInteractiveTrigger("Interact_ReactorPrawnAirlock_Fwd_Leaf",
                 new Vector3(0f, -0.20f, -18.92f),
                 new Vector3(1.22f, 2.20f, 0.30f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Reactor Side)", "双门气闸前舱门（反应堆侧）", "Дверь шлюза со стороны реактора"),
                 () => _airlockManualFwdTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(true), null, HandReticle.IconType.Hand);
 
             SpawnPrawnBayInteractiveTrigger("Interact_ReactorPrawnAirlock_Aft",
-                new Vector3(-0.98f, -0.10f, -20.65f),
+                new Vector3(-0.98f, -0.10f, -20.32f),
                 new Vector3(0.55f, 1.25f, 0.55f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）", "Дверь шлюза со стороны дока"),
                 () => _airlockManualAftTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(false), null, HandReticle.IconType.Hand);
 
-            // [A2-02] Shrunk Aft_Inner airlock trigger to (+0.66, -0.10, -19.96), size (0.24, 1.10, 0.28)
+            // [A2-02 + NEXT-20] Aft_Inner airlock trigger inside [-20.08, -18.92] vestibule
             SpawnPrawnBayInteractiveTrigger("Interact_ReactorPrawnAirlock_Aft_Inner",
-                new Vector3(+0.66f, -0.10f, -19.96f),
+                new Vector3(+0.66f, -0.10f, -19.82f),
                 new Vector3(0.24f, 1.10f, 0.28f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）", "Дверь шлюза со стороны дока"),
                 () => _airlockManualAftTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(false), null, HandReticle.IconType.Hand);
 
             _c09AirlockLeafTriggerAft = SpawnPrawnBayInteractiveTrigger("Interact_ReactorPrawnAirlock_Aft_Leaf",
-                new Vector3(0f, -0.20f, -20.42f),
+                new Vector3(0f, -0.20f, -20.08f),
                 new Vector3(1.22f, 2.20f, 0.30f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）"),
+                () => AlfaLoc.Pick("Spacecraft Airlock Door (Prawn Bay Side)", "双门气闸后舱门（海虾舱侧）", "Дверь шлюза со стороны дока"),
                 () => _airlockManualAftTarget > 0.5f
-                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁")
-                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启"),
+                    ? AlfaLoc.Pick("OPEN — Click to Seal", "已开启 — 点击闭锁", "ОТКРЫТО — нажмите, чтобы закрыть")
+                    : AlfaLoc.Pick("SEALED — Click to Open", "已密封 — 点击开启", "ЗАКРЫТО — нажмите, чтобы открыть"),
                 () => ToggleAirlockVestibuleDoor(false), null, HandReticle.IconType.Hand);
 
             // [A2-06 / B2-01] Direct catwalk cockpit boarding target centered on DockedPrawn torso
@@ -2052,8 +2145,8 @@ namespace AlfaSubMod.Modules
                 new Vector3(0f, -0.15f, -23.00f),
                 new Vector3(1.52f, 1.80f, 1.52f),
                 Quaternion.identity,
-                () => AlfaLoc.Pick("Board Docked Exosuit", "进入海虾号驾驶舱"),
-                () => AlfaLoc.Pick("Space / W inside cockpit to launch • Press E to exit onto catwalk", "进舱按 空格/W 弹射出舱 • 按 E 返回猫道"),
+                () => AlfaLoc.Pick("Board Docked Exosuit", "进入海虾号驾驶舱", "Сесть в пристыкованный «КРАБ»"),
+                () => AlfaLoc.Pick("Space / W inside cockpit to launch • Press E to exit onto catwalk", "进舱按 空格/W 弹射出舱 • 按 E 返回猫道", "Пробел / W — выход из дока • E — выйти на мостки"),
                 BoardDockedPrawnFromCatwalk, null, HandReticle.IconType.Interact);
             if (_dockedPrawnBoardTrigger != null)
             {
@@ -2095,13 +2188,13 @@ namespace AlfaSubMod.Modules
             switch (armTech)
             {
                 case TechType.ExosuitDrillArmModule:
-                    return AlfaLoc.Pick("Prawn Suit Drill Arm", "海虾号重型电钻臂");
+                    return AlfaLoc.Pick("Prawn Suit Drill Arm", "海虾号重型电钻臂", "Бур «КРАБа»");
                 case TechType.ExosuitGrapplingArmModule:
-                    return AlfaLoc.Pick("Prawn Suit Grappling Arm", "海虾号电磁抓钩臂");
+                    return AlfaLoc.Pick("Prawn Suit Grappling Arm", "海虾号电磁抓钩臂", "Рука-захват «КРАБа»");
                 case TechType.ExosuitPropulsionArmModule:
-                    return AlfaLoc.Pick("Prawn Suit Propulsion Cannon Arm", "海虾号引力冲击炮臂");
+                    return AlfaLoc.Pick("Prawn Suit Propulsion Cannon Arm", "海虾号引力冲击炮臂", "Пропульсионная пушка «КРАБа»");
                 case TechType.ExosuitTorpedoArmModule:
-                    return AlfaLoc.Pick("Prawn Suit Torpedo Arm", "海虾号微型鱼雷臂");
+                    return AlfaLoc.Pick("Prawn Suit Torpedo Arm", "海虾号微型鱼雷臂", "Торпедная установка «КРАБа»");
                 default:
                     return GetFriendlyBayTechName(armTech);
             }
@@ -2118,7 +2211,7 @@ namespace AlfaSubMod.Modules
             {
                 AlfaSoundscapeHarvester.PlayUiClick(sfxPos);
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Spherical Bay: No Exosuit docked.", "球形船坞：当前未停靠海虾号。"), 1.2f);
+                    AlfaLoc.Pick("Spherical Bay: No Exosuit docked.", "球形船坞：当前未停靠海虾号。", "В сферическом доке нет «КРАБа»."), 1.2f);
                 return 0;
             }
 
@@ -2150,7 +2243,7 @@ namespace AlfaSubMod.Modules
             {
                 AlfaSoundscapeHarvester.PlayUiClick(sfxPos);
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Exosuit cargo hold is already empty.", "海虾号货舱已空，无需抽吸转运。"), 1.2f);
+                    AlfaLoc.Pick("Exosuit cargo hold is already empty.", "海虾号货舱已空，无需抽吸转运。", "Трюм «КРАБа» уже пуст."), 1.2f);
                 return 0;
             }
 
@@ -2180,13 +2273,13 @@ namespace AlfaSubMod.Modules
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
                     AlfaLoc.Pick(
                         $"Vacuum-offloaded {transferred} item(s) from Exosuit hold into 30-bay Smart Logistics Warehouse.",
-                        $"已一键抽吸 {transferred} 件海虾货舱物资转入 30 柜智能物流仓。"),
+                        $"已一键抽吸 {transferred} 件海虾货舱物资转入 30 柜智能物流仓。", $"Из трюма «КРАБа» на корабельный склад перемещено предметов: {transferred}."),
                     1.0f);
             }
             else
             {
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Smart Logistics Warehouse is full — could not transfer Exosuit cargo.", "30 柜智能物流仓已满，无法继续转入物资。"),
+                    AlfaLoc.Pick("Smart Logistics Warehouse is full — could not transfer Exosuit cargo.", "30 柜智能物流仓已满，无法继续转入物资。", "Корабельный склад заполнен. Выгрузка невозможна."),
                     1.5f);
             }
 
@@ -2203,7 +2296,7 @@ namespace AlfaSubMod.Modules
             {
                 AlfaSoundscapeHarvester.PlayUiClick(rackPos);
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Spherical Bay: Dock an Exosuit first to swap arms.", "球形船坞：请先停靠海虾号再换装机械臂。"),
+                    AlfaLoc.Pick("Spherical Bay: Dock an Exosuit first to swap arms.", "球形船坞：请先停靠海虾号再换装机械臂。", "Сначала пристыкуйте «КРАБ» для замены манипулятора."),
                     1.2f);
                 return;
             }
@@ -2238,7 +2331,7 @@ namespace AlfaSubMod.Modules
                     AlfaSoundscapeHarvester.PostCustomSubtitle(
                         AlfaLoc.Pick(
                             $"Reverted Exosuit {sideLabelEn} to Standard Claw Arm.",
-                            $"海虾号{sideLabelZh}已卸下专用臂，恢复标准液压机械爪。"),
+                            $"海虾号{sideLabelZh}已卸下专用臂，恢复标准液压机械爪。", $"Стандартная клешня установлена {(isLeftArm ? "слева" : "справа")}."),
                         1.0f);
                     yield break;
                 }
@@ -2312,7 +2405,7 @@ namespace AlfaSubMod.Modules
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
                     AlfaLoc.Pick(
                         $"Equipped {armTitle} onto Exosuit {sideLabelEn}.",
-                        $"已将【{armTitle}】换装至海虾号{sideLabelZh}。"),
+                        $"已将【{armTitle}】换装至海虾号{sideLabelZh}。", $"На «КРАБ» установлен {armTitle} ({(isLeftArm ? "слева" : "справа")})."),
                     1.0f);
             }
             finally
@@ -2409,33 +2502,73 @@ namespace AlfaSubMod.Modules
 
         public void ToggleAirlockVestibuleDoor(bool reactorSide)
         {
-            if (InnerBlastGateOpen01 > 0.05f ||
+            if (_isPersonnelGateTransiting ||
+                InnerBlastGateOpen01 > 0.05f ||
                 State == BaySequenceState.OpeningInnerBlastGate ||
                 State == BaySequenceState.CapturingPrawn ||
                 State == BaySequenceState.OpeningBottomForDrop ||
                 State == BaySequenceState.ReleasingPrawn)
             {
-                ErrorMessage.AddMessage("Airlock Interlock Active: Prawn Bay bottom blast gate is open!");
+                ErrorMessage.AddMessage(AlfaLoc.Pick(
+                    "Airlock Interlock Active: Prawn Bay bottom blast gate is open!",
+                    "气闸安全互锁：海虾舱底部大闸门处于开启状态，严禁打开内气闸！", "Блокировка шлюза: нижние ворота дока открыты!"));
                 return;
             }
+
+            // NEXT-16: Strict dual-door mutual-exclusion interlock — Fwd & Aft doors NEVER open simultaneously!
             if (reactorSide)
             {
-                _airlockManualFwdTarget = _airlockManualFwdTarget > 0.5f ? 0f : 1f;
+                bool openingFwd = _airlockManualFwdTarget <= 0.5f;
+                _airlockManualFwdTarget = openingFwd ? 1f : 0f;
                 _c09FwdOpenDuration = 0f;
                 _c09FwdFarDuration = 0f;
+                if (openingFwd)
+                {
+                    if (_airlockManualAftTarget > 0.01f || ReactorVaultGateOpen01 > 0.02f)
+                    {
+                        _airlockManualAftTarget = 0f;
+                        _c09AftOpenDuration = 0f;
+                        _c09AftFarDuration = 0f;
+                        AlfaSoundscapeHarvester.PostCustomSubtitle(
+                            AlfaLoc.Pick(
+                                "Airlock Interlock: Sealing Prawn Bay side first, then opening Reactor side...",
+                                "双门气闸互锁：正在先闭锁海虾舱侧门，随后开启反应堆侧门...", "Сначала закрывается дверь со стороны дока, затем откроется дверь к реактору."),
+                            1.5f);
+                    }
+                }
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -0.20f, -18.92f)));
             }
             else
             {
-                _airlockManualAftTarget = _airlockManualAftTarget > 0.5f ? 0f : 1f;
+                bool openingAft = _airlockManualAftTarget <= 0.5f;
+                _airlockManualAftTarget = openingAft ? 1f : 0f;
                 _c09AftOpenDuration = 0f;
                 _c09AftFarDuration = 0f;
+                if (openingAft)
+                {
+                    if (_airlockManualFwdTarget > 0.01f || ReactorAirlockFwdGateOpen01 > 0.02f)
+                    {
+                        _airlockManualFwdTarget = 0f;
+                        _c09FwdOpenDuration = 0f;
+                        _c09FwdFarDuration = 0f;
+                        AlfaSoundscapeHarvester.PostCustomSubtitle(
+                            AlfaLoc.Pick(
+                                "Airlock Interlock: Sealing Reactor side first, then opening Prawn Bay side...",
+                                "双门气闸互锁：正在先闭锁反应堆侧门，随后开启海虾舱侧门...", "Сначала закрывается дверь со стороны реактора, затем откроется дверь к доку."),
+                            1.5f);
+                    }
+                }
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -0.20f, -20.08f)));
             }
         }
 
         public void SetAirlockVestibuleDoors(float fwdOpen01, float aftOpen01)
         {
-            ReactorAirlockFwdGateOpen01 = Mathf.Clamp01(fwdOpen01);
-            ReactorVaultGateOpen01 = Mathf.Clamp01(aftOpen01);
+            float clampedFwd = Mathf.Clamp01(fwdOpen01);
+            // NEXT-16: Strictly enforce mutual exclusion so both C-09 doors can NEVER be open simultaneously
+            float clampedAft = clampedFwd > 0.01f ? 0f : Mathf.Clamp01(aftOpen01);
+            ReactorAirlockFwdGateOpen01 = clampedFwd;
+            ReactorVaultGateOpen01 = clampedAft;
             _airlockManualFwdTarget = ReactorAirlockFwdGateOpen01;
             _airlockManualAftTarget = ReactorVaultGateOpen01;
             _c09FwdOpenDuration = 0f;
@@ -2469,19 +2602,19 @@ namespace AlfaSubMod.Modules
                 }
             }
 
-            // 2. Advance 3-door + 4-arm sequence state machine (paused briefly while a deterministic showcase pose is active)
+            // 2. Advance 3-door + 4-arm sequence state machine (paused briefly while a deterministic showcase pose or personnel bottom-gate transit is active)
             if (_showcasePoseHoldTimer > 0f)
             {
                 _showcasePoseHoldTimer -= dt;
             }
-            else
+            else if (!_isPersonnelGateTransiting)
             {
                 UpdateC09AutoClose(dt);
                 UpdateSequenceStateMachine(dt);
             }
 
-            // 3. Apply smooth mechanical transforms to all 3 doors & 4 extended docking claw arms
-            ApplyMechanicalAnimations();
+            // Stowed arms and stationary local doors follow the ship without being rewritten.
+            ApplyMechanicalAnimations(onlyIfChanged: true);
 
             // 4. Keep docked Prawn locked to sphere center + auto-recharge + auto-repair
             if (DockedPrawn != null &&
@@ -2496,6 +2629,9 @@ namespace AlfaSubMod.Modules
             // 5. Handle direct cockpit boarding trigger, seated thrust-to-drop, & safe [E] catwalk egress guard
             UpdateDockedPilotAndSafeCatwalkEgress(dt);
 
+            // 5b. NEXT-36 & NEXT-18: Update bottom blast-gate personnel ingress/egress deck, triggers & boarding straight ladder
+            UpdateBottomGatePersonnelTriggersAndProximity();
+
             // 6. [B2-06] Update 3-ring ventral holographic glide-slope beacon
             UpdateVentralGlideSlopeBeacon();
         }
@@ -2509,12 +2645,13 @@ namespace AlfaSubMod.Modules
 
             Vector3 playerPos = Player.main.transform.position;
 
+            // NEXT-32: Auto-close far distance thresholds halved (3.2m -> 1.6m, 1.8m -> 0.9m)
             if (_airlockManualFwdTarget > 0.5f)
             {
                 _c09FwdOpenDuration += dt;
                 float distFwd = Vector3.Distance(playerPos, transform.TransformPoint(new Vector3(0f, -0.20f, -18.92f)));
-                _c09FwdFarDuration = distFwd > 3.2f ? _c09FwdFarDuration + dt : 0f;
-                if (_c09FwdOpenDuration > 1.5f && (_c09FwdFarDuration >= 1.2f || (_c09FwdOpenDuration > 8.0f && distFwd > 1.8f)))
+                _c09FwdFarDuration = distFwd > 1.6f ? _c09FwdFarDuration + dt : 0f;
+                if (_c09FwdOpenDuration > 1.5f && (_c09FwdFarDuration >= 1.2f || (_c09FwdOpenDuration > 8.0f && distFwd > 0.9f)))
                 {
                     _airlockManualFwdTarget = 0f;
                     _c09FwdOpenDuration = 0f;
@@ -2530,9 +2667,9 @@ namespace AlfaSubMod.Modules
             if (_airlockManualAftTarget > 0.5f)
             {
                 _c09AftOpenDuration += dt;
-                float distAft = Vector3.Distance(playerPos, transform.TransformPoint(new Vector3(0f, -0.20f, -20.42f)));
-                _c09AftFarDuration = distAft > 3.2f ? _c09AftFarDuration + dt : 0f;
-                if (_c09AftOpenDuration > 1.5f && (_c09AftFarDuration >= 1.2f || (_c09AftOpenDuration > 8.0f && distAft > 1.8f)))
+                float distAft = Vector3.Distance(playerPos, transform.TransformPoint(new Vector3(0f, -0.20f, -20.08f)));
+                _c09AftFarDuration = distAft > 1.6f ? _c09AftFarDuration + dt : 0f;
+                if (_c09AftOpenDuration > 1.5f && (_c09AftFarDuration >= 1.2f || (_c09AftOpenDuration > 8.0f && distAft > 0.9f)))
                 {
                     _airlockManualAftTarget = 0f;
                     _c09AftOpenDuration = 0f;
@@ -2548,6 +2685,7 @@ namespace AlfaSubMod.Modules
 
         private void LateUpdate()
         {
+            SyncVehicleConsole(false);
             if (DockedPrawn != null)
             {
                 SyncDockedPrawnWorldPose();
@@ -2560,12 +2698,12 @@ namespace AlfaSubMod.Modules
             if (_hasBuiltWallUguiScreens)
             {
                 _wallScreenHudTimer += Time.deltaTime;
-                bool curZh = AlfaLoc.IsChineseLanguage();
+                string currentLanguage = Language.main?.GetCurrentLanguage();
                 if (!_hasSyncedConsoleStateOnce ||
                     _lastSyncedDockedState != HasDockedPrawn ||
                     _lastSyncedBayState != State ||
-                    _lastSyncedLangZh != curZh ||
-                    _wallScreenHudTimer >= 0.25f)
+                    _lastSyncedLanguage != currentLanguage ||
+                    (HasDockedPrawn && _wallScreenHudTimer >= 0.25f))
                 {
                     _wallScreenHudTimer = 0f;
                     SyncVanillaBayConsoleStatusText();
@@ -2665,7 +2803,7 @@ namespace AlfaSubMod.Modules
             _sequenceTimer = 0f;
             ErrorMessage.AddMessage(AlfaLoc.Pick(
                 "Prawn Spherical Bay: Sequencing 3-Door Double-Hull Pressure Lock...",
-                "球形停靠船坞：正在执行三门双壳体耐压锁紧序列..."));
+                "球形停靠船坞：正在执行三门双壳体耐压锁紧序列...", "Сферический док: начат цикл трёхдверного шлюза."));
             return true;
         }
 
@@ -2694,7 +2832,9 @@ namespace AlfaSubMod.Modules
                 ? BaySequenceState.ClosingVaultGateForDrop
                 : BaySequenceState.OpeningBottomForDrop;
             _sequenceTimer = 0f;
-            ErrorMessage.AddMessage("Prawn Spherical Bay: Sealing Reactor Vault Gate & Opening Drop Hatch...");
+            ErrorMessage.AddMessage(AlfaLoc.Pick(
+                "Prawn Spherical Bay: Sealing Reactor Vault Gate & Opening Drop Hatch...",
+                "球形停靠船坞：正在闭锁内侧气闸并开启底部弹射舱门...", "Закрывается дверь к реактору, открывается нижний люк."));
             return true;
         }
 
@@ -2705,7 +2845,9 @@ namespace AlfaSubMod.Modules
 
             BoardPlayerIntoDockedExosuit(DockedPrawn);
             _seatedInputGraceTimer = 0.50f;
-            ErrorMessage.AddMessage("Prawn Cockpit Seated — Press [Space / W] to Launch or [E] to Exit to Catwalk.");
+            ErrorMessage.AddMessage(AlfaLoc.Pick(
+                "Prawn Cockpit Seated — Press [Space / W] to Launch or [E] to Exit to Catwalk.",
+                "已进入海虾号驾驶舱 — 按 [空格 / W] 弹射出舱，或按 [E] 返回环形猫道。", "Вы в кабине «КРАБа». [Пробел / W] — выход из дока, [E] — выйти на мостки."));
         }
 
         private void BoardPlayerIntoDockedExosuit(Exosuit exo)
@@ -2817,6 +2959,14 @@ namespace AlfaSubMod.Modules
             if (player == null || player.GetVehicle() != null) return;
             if (!forceFromRecentExit && !_wasPlayerInBayPrawn) return;
 
+            // The vanilla exit callback can place the player beyond the bay bounds.
+            // Only a confirmed exit from the still-docked Prawn may recover from outside.
+            if (forceFromRecentExit && DockedPrawn != null && State == BaySequenceState.DockedReady)
+            {
+                PlacePlayerSafelyOnPrawnCatwalk(player);
+                return;
+            }
+
             Vector3 pSub = transform.InverseTransformPoint(player.transform.position);
             // Check if player exited inside/near the D=5.8m Spherical Bay (Z in [-26.4, -19.8])
             if (pSub.z < -19.8f && pSub.z > -26.4f && Mathf.Abs(pSub.x) < 3.4f)
@@ -2835,10 +2985,11 @@ namespace AlfaSubMod.Modules
             if (player == null) return;
 
             Vector3 curLocal = transform.InverseTransformPoint(player.transform.position);
-            // Choose forward catwalk (0, -0.10, -21.0) or port catwalk (-1.65, -0.10, -21.5) cleanly clear of the central drop well!
+            // Choose forward catwalk (0, +0.10, -21.0) or port catwalk (-1.65, +0.10, -21.5) -> boots flush on Y_catwalk_top = -1.260f!
+            float catwalkStandRootY = UnifiedPrawnCatwalkY + 1.36f; // +0.10f
             Vector3 safeCatwalkLocal = curLocal.x < -0.55f
-                ? new Vector3(-1.65f, -0.10f, -21.50f)
-                : new Vector3(0.00f, -0.10f, -21.00f);
+                ? new Vector3(-1.65f, catwalkStandRootY, -21.50f)
+                : new Vector3(0.00f, catwalkStandRootY, -21.00f);
             Vector3 safeWorld = transform.TransformPoint(safeCatwalkLocal);
 
             try
@@ -2973,6 +3124,11 @@ namespace AlfaSubMod.Modules
                         _capturingExosuit.transform.position, prawnDockCenter.position, 6.8f * dt);
                     _capturingExosuit.transform.rotation = Quaternion.Slerp(
                         _capturingExosuit.transform.rotation, prawnDockCenter.rotation, 5.5f * dt);
+                    // NEXT-30: Begin folding Exosuit legs smoothly into native Cyclops/Moonpool docked crouch as it rises into the sphere!
+                    if (Vector3.Distance(_capturingExosuit.transform.position, prawnDockCenter.position) < 2.25f)
+                    {
+                        ApplyDockedArmTuck(_capturingExosuit, true);
+                    }
                     if (Vector3.Distance(_capturingExosuit.transform.position, prawnDockCenter.position) < 0.08f)
                     {
                         DockedPrawn = _capturingExosuit;
@@ -3077,6 +3233,11 @@ namespace AlfaSubMod.Modules
                         OuterPetalsOpen01 = InnerBlastGateOpen01;
                     }
                     FourArmsLatch01 = Mathf.MoveTowards(FourArmsLatch01, 0f, armSpeed * dt);
+                    // NEXT-30: Begin unfolding Exosuit legs smoothly as bottom blast gate swings wide open for launch
+                    if (InnerBlastGateOpen01 >= 0.55f && DockedPrawn != null)
+                    {
+                        ApplyDockedArmTuck(DockedPrawn, false);
+                    }
                     // USER-FIX-71/73 (#534 REV-2): Gate interlock >= 0.75 before extending arms through bottom drop hatch
                     if (InnerBlastGateOpen01 >= 0.75f)
                     {
@@ -3124,61 +3285,79 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        private bool OccupiesAirlockSeal(BoxCollider seal)
+        {
+            Player player = Player.main;
+            if (seal == null || player == null || player.groundMotor == null) return false;
+            CharacterController motor = player.groundMotor.GetComponent<CharacterController>();
+            if (motor == null || !motor.enabled) return false;
+            Vector3 p = seal.transform.InverseTransformPoint(motor.bounds.center) - seal.center;
+            Vector3 half = seal.size * 0.5f;
+            return Mathf.Abs(p.x) <= half.x + motor.radius && Mathf.Abs(p.y) <= half.y + motor.height * 0.5f
+                && Mathf.Abs(p.z) <= half.z + motor.radius + 0.04f;
+        }
+
         private void AdvanceAirlockDoorsStaggered(float targetFwd, float targetAft, float speed, float dt)
         {
-            const float safeLo = 0.12f;
-            const float safeHi = 0.99f;
-
+            // NEXT-16: Strict Dual-Door Airlock Mutual-Exclusion Interlock:
+            // Fwd and Aft doors are NEVER allowed to be open simultaneously — opening either door MUST seal the opposite door to 0% first!
             float curFwd = ReactorAirlockFwdGateOpen01;
             float curAft = ReactorVaultGateOpen01;
             float maxStep = speed * dt;
-            float nextFwd = curFwd;
-            float nextAft = curAft;
 
-            // Recovery guard if both doors ever start simultaneously inside the colliding region
-            if (curFwd > safeLo && curFwd < safeHi && curAft > safeLo)
+            float wantFwd = Mathf.Clamp01(targetFwd);
+            float wantAft = wantFwd > 0.001f ? 0f : Mathf.Clamp01(targetAft);
+
+            // A requested interlock transition must not re-enable a solid
+            // seal around the player while the dry motor crosses that leaf.
+            if ((curFwd > 0.5f && wantFwd < curFwd && OccupiesAirlockSeal(_c09AirlockSealFwd)) ||
+                (curAft > 0.5f && wantAft < curAft && OccupiesAirlockSeal(_c09AirlockSealAft)))
+                return;
+
+            // Recovery guard if both doors ever start partially open simultaneously: close Aft first while holding/closing Fwd
+            if (curFwd > 0.001f && curAft > 0.001f)
             {
                 ReactorVaultGateOpen01 = Mathf.MoveTowards(curAft, 0f, maxStep);
+                if (wantFwd <= 0.001f)
+                {
+                    ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(curFwd, 0f, maxStep);
+                }
                 return;
             }
 
-            // C-09 chamber is 1.50m long while each leaf is 1.1234m (clash along anti-diagonal tf + ta ~= 1.15,
-            // plus Fwd [0.18..0.30] vs Aft [0.90..1.00]). Verified safe invariant against AlfaSubAssets.bin:
-            //   - Aft <= safeLo (0.12) -> Fwd free in [0, 1]
-            //   - Fwd <= safeLo (0.12) or Fwd >= safeHi (0.99) -> Aft free in [0, 1]
-            bool fwdNeedsTraverse =
-                (curFwd > safeLo && curFwd < safeHi) ||
-                (curFwd <= safeLo && targetFwd > safeLo + 1e-4f) ||
-                (curFwd >= safeHi && targetFwd < safeHi - 1e-4f);
-
-            if (fwdNeedsTraverse)
+            if (wantFwd > 0.001f)
             {
-                if (curAft > safeLo)
+                // Must seal Aft door strictly to 0% before Fwd door begins opening
+                if (curAft > 0.001f)
                 {
-                    nextAft = Mathf.MoveTowards(curAft, 0f, maxStep);
+                    ReactorVaultGateOpen01 = Mathf.MoveTowards(curAft, 0f, maxStep);
+                    ReactorAirlockFwdGateOpen01 = 0f;
                 }
                 else
                 {
-                    nextFwd = Mathf.MoveTowards(curFwd, targetFwd, maxStep);
-                    if (nextFwd > safeLo && nextFwd < safeHi)
-                    {
-                        nextAft = Mathf.MoveTowards(curAft, Mathf.Min(targetAft, safeLo), maxStep);
-                    }
-                    else if ((nextFwd <= safeLo && targetFwd <= safeLo) ||
-                             (nextFwd >= safeHi && targetFwd >= safeHi))
-                    {
-                        nextAft = Mathf.MoveTowards(curAft, targetAft, maxStep);
-                    }
+                    ReactorVaultGateOpen01 = 0f;
+                    ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(curFwd, wantFwd, maxStep);
+                }
+            }
+            else if (wantAft > 0.001f)
+            {
+                // Must seal Fwd door strictly to 0% before Aft door begins opening
+                if (curFwd > 0.001f)
+                {
+                    ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(curFwd, 0f, maxStep);
+                    ReactorVaultGateOpen01 = 0f;
+                }
+                else
+                {
+                    ReactorAirlockFwdGateOpen01 = 0f;
+                    ReactorVaultGateOpen01 = Mathf.MoveTowards(curAft, wantAft, maxStep);
                 }
             }
             else
             {
-                nextFwd = Mathf.MoveTowards(curFwd, targetFwd, maxStep);
-                nextAft = Mathf.MoveTowards(curAft, targetAft, maxStep);
+                ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(curFwd, 0f, maxStep);
+                ReactorVaultGateOpen01 = Mathf.MoveTowards(curAft, 0f, maxStep);
             }
-
-            ReactorAirlockFwdGateOpen01 = nextFwd;
-            ReactorVaultGateOpen01 = nextAft;
         }
 
         private void SetExosuitDockedFlagSafe(Exosuit exo, bool isDocked)
@@ -3188,6 +3367,8 @@ namespace AlfaSubMod.Modules
             {
                 // Subnautica's Vehicle.set_docked(true) checks GetComponentInParent<SubRoot>() and logs an error if unparented!
                 exo.transform.SetParent(transform, true);
+                // The stock setter immediately makes its Rigidbody kinematic, including on a repeat docking.
+                MakeRigidbodyKinematicSafe(exo.useRigidbody);
                 exo.docked = true;
                 exo.transform.SetParent(null, true);
             }
@@ -3212,7 +3393,7 @@ namespace AlfaSubMod.Modules
             if (DockedPrawn == exosuit && State == BaySequenceState.DockedReady)
             {
                 SyncDockedPrawnWorldPose();
-                ApplyDockedArmTuck(DockedPrawn, true);
+                ApplyDockedArmTuck(DockedPrawn, true, immediateSnap: true);
                 CalibrateAndEnforceDockedPrawnClearance();
                 SyncVanillaBayConsoleStatusText();
                 return true;
@@ -3228,7 +3409,7 @@ namespace AlfaSubMod.Modules
             SetExosuitSubmarineCollisionIgnored(exosuit, true);
             SetExosuitDockedFlagSafe(exosuit, true);
             SyncDockedPrawnWorldPose();
-            ApplyDockedArmTuck(exosuit, true);
+            ApplyDockedArmTuck(exosuit, true, immediateSnap: true);
             CalibrateAndEnforceDockedPrawnClearance();
 
             OuterPetalsOpen01 = 0f;
@@ -3339,7 +3520,9 @@ namespace AlfaSubMod.Modules
             UndockedCountTotal++;
             SyncVanillaBayConsoleStatusText();
             OnPrawnUndocked?.Invoke(released);
-            ErrorMessage.AddMessage("Prawn Suit dropped from Spherical Docking Bay.");
+            ErrorMessage.AddMessage(AlfaLoc.Pick(
+                "Prawn Suit dropped from Spherical Docking Bay.",
+                "海虾号已从球形停靠船坞弹射出舱。", "«КРАБ» покинул сферический док."));
         }
 
         private void MaintainDockedPrawn(float dt)
@@ -3488,8 +3671,19 @@ namespace AlfaSubMod.Modules
             return found && minSubY < maxSubY;
         }
 
-        private void ApplyMechanicalAnimations()
+        private Vector4 _lastGatePose;
+        private Vector3 _lastArmPose;
+        private bool _hasMechanicalPose;
+        private static readonly float[] ArmYawDegrees = { 180f, -90f, 90f, 0f };
+
+        private void ApplyMechanicalAnimations(bool onlyIfChanged = false)
         {
+            Vector4 gates = new Vector4(OuterPetalsOpen01, InnerBlastGateOpen01, ReactorAirlockFwdGateOpen01, ReactorVaultGateOpen01);
+            Vector3 arms = new Vector3(FourArmsLatch01, ArmExtendOutOfHatch01, DockedPrawn ? _dockedShoulderClampSlide : 0f);
+            if (onlyIfChanged && _hasMechanicalPose && gates.Equals(_lastGatePose) && arms.Equals(_lastArmPose)) return;
+            _lastGatePose = gates;
+            _lastArmPose = arms;
+            _hasMechanicalPose = true;
             // Door 1 (Legacy fallback only; deleted under USER-FIX-20 single conformal bottom blast gate)
             if (outerPetalLeft != null)
                 outerPetalLeft.localRotation = _petalLBaseRot * Quaternion.Euler(0f, 0f, -78f * OuterPetalsOpen01);
@@ -3518,13 +3712,17 @@ namespace AlfaSubMod.Modules
                 }
             }
 
-            // Door 2a & 2b (USER-FIX-93 + USER-FIX-97): Spacecraft Dual-Door Cyclops Watertight Airlock Vestibule
-            // Both Fwd (+Y_b hinge) and mirrored Aft (-Y_b hinge) swing -90 deg inward into C-09 on opposite walls,
+            // Door 2a & 2b (NEXT-16 + NEXT-20): Spacecraft Dual-Door Watertight Airlock Vestibule
+            // Forward leaves swing toward the reactor (+Z); aft leaves swing toward the vestibule.
             // and physically seal (Layer 0 + clickable _Leaf triggers) whenever <50% open!
+            if (reactorAirlockFwdLeftGate != null)
+                reactorAirlockFwdLeftGate.localRotation = _airlockFwdLeftBaseRot * Quaternion.Euler(0f, -90f * ReactorAirlockFwdGateOpen01, 0f);
             if (reactorAirlockFwdGate != null)
-                reactorAirlockFwdGate.localRotation = _airlockFwdGateBaseRot * Quaternion.Euler(0f, -90f * ReactorAirlockFwdGateOpen01, 0f);
+                reactorAirlockFwdGate.localRotation = _airlockFwdGateBaseRot * Quaternion.Euler(0f, +90f * ReactorAirlockFwdGateOpen01, 0f);
             if (reactorTunnelVaultGate != null)
                 reactorTunnelVaultGate.localRotation = _vaultGateBaseRot * Quaternion.Euler(0f, -90f * ReactorVaultGateOpen01, 0f);
+            if (reactorAirlockAftRightGate != null)
+                reactorAirlockAftRightGate.localRotation = _airlockAftRightBaseRot * Quaternion.Euler(0f, +90f * ReactorVaultGateOpen01, 0f);
             if (_c09AirlockSealFwd != null)
                 _c09AirlockSealFwd.enabled = ReactorAirlockFwdGateOpen01 < 0.5f;
             if (_c09AirlockSealAft != null)
@@ -3554,7 +3752,7 @@ namespace AlfaSubMod.Modules
             if (_hasMoonpoolSideArmPivots)
             {
                 // Exact cardinal-plane rotational iris yaws (Unity +Y): Arm 1 Port-Fwd (+180), Arm 2 Stbd-Fwd (-90), Arm 3 Port-Aft (+90), Arm 4 Stbd-Aft (0)
-                float[] armYawDeg = { 180f, -90f, 90f, 0f };
+
 
                 // Exact #544 REV-3 4-keyframe pitch + analytic parabolic lift-arch (bump = 4 * ext * (1 - ext)):
                 // Stowed  (latch=0, ext=0): (+15, -169, +159, slide=0.00)
@@ -3586,7 +3784,7 @@ namespace AlfaSubMod.Modules
 
                     if (_hasMultiJointMoonpoolArms)
                     {
-                        float yaw = armYawDeg[i];
+                        float yaw = ArmYawDegrees[i];
                         bool hasRod = _moonpoolPistonRods[i] != null;
                         float maxAllowedSlide = hasRod ? MaxSafeClampPistonSlide : 0.08f;
                         float clampSlide = Mathf.Clamp(rawClampSlide, -0.26f, maxAllowedSlide);
@@ -4001,17 +4199,58 @@ namespace AlfaSubMod.Modules
             }
         }
 
-        private void ApplyDockedArmTuck(Exosuit exo, bool docked)
+        private void ApplyDockedArmTuck(Exosuit exo, bool docked, bool immediateSnap = false)
         {
             if (exo == null) return;
             try
             {
+                if (docked)
+                {
+                    // NEXT-30: Keep Exosuit grounded & dry-flagged while docked so Exosuit.Update() and
+                    // Exosuit.UpdateAnimations() NEVER flip onGround=false into the dangling straight-leg jump loop!
+                    exo.onGround = true;
+                    exo.timeOnGround = Time.time;
+                    exo.precursorOutOfWater = true;
+
+                    var smrs = exo.GetComponentsInChildren<SkinnedMeshRenderer>(true);
+                    for (int i = 0; i < smrs.Length; i++)
+                    {
+                        if (smrs[i] != null) smrs[i].updateWhenOffscreen = true;
+                    }
+                }
+                else
+                {
+                    exo.onGround = false;
+                    if (Player.main == null || Player.main.GetVehicle() != exo || Player.main.GetCurrentSub() == null)
+                    {
+                        exo.precursorOutOfWater = false;
+                    }
+                }
+
                 if (exo.mainAnimator != null)
                 {
-                    // Engage Subnautica's native Moonpool/Cyclops docked crouch/leg-tuck animator state without missing-param warnings
-                    SetAnimatorBoolIfPresent(exo.mainAnimator, "in_seamoth", docked);
-                    SetAnimatorBoolIfPresent(exo.mainAnimator, "docked", docked);
+                    // NEXT-30: Drive Subnautica's authentic Exosuit AnimatorController parameters:
+                    //   - "cyclops_dock" (cinematics layer: exo_cyclops_launchbay_dock -> exo_docked compact leg-tucked pose)
+                    //   - "onGround" & "sit" (base layer: Sit.seat_in -> Sit.seat_idle folded crouch when unpiloted)
+                    SetAnimatorBoolIfPresent(exo.mainAnimator, "cyclops_dock", docked);
+                    SetAnimatorBoolIfPresent(exo.mainAnimator, "onGround", docked);
+                    bool pilotInside = Player.main != null && Player.main.GetVehicle() == exo;
+                    SetAnimatorBoolIfPresent(exo.mainAnimator, "sit", docked && !pilotInside);
+                    if (!docked)
+                    {
+                        SetAnimatorBoolIfPresent(exo.mainAnimator, "moonpool_dock", false);
+                    }
+                    else if (immediateSnap && exo.mainAnimator.isActiveAndEnabled)
+                    {
+                        int cinLayer = exo.mainAnimator.GetLayerIndex("cinematics");
+                        if (cinLayer >= 0)
+                        {
+                            exo.mainAnimator.Play("exo_docked", cinLayer, 1f);
+                        }
+                        exo.mainAnimator.Update(0f);
+                    }
                 }
+
                 if (docked)
                 {
                     if (!_hasSavedArmRots)
@@ -4039,6 +4278,763 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        // =====================================================================
+        // NEXT-36 & NEXT-18: BOTTOM BLAST GATE PERSONNEL ACCESS & BOARDING LADDER
+        // =====================================================================
+
+        private void EnsureBottomGatePersonnelAccessAndBoardingLadder()
+        {
+            // 1. NEXT-18: Hide legacy Port (-1.57, -24.32) hanging vertical ladder if an older un-repacked bundle is loaded,
+            //    while preserving the new sculpted Dead-Aft Prawn_Access_Ladder at (0.00, Y, -24.76)!
+            bool hasAftSculptedLadder = false;
+            Transform ladTf = NuclearPowerGridSystem.FindDeepChild(transform, "Prawn_Access_Ladder");
+            if (ladTf != null)
+            {
+                Renderer lr = ladTf.GetComponent<Renderer>() ?? ladTf.GetComponentInChildren<Renderer>(true);
+                if (lr != null)
+                {
+                    Vector3 localCenter = transform.InverseTransformPoint(lr.bounds.center);
+                    if (Mathf.Abs(localCenter.x) > 0.65f)
+                    {
+                        // Legacy port-catwalk hanging vertical ladder -> hide completely!
+                        ladTf.gameObject.SetActive(false);
+                    }
+                    else
+                    {
+                        hasAftSculptedLadder = true;
+                    }
+                }
+            }
+
+            // Build sleek procedural Alterra straight boarding ladder at Dead Aft (0.00, -2.30..-1.26, -24.74) ONLY as fallback
+            // if running before AlfaSubAssets.bin repack!
+            if (!hasAftSculptedLadder && _proceduralBoardingLadderRoot == null)
+            {
+                Transform existingLad = transform.Find("Alfa_PrawnAftBoardingLadder_Visual");
+                if (existingLad != null)
+                {
+                    _proceduralBoardingLadderRoot = existingLad.gameObject;
+                }
+                else
+                {
+                    _proceduralBoardingLadderRoot = new GameObject("Alfa_PrawnAftBoardingLadder_Visual");
+                    _proceduralBoardingLadderRoot.transform.SetParent(transform, false);
+                    _proceduralBoardingLadderRoot.transform.localPosition = new Vector3(0f, 0f, -24.74f);
+                    _proceduralBoardingLadderRoot.transform.localRotation = Quaternion.identity;
+
+                    if (_proceduralLadderTiMat == null)
+                    {
+                        _proceduralLadderTiMat = AlfaSubController.CreateSafeMeshMaterial(
+                            "Alfa_PrawnLadder_Titanium_Shared", new Color(0.76f, 0.81f, 0.86f, 1f), false, 0f);
+                    }
+                    if (_proceduralLadderCyanMat == null)
+                    {
+                        _proceduralLadderCyanMat = AlfaSubController.CreateSafeMeshMaterial(
+                            "Alfa_PrawnLadder_Cyan_Shared", new Color(0.14f, 0.88f, 1.00f, 1f), true, 1.35f);
+                    }
+
+                    // Left & Right vertical stiles (Y = -2.32 .. -1.24, spacing 0.46m)
+                    CreateClawPart(_proceduralBoardingLadderRoot.transform, "LadderStile_L", PrimitiveType.Cylinder,
+                        new Vector3(-0.23f, -1.78f, 0.04f), Vector3.zero, new Vector3(0.042f, 0.56f, 0.042f), _proceduralLadderTiMat);
+                    CreateClawPart(_proceduralBoardingLadderRoot.transform, "LadderStile_R", PrimitiveType.Cylinder,
+                        new Vector3(+0.23f, -1.78f, 0.04f), Vector3.zero, new Vector3(0.042f, 0.56f, 0.042f), _proceduralLadderTiMat);
+                    CreateClawPart(_proceduralBoardingLadderRoot.transform, "LadderGlowStrip_L", PrimitiveType.Cube,
+                        new Vector3(-0.23f, -1.78f, 0.064f), Vector3.zero, new Vector3(0.014f, 1.04f, 0.010f), _proceduralLadderCyanMat);
+                    CreateClawPart(_proceduralBoardingLadderRoot.transform, "LadderGlowStrip_R", PrimitiveType.Cube,
+                        new Vector3(+0.23f, -1.78f, 0.064f), Vector3.zero, new Vector3(0.014f, 1.04f, 0.010f), _proceduralLadderCyanMat);
+
+                    // 4 anti-slip horizontal rungs from Y = -2.14 up to -1.36
+                    for (int r = 0; r < 4; r++)
+                    {
+                        float ry = Mathf.Lerp(-2.14f, -1.36f, r / 3f);
+                        CreateClawPart(_proceduralBoardingLadderRoot.transform, $"LadderRung_{r + 1}", PrimitiveType.Cylinder,
+                            new Vector3(0f, ry, 0.04f), new Vector3(0f, 0f, 90f), new Vector3(0.028f, 0.23f, 0.028f), _proceduralLadderTiMat);
+                    }
+                    AlfaVanillaReuseLibrary.RebindToSubSkyApplier(_proceduralBoardingLadderRoot, transform);
+                }
+            }
+
+            // 2. Solid Layer-0 Walkable Bottom Blast-Gate Safety Deck (Y_top = -2.30m when gate is sealed; disabled when gate opens!)
+            Transform existingDeck = transform.Find("PrawnBay_BottomGateWalkDeck");
+            GameObject deckGo = existingDeck != null ? existingDeck.gameObject : new GameObject("PrawnBay_BottomGateWalkDeck");
+            deckGo.transform.SetParent(transform, false);
+            deckGo.transform.localPosition = new Vector3(0f, -2.36f, -23.42f);
+            deckGo.transform.localRotation = Quaternion.identity;
+            deckGo.layer = 0;
+            _bottomGateWalkDeckCollider = deckGo.GetComponent<BoxCollider>() ?? deckGo.AddComponent<BoxCollider>();
+            _bottomGateWalkDeckCollider.isTrigger = false;
+            _bottomGateWalkDeckCollider.center = Vector3.zero;
+            _bottomGateWalkDeckCollider.size = new Vector3(2.36f, 0.12f, 2.68f); // Z = [-24.76..-22.08], top = -2.30m flush with aft ladder foot!
+
+            // 3. Exterior Bottom Blast Gate Personnel Boarding HandTarget
+            _bottomGateExteriorTrigger = SpawnPrawnBayInteractiveTrigger(
+                "Interact_PrawnBottomGate_Exterior",
+                new Vector3(0f, -3.42f, -23.00f),
+                new Vector3(2.85f, 1.35f, 2.95f),
+                Quaternion.identity,
+                () => AlfaLoc.Pick("Board Alfa-705 (Prawn Bay Bottom Blast Gate)", "从海虾舱底部大闸门登舰", "Войти на «Альфу-705» через нижние ворота дока"),
+                () => AlfaLoc.Pick("Cycles pressure lock & opens ventral blast gate", "开启海虾舱底部耐压大闸门进入安全踏台", "Запустить цикл шлюза и открыть нижние ворота"),
+                () => BoardViaPrawnBottomGate(),
+                null,
+                HandReticle.IconType.Hand);
+
+            // 4. Interior Bottom Blast Gate Personnel Disembark HandTargets (floor hatch + lower collar wall switch)
+            _bottomGateInteriorTrigger = SpawnPrawnBayInteractiveTrigger(
+                "Interact_PrawnBottomGate_Interior",
+                new Vector3(0f, -2.27f, -23.10f),
+                new Vector3(1.56f, 0.10f, 1.56f),
+                Quaternion.identity,
+                () => AlfaLoc.Pick("Disembark (Prawn Bay Bottom Blast Gate)", "从海虾舱底部大闸门离舰下水", "Выйти через нижние ворота дока «КРАБа»"),
+                () => AlfaLoc.Pick("Seals airlock, opens bottom blast gate & dives out", "闭锁内气闸、开启底部大闸门潜入深海", "Закрыть внутренний шлюз и выйти через нижние ворота"),
+                () => ExitViaPrawnBottomGate(),
+                null,
+                HandReticle.IconType.Hand);
+
+            _bottomGateInteriorPanelTrigger = SpawnPrawnBayInteractiveTrigger(
+                "Interact_PrawnBottomGate_Panel",
+                new Vector3(+1.18f, -1.35f, -24.38f),
+                new Vector3(0.36f, 0.48f, 0.30f),
+                Quaternion.identity,
+                () => AlfaLoc.Pick("Disembark (Prawn Bay Bottom Blast Gate)", "从海虾舱底部大闸门离舰下水", "Выйти через нижние ворота дока «КРАБа»"),
+                () => AlfaLoc.Pick("Seals airlock, opens bottom blast gate & dives out", "闭锁内气闸、开启底部大闸门潜入深海", "Закрыть внутренний шлюз и выйти через нижние ворота"),
+                () => ExitViaPrawnBottomGate(),
+                null,
+                HandReticle.IconType.Hand);
+
+            // 5. Fallback Boarding Straight Ladder HandTargets (auto-disabled if LadderAirlockSystem already placed Interact_Ladder_4 at Z < -24.4)
+            _fallbackBoardingLadderBottomTrigger = SpawnPrawnBayInteractiveTrigger(
+                "Interact_PrawnBoardingLadder_Bottom",
+                new Vector3(0f, -1.52f, -24.58f),
+                new Vector3(0.92f, 1.45f, 0.65f),
+                Quaternion.identity,
+                () => AlfaLoc.Pick("Climb Up Boarding Ladder (To Annular Catwalk)", "向上攀爬登舱直梯（至环形步道）", "Подняться на кольцевые мостки"),
+                () => string.Empty,
+                () => ClimbPrawnBayBoardingLadder(true),
+                null,
+                HandReticle.IconType.Hand);
+
+            _fallbackBoardingLadderTopTrigger = SpawnPrawnBayInteractiveTrigger(
+                "Interact_PrawnBoardingLadder_Top",
+                new Vector3(0f, -0.52f, -24.84f),
+                new Vector3(0.92f, 1.35f, 0.65f),
+                Quaternion.identity,
+                () => AlfaLoc.Pick("Climb Down Boarding Ladder (To Bottom Gate)", "向下攀爬登舱直梯（至底部大闸门）", "Спуститься к нижним воротам"),
+                () => string.Empty,
+                () => ClimbPrawnBayBoardingLadder(false),
+                null,
+                HandReticle.IconType.Hand);
+        }
+
+        private void UpdateBottomGatePersonnelTriggersAndProximity()
+        {
+            bool gateClosedAndIdle = !_isPersonnelGateTransiting &&
+                                     InnerBlastGateOpen01 < 0.08f &&
+                                     State != BaySequenceState.OpeningInnerBlastGate &&
+                                     State != BaySequenceState.CapturingPrawn &&
+                                     State != BaySequenceState.OpeningBottomForDrop &&
+                                     State != BaySequenceState.ReleasingPrawn;
+
+            // The transit coroutine owns the lower deck until the player has landed and the gate has sealed.
+            if (!_isPersonnelGateTransiting && _bottomGateWalkDeckCollider != null && _bottomGateWalkDeckCollider.enabled != gateClosedAndIdle)
+            {
+                _bottomGateWalkDeckCollider.enabled = gateClosedAndIdle;
+                if (gateClosedAndIdle && DockedPrawn != null)
+                {
+                    SetExosuitSubmarineCollisionIgnored(DockedPrawn, true);
+                }
+            }
+
+            Player player = Player.main;
+            if (player == null) return;
+
+            if (_sub == null) _sub = GetComponent<AlfaSubController>();
+            AlfaInteriorController interior = (_sub != null ? _sub.InteriorController : null) ?? GetComponent<AlfaInteriorController>();
+            bool inside = (interior != null && interior.IsPlayerInside) ||
+                          (player.GetCurrentSub() != null && player.GetCurrentSub().gameObject == gameObject);
+            bool inVehicle = player.GetVehicle() != null;
+
+            bool showExterior = !inside && !inVehicle && !_isPersonnelGateTransiting;
+            if (_bottomGateExteriorTrigger != null && _bottomGateExteriorTrigger.enabled != showExterior)
+            {
+                _bottomGateExteriorTrigger.enabled = showExterior;
+            }
+
+            bool showInterior = inside && !inVehicle && !_isPersonnelGateTransiting;
+            if (_bottomGateInteriorTrigger != null && _bottomGateInteriorTrigger.enabled != showInterior)
+            {
+                _bottomGateInteriorTrigger.enabled = showInterior;
+                if (showInterior) NuclearPowerGridSystem.IgnorePlayerAllColliders(_bottomGateInteriorTrigger);
+            }
+            if (_bottomGateInteriorPanelTrigger != null && _bottomGateInteriorPanelTrigger.enabled != showInterior)
+            {
+                _bottomGateInteriorPanelTrigger.enabled = showInterior;
+                if (showInterior) NuclearPowerGridSystem.IgnorePlayerAllColliders(_bottomGateInteriorPanelTrigger);
+            }
+
+            // Auto-defer to LadderAirlockSystem's Interact_Ladder_4_Bottom/Top if already positioned at Dead Aft (|X|<0.45, Z<-24.4)
+            Transform lad4Bot = transform.Find("Interact_Ladder_4_Bottom");
+            bool lad4AlignedAft = lad4Bot != null &&
+                                  Mathf.Abs(lad4Bot.localPosition.x) < 0.45f &&
+                                  lad4Bot.localPosition.z < -24.40f;
+            bool showFallbackLadder = showInterior && !lad4AlignedAft && !_isBoardingLadderClimbing;
+            if (_fallbackBoardingLadderBottomTrigger != null && _fallbackBoardingLadderBottomTrigger.enabled != showFallbackLadder)
+            {
+                _fallbackBoardingLadderBottomTrigger.enabled = showFallbackLadder;
+                if (showFallbackLadder) NuclearPowerGridSystem.IgnorePlayerAllColliders(_fallbackBoardingLadderBottomTrigger);
+            }
+            if (_fallbackBoardingLadderTopTrigger != null && _fallbackBoardingLadderTopTrigger.enabled != showFallbackLadder)
+            {
+                _fallbackBoardingLadderTopTrigger.enabled = showFallbackLadder;
+                if (showFallbackLadder) NuclearPowerGridSystem.IgnorePlayerAllColliders(_fallbackBoardingLadderTopTrigger);
+            }
+
+            // Convenience [E] key when swimming directly below the Prawn Bay bottom blast gate outside without a vehicle
+            if (showExterior && Time.time - _lastPersonnelGateInteractTime > 0.65f)
+            {
+                if (player.GetPDA() == null || !player.GetPDA().isOpen)
+                {
+                    Vector3 gateMouthWorld = transform.TransformPoint(new Vector3(0f, -3.45f, -23.00f));
+                    if (Vector3.Distance(player.transform.position, gateMouthWorld) <= 3.65f && Input.GetKeyDown(KeyCode.E))
+                    {
+                        _lastPersonnelGateInteractTime = Time.time;
+                        BoardViaPrawnBottomGate();
+                    }
+                }
+            }
+        }
+
+        public bool BoardViaPrawnBottomGate()
+        {
+            if (!_initialized) Initialize();
+            if (_isPersonnelGateTransiting || _isBoardingLadderClimbing || Player.main == null) return false;
+            if (Player.main.GetVehicle() != null) return false;
+            if (State != BaySequenceState.IdleEmpty && State != BaySequenceState.DockedReady)
+            {
+                ErrorMessage.AddMessage(AlfaLoc.Pick(
+                    "Prawn Spherical Bay is currently cycling — please wait.",
+                    "海虾球形船坞正在执行序列中，请稍候。", "Идёт цикл шлюзования. Подождите."));
+                return false;
+            }
+
+            _lastPersonnelGateInteractTime = Time.time;
+            StartCoroutine(BoardViaPrawnBottomGateRoutine());
+            return true;
+        }
+
+        public bool ExitViaPrawnBottomGate()
+        {
+            if (!_initialized) Initialize();
+            if (_isPersonnelGateTransiting || _isBoardingLadderClimbing || Player.main == null) return false;
+            if (Player.main.GetVehicle() != null) return false;
+            if (State != BaySequenceState.IdleEmpty && State != BaySequenceState.DockedReady)
+            {
+                ErrorMessage.AddMessage(AlfaLoc.Pick(
+                    "Prawn Spherical Bay is currently cycling — please wait.",
+                    "海虾球形船坞正在执行序列中，请稍候。", "Идёт цикл шлюзования. Подождите."));
+                return false;
+            }
+
+            _lastPersonnelGateInteractTime = Time.time;
+            StartCoroutine(ExitViaPrawnBottomGateRoutine());
+            return true;
+        }
+
+        private IEnumerator BoardViaPrawnBottomGateRoutine()
+        {
+            _isPersonnelGateTransiting = true;
+            _showcasePoseHoldTimer = 0f;
+
+            Player player = Player.main;
+            Rigidbody prb = player != null ? player.rigidBody : null;
+            PlayerController pc = player != null ? player.playerController : null;
+            bool prevInput = pc == null || pc.inputEnabled;
+
+            if (_sub == null) _sub = GetComponent<AlfaSubController>();
+            AlfaInteriorController interior = (_sub != null ? _sub.InteriorController : null) ?? GetComponent<AlfaInteriorController>();
+
+            try
+            {
+                // 1. Strictly seal both C-09 inner airlock doors before opening bottom blast gate
+                _airlockManualFwdTarget = 0f;
+                _airlockManualAftTarget = 0f;
+                while ((ReactorAirlockFwdGateOpen01 > 0.01f || ReactorVaultGateOpen01 > 0.01f) && player != null)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(ReactorAirlockFwdGateOpen01, 0f, 3.2f * dt);
+                    ReactorVaultGateOpen01 = Mathf.MoveTowards(ReactorVaultGateOpen01, 0f, 3.2f * dt);
+                    ApplyMechanicalAnimations();
+                    yield return null;
+                }
+                ReactorAirlockFwdGateOpen01 = 0f;
+                ReactorVaultGateOpen01 = 0f;
+
+                // 2. Disable bottom walk deck & ignore exterior hull collision on player, then swing open 220mm bottom blast gate
+                if (_bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = false;
+                _sub?.Rig?.SetExteriorCollisionWithPlayer(true, force: true);
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -3.10f, -23.00f)));
+
+                if (pc != null) pc.inputEnabled = false;
+                if (prb != null)
+                {
+                    if (!prb.isKinematic)
+                    {
+                        prb.velocity = Vector3.zero;
+                        prb.angularVelocity = Vector3.zero;
+                    }
+                    prb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+                    prb.detectCollisions = false;
+                    prb.isKinematic = true;
+                }
+
+                while (InnerBlastGateOpen01 < 0.98f && Player.main != null)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    InnerBlastGateOpen01 = Mathf.MoveTowards(InnerBlastGateOpen01, 1f, 2.35f * dt);
+                    if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = InnerBlastGateOpen01;
+                    ApplyMechanicalAnimations();
+                    yield return null;
+                }
+                InnerBlastGateOpen01 = 1f;
+                if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = 1f;
+                ApplyMechanicalAnimations();
+
+                // 3. Smoothly glide swimmer up through the open drop-well mouth onto the aft lower boarding platform
+                //    (landing at (0.00, -0.94, -24.18) -> boots at Y=-2.30m, facing 180 deg directly at the aft straight ladder!)
+                if (Player.main != null)
+                {
+                    Vector3 startLocal = transform.InverseTransformPoint(Player.main.transform.position);
+                    Vector3 midGateLocal = new Vector3(0f, -3.05f, -23.55f);
+                    Vector3 landingLocal = LadderAirlockSystem.PrawnLowerLanding;
+                    GetFirstPersonWorldYawAndPitch(out float startWorldYaw, out float startPitch);
+                    float aftLadderWorldYaw = transform.eulerAngles.y + 180f;
+
+                    const float transitDuration = 1.15f;
+                    float elapsed = 0f;
+                    bool switchedDry = false;
+
+                    while (elapsed < transitDuration && Player.main != null)
+                    {
+                        elapsed += Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                        float u = Mathf.Clamp01(elapsed / transitDuration);
+                        Vector3 curLocal;
+                        float curWorldYaw;
+                        float curPitch;
+
+                        if (u < 0.48f)
+                        {
+                            float p1 = Mathf.SmoothStep(0f, 1f, u / 0.48f);
+                            curLocal = Vector3.Lerp(startLocal, midGateLocal, p1);
+                            curWorldYaw = Mathf.LerpAngle(startWorldYaw, aftLadderWorldYaw, p1);
+                            curPitch = Mathf.LerpAngle(startPitch, 14f, p1);
+                        }
+                        else
+                        {
+                            if (!switchedDry)
+                            {
+                                switchedDry = true;
+                                Player.main.SetPrecursorOutOfWater(true);
+                                AlfaInteriorController.ApplyCameraDryState(true);
+                            }
+                            float p2 = Mathf.SmoothStep(0f, 1f, (u - 0.48f) / 0.52f);
+                            curLocal = Vector3.Lerp(midGateLocal, landingLocal, p2);
+                            curWorldYaw = aftLadderWorldYaw;
+                            curPitch = Mathf.LerpAngle(14f, 0f, p2);
+                        }
+
+                        Player.main.SetPosition(transform.TransformPoint(curLocal));
+                        ApplyFirstPersonWorldYawAndPitch(curWorldYaw, curPitch);
+                        yield return null;
+                    }
+
+                    if (Player.main != null)
+                    {
+                        if (_bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = true;
+                        if (interior != null)
+                        {
+                            interior.EnterSubmarine(Player.main, landingLocal);
+                            interior.IgnoreAllUseableCollidersWithPlayer(Player.main, force: true);
+                        }
+                        else
+                        {
+                            Player.main.SetPosition(transform.TransformPoint(landingLocal));
+                        }
+                        ApplyFirstPersonWorldYawAndPitch(aftLadderWorldYaw, 0f);
+                        Player.main.SetPrecursorOutOfWater(true);
+                        Player.main.SetMotorMode(Player.MotorMode.Walk);
+                        AlfaInteriorController.ApplyCameraDryState(true);
+                        Physics.SyncTransforms();
+                    }
+                }
+
+                // Restore player walking controls immediately once standing on the lower safety deck while gate seals beneath!
+                if (prb != null)
+                {
+                    prb.detectCollisions = true;
+                    if (!prb.isKinematic)
+                    {
+                        prb.velocity = Vector3.zero;
+                        prb.angularVelocity = Vector3.zero;
+                    }
+                }
+                if (pc != null)
+                {
+                    pc.inputEnabled = prevInput;
+                    pc.SetEnabled(true);
+                }
+
+                // Enabling the walking motor can recreate its capsule. Restore
+                // hull collision ignores before running the next physics step.
+                if (player != null && interior != null)
+                {
+                    Vector3 landing = LadderAirlockSystem.PrawnLowerLanding;
+                    interior.EnterSubmarine(player, landing);
+                    Vector3 worldLanding = transform.TransformPoint(landing);
+                    player.SetPosition(worldLanding);
+                    if (prb != null) prb.position = worldLanding;
+                    Physics.SyncTransforms();
+                }
+
+                // 4. Smoothly seal the bottom blast gate
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -2.80f, -23.00f)));
+                while (InnerBlastGateOpen01 > 0.01f)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    InnerBlastGateOpen01 = Mathf.MoveTowards(InnerBlastGateOpen01, 0f, 2.45f * dt);
+                    if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = InnerBlastGateOpen01;
+                    ApplyMechanicalAnimations();
+                    yield return null;
+                }
+                InnerBlastGateOpen01 = 0f;
+                if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = 0f;
+                ApplyMechanicalAnimations();
+            }
+            finally
+            {
+                if (_bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = true;
+                if (prb != null) prb.detectCollisions = true;
+                if (pc != null)
+                {
+                    pc.inputEnabled = prevInput;
+                    pc.SetEnabled(true);
+                }
+                _isPersonnelGateTransiting = false;
+            }
+        }
+
+        private IEnumerator ExitViaPrawnBottomGateRoutine()
+        {
+            _isPersonnelGateTransiting = true;
+            _showcasePoseHoldTimer = 0f;
+
+            Player player = Player.main;
+            Rigidbody prb = player != null ? player.rigidBody : null;
+            PlayerController pc = player != null ? player.playerController : null;
+            bool prevInput = pc == null || pc.inputEnabled;
+
+            if (_sub == null) _sub = GetComponent<AlfaSubController>();
+            AlfaInteriorController interior = (_sub != null ? _sub.InteriorController : null) ?? GetComponent<AlfaInteriorController>();
+
+            try
+            {
+                // 1. Seal both C-09 inner airlock doors first
+                _airlockManualFwdTarget = 0f;
+                _airlockManualAftTarget = 0f;
+                while ((ReactorAirlockFwdGateOpen01 > 0.01f || ReactorVaultGateOpen01 > 0.01f) && Player.main != null)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    ReactorAirlockFwdGateOpen01 = Mathf.MoveTowards(ReactorAirlockFwdGateOpen01, 0f, 3.2f * dt);
+                    ReactorVaultGateOpen01 = Mathf.MoveTowards(ReactorVaultGateOpen01, 0f, 3.2f * dt);
+                    ApplyMechanicalAnimations();
+                    yield return null;
+                }
+                ReactorAirlockFwdGateOpen01 = 0f;
+                ReactorVaultGateOpen01 = 0f;
+
+                if (pc != null) pc.inputEnabled = false;
+                if (prb != null)
+                {
+                    if (!prb.isKinematic)
+                    {
+                        prb.velocity = Vector3.zero;
+                        prb.angularVelocity = Vector3.zero;
+                    }
+                    prb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+                    prb.detectCollisions = false;
+                    prb.isKinematic = true;
+                }
+
+                _sub?.Rig?.SetExteriorCollisionWithPlayer(true, force: true);
+                if (_bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = false;
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -2.80f, -23.00f)));
+
+                Vector3 startLocal = Player.main != null
+                    ? transform.InverseTransformPoint(Player.main.transform.position)
+                    : LadderAirlockSystem.PrawnLowerLanding;
+                Vector3 prepLocal = new Vector3(0f, -1.05f, -23.35f);
+                GetFirstPersonWorldYawAndPitch(out float startWorldYaw, out float startPitch);
+                float subWorldYaw = transform.eulerAngles.y;
+
+                // 2. Swing open bottom blast gate while stepping smoothly to drop-well rim
+                while (InnerBlastGateOpen01 < 0.98f && Player.main != null)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    InnerBlastGateOpen01 = Mathf.MoveTowards(InnerBlastGateOpen01, 1f, 2.35f * dt);
+                    if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = InnerBlastGateOpen01;
+                    ApplyMechanicalAnimations();
+
+                    float pOpen = Mathf.SmoothStep(0f, 1f, InnerBlastGateOpen01);
+                    Player.main.SetPosition(transform.TransformPoint(Vector3.Lerp(startLocal, prepLocal, pOpen)));
+                    ApplyFirstPersonWorldYawAndPitch(
+                        Mathf.LerpAngle(startWorldYaw, subWorldYaw, pOpen),
+                        Mathf.LerpAngle(startPitch, -18f, pOpen));
+                    yield return null;
+                }
+                InnerBlastGateOpen01 = 1f;
+                if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = 1f;
+                ApplyMechanicalAnimations();
+
+                // 3. Smoothly descend through open bottom gate into safe ocean exit below hull
+                Vector3 safeExitWorld = ComputeSeabedSafeDropWorldPosition();
+                Vector3 exitLocal = transform.InverseTransformPoint(safeExitWorld);
+
+                const float dropDuration = 0.82f;
+                float elapsed = 0f;
+                while (elapsed < dropDuration && Player.main != null)
+                {
+                    elapsed += Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    float u = Mathf.SmoothStep(0f, 1f, Mathf.Clamp01(elapsed / dropDuration));
+                    Vector3 curLocal = Vector3.Lerp(prepLocal, exitLocal, u);
+                    Player.main.SetPosition(transform.TransformPoint(curLocal));
+                    ApplyFirstPersonWorldYawAndPitch(subWorldYaw, Mathf.LerpAngle(-18f, 0f, u));
+                    yield return null;
+                }
+
+                if (Player.main != null)
+                {
+                    Vector3 finalExitWorld = transform.TransformPoint(exitLocal);
+                    if (interior != null)
+                    {
+                        interior.ExitSubmarine(Player.main, finalExitWorld);
+                    }
+                    else
+                    {
+                        Player.main.SetPrecursorOutOfWater(false);
+                        AlfaInteriorController.ApplyCameraDryState(false);
+                        if (Player.main.GetCurrentSub() != null) Player.main.SetCurrentSub(null, true);
+                        Player.main.SetPosition(finalExitWorld);
+                        Player.main.SetMotorMode(Player.MotorMode.Dive);
+                    }
+                    ApplyFirstPersonWorldYawAndPitch(subWorldYaw, 0f);
+                    Physics.SyncTransforms();
+                }
+
+                if (prb != null)
+                {
+                    prb.detectCollisions = true;
+                    prb.isKinematic = false;
+                    prb.velocity = -transform.up * 1.2f;
+                    prb.angularVelocity = Vector3.zero;
+                }
+                if (pc != null)
+                {
+                    pc.inputEnabled = prevInput;
+                    pc.SetEnabled(true);
+                }
+
+                // 4. Seal bottom blast gate behind exiting swimmer
+                AlfaSoundscapeHarvester.PlayBulkheadDoorSound(transform.TransformPoint(new Vector3(0f, -3.10f, -23.00f)));
+                while (InnerBlastGateOpen01 > 0.01f)
+                {
+                    float dt = Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    InnerBlastGateOpen01 = Mathf.MoveTowards(InnerBlastGateOpen01, 0f, 2.45f * dt);
+                    if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = InnerBlastGateOpen01;
+                    ApplyMechanicalAnimations();
+                    yield return null;
+                }
+                InnerBlastGateOpen01 = 0f;
+                if (outerPetalLeft == null && outerPetalRight == null) OuterPetalsOpen01 = 0f;
+                ApplyMechanicalAnimations();
+
+                _sub?.Rig?.SetExteriorCollisionWithPlayer(false, force: true);
+            }
+            finally
+            {
+                if (_bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = true;
+                if (prb != null) prb.detectCollisions = true;
+                if (pc != null)
+                {
+                    pc.inputEnabled = prevInput;
+                    pc.SetEnabled(true);
+                }
+                _isPersonnelGateTransiting = false;
+            }
+        }
+
+        /// <summary>
+        /// NEXT-36 & NEXT-29: Smooth 3-phase climb up/down the Dead-Aft Prawn Bay boarding straight ladder
+        /// (`(0.00f, Y=-2.30..-1.26f, -24.76f)`), strictly facing the ladder rungs (`Yaw = 180°` toward `-Z_u`)!
+        /// </summary>
+        public bool ClimbPrawnBayBoardingLadder(bool climbUp)
+        {
+            if (!_initialized) Initialize();
+            if (_isBoardingLadderClimbing || _isPersonnelGateTransiting || Player.main == null) return false;
+            if (Player.main.GetVehicle() != null) return false;
+
+            StartCoroutine(ClimbPrawnBayBoardingLadderRoutine(climbUp));
+            return true;
+        }
+
+        private IEnumerator ClimbPrawnBayBoardingLadderRoutine(bool climbUp)
+        {
+            _isBoardingLadderClimbing = true;
+            Player player = Player.main;
+            Rigidbody prb = player != null ? player.rigidBody : null;
+            PlayerController pc = player != null ? player.playerController : null;
+            bool prevInput = pc == null || pc.inputEnabled;
+
+            var passCols = new List<Collider>(8);
+            var allCols = GetComponentsInChildren<Collider>(true);
+            for (int i = 0; i < allCols.Length; i++)
+            {
+                Collider c = allCols[i];
+                if (c == null || !c.enabled) continue;
+                string cn = c.gameObject.name;
+                if (cn.IndexOf("Walk_PrawnBay", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    cn.IndexOf("Solid_Prawn", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    passCols.Add(c);
+                }
+            }
+
+            Collider[] playerCols = player != null ? player.GetComponentsInChildren<Collider>(true) : Array.Empty<Collider>();
+            CharacterController charCtrl = player?.groundMotor != null ? player.groundMotor.GetComponent<CharacterController>() : null;
+            void IgnorePassThrough(bool ignore)
+            {
+                for (int d = 0; d < passCols.Count; d++)
+                {
+                    Collider dc = passCols[d];
+                    if (dc == null) continue;
+                    for (int p = 0; p < playerCols.Length; p++)
+                    {
+                        if (playerCols[p] != null) Physics.IgnoreCollision(playerCols[p], dc, ignore);
+                    }
+                    if (Player.mainCollider != null) Physics.IgnoreCollision(Player.mainCollider, dc, ignore);
+                    if (charCtrl != null) Physics.IgnoreCollision(charCtrl, dc, ignore);
+                }
+            }
+
+            IgnorePassThrough(true);
+            if (pc != null) pc.inputEnabled = false;
+            if (prb != null)
+            {
+                if (!prb.isKinematic)
+                {
+                    prb.velocity = Vector3.zero;
+                    prb.angularVelocity = Vector3.zero;
+                }
+                prb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
+                prb.detectCollisions = false;
+                prb.isKinematic = true;
+            }
+
+            try
+            {
+                Vector3 lowerLandingLocal = LadderAirlockSystem.PrawnLowerLanding;
+                Vector3 upperLandingLocal = LadderAirlockSystem.PrawnUpperLanding;
+                Vector3 startLocal = player != null ? transform.InverseTransformPoint(player.transform.position) : (climbUp ? lowerLandingLocal : upperLandingLocal);
+                Vector3 endLocal = climbUp ? upperLandingLocal : lowerLandingLocal;
+
+                Vector3 rungStartLocal = new Vector3(0f, climbUp ? -0.94f : +0.10f, -24.48f);
+                Vector3 rungEndLocal = new Vector3(0f, climbUp ? +0.14f : -0.94f, -24.48f);
+
+                float subWorldYaw = transform.eulerAngles.y;
+                GetFirstPersonWorldYawAndPitch(out float startWorldYaw, out float startPitch);
+                // NEXT-29: Rungs on Dead-Aft wall (-24.76) are in front when looking -Z_u (Yaw = 180 deg = facing rungs squarely!)
+                float faceRungsWorldYaw = subWorldYaw + 180f;
+                float stepOffWorldYaw = subWorldYaw;
+
+                AlfaSoundscapeHarvester.PlayUiClick(player != null ? player.transform.position : transform.position);
+
+                const float duration = 1.15f;
+                float t = 0f;
+                while (t < duration && Player.main != null)
+                {
+                    t += Mathf.Clamp(Time.deltaTime, 0.001f, 0.05f);
+                    float u = Mathf.Clamp01(t / duration);
+                    Vector3 curLocal;
+                    float curWorldYaw;
+                    float curPitch;
+
+                    if (u < 0.20f)
+                    {
+                        float p1 = Mathf.SmoothStep(0f, 1f, u / 0.20f);
+                        curLocal = Vector3.Lerp(startLocal, rungStartLocal, p1);
+                        curWorldYaw = Mathf.LerpAngle(startWorldYaw, faceRungsWorldYaw, p1);
+                        curPitch = Mathf.LerpAngle(startPitch, climbUp ? 5.5f : -5.5f, p1);
+                    }
+                    else if (u < 0.80f)
+                    {
+                        float p2 = (u - 0.20f) / 0.60f;
+                        float rungPhase = p2 * Mathf.PI * 8f;
+                        float pull = Mathf.Clamp01(p2 + 0.02f * Mathf.Sin(rungPhase));
+                        curLocal = Vector3.Lerp(rungStartLocal, rungEndLocal, pull);
+                        curLocal.x += Mathf.Sin(rungPhase * 0.5f) * 0.022f;
+                        curWorldYaw = faceRungsWorldYaw + Mathf.Sin(rungPhase * 0.5f) * 1.4f;
+                        curPitch = (climbUp ? 5.5f : -5.5f) + Mathf.Sin(rungPhase) * 2.0f;
+                    }
+                    else
+                    {
+                        float p3 = Mathf.SmoothStep(0f, 1f, (u - 0.80f) / 0.20f);
+                        curLocal = Vector3.Lerp(rungEndLocal, endLocal, p3);
+                        curWorldYaw = Mathf.LerpAngle(faceRungsWorldYaw, stepOffWorldYaw, p3);
+                        curPitch = Mathf.LerpAngle(climbUp ? 5.5f : -5.5f, 0f, p3);
+                    }
+
+                    Player.main.SetPosition(transform.TransformPoint(curLocal));
+                    ApplyFirstPersonWorldYawAndPitch(curWorldYaw, curPitch);
+                    yield return null;
+                }
+
+                if (Player.main != null)
+                {
+                    if (!climbUp && _bottomGateWalkDeckCollider != null) _bottomGateWalkDeckCollider.enabled = true;
+                    Vector3 finalWorld = transform.TransformPoint(endLocal);
+                    Player.main.SetPosition(finalWorld);
+                    ApplyFirstPersonWorldYawAndPitch(stepOffWorldYaw, 0f);
+                    if (prb != null) prb.position = finalWorld;
+                    Physics.SyncTransforms();
+                }
+            }
+            finally
+            {
+                IgnorePassThrough(false);
+                if (prb != null)
+                {
+                    prb.detectCollisions = true;
+                    if (!prb.isKinematic)
+                    {
+                        prb.velocity = Vector3.zero;
+                        prb.angularVelocity = Vector3.zero;
+                    }
+                }
+                if (pc != null)
+                {
+                    pc.inputEnabled = prevInput;
+                    pc.SetEnabled(true);
+                }
+                if (Player.main != null)
+                {
+                    try
+                    {
+                        Player.main.SetPrecursorOutOfWater(true);
+                        Player.main.SetMotorMode(Player.MotorMode.Walk);
+                    }
+                    catch { }
+                }
+                _isBoardingLadderClimbing = false;
+            }
+        }
+
         /// <summary>
         /// Directly poses the 3-door double-hull pressure lock and 4 extended claw arms for deterministic
         /// multi-phase visual inspection / 10a-10d showcase captures.
@@ -4055,8 +5051,9 @@ namespace AlfaSubMod.Modules
             OuterPetalsOpen01 = Mathf.Clamp01(outerPetals01);
             InnerBlastGateOpen01 = Mathf.Clamp01(innerBlastGate01);
             ReactorVaultGateOpen01 = Mathf.Clamp01(reactorVaultGate01);
-            ReactorAirlockFwdGateOpen01 = ReactorVaultGateOpen01;
-            _airlockManualFwdTarget = ReactorAirlockFwdGateOpen01;
+            // NEXT-16: Strict mutual exclusion — never open both C-09 airlock doors simultaneously
+            ReactorAirlockFwdGateOpen01 = 0f;
+            _airlockManualFwdTarget = 0f;
             _airlockManualAftTarget = ReactorVaultGateOpen01;
             _c09FwdOpenDuration = 0f;
             _c09FwdFarDuration = 0f;
@@ -4133,7 +5130,9 @@ namespace AlfaSubMod.Modules
         {
             if (DockedPrawn == null || Player.main == null || Inventory.main == null)
             {
-                ErrorMessage.AddMessage("No Prawn Suit docked in Spherical Bay.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick(
+                    "No Prawn Suit docked in Spherical Bay.",
+                    "球形停靠船坞内当前未停靠海虾号。", "В сферическом доке нет пристыкованного «КРАБа»."));
                 return;
             }
             if (DockedPrawn.modules == null) return;
@@ -4144,7 +5143,9 @@ namespace AlfaSubMod.Modules
         {
             if (DockedPrawn == null || DockedPrawn.storageContainer == null || Player.main == null || Inventory.main == null)
             {
-                ErrorMessage.AddMessage("No Prawn Suit docked in Spherical Bay.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick(
+                    "No Prawn Suit docked in Spherical Bay.",
+                    "球形停靠船坞内当前未停靠海虾号。", "В сферическом доке нет пристыкованного «КРАБа»."));
                 return;
             }
             if (DockedPrawn.storageContainer.container == null) return;
@@ -4156,12 +5157,54 @@ namespace AlfaSubMod.Modules
             return $"State={State}, Docked={(DockedPrawn != null ? DockedPrawn.name : "none")}, PrawnSubY=[{DockedPrawnLowestSubY:F2},{DockedPrawnHighestSubY:F2}], Doors=(Outer:{OuterPetalsOpen01:F2}, Inner:{InnerBlastGateOpen01:F2}, Vault:{ReactorVaultGateOpen01:F2}), Arms={FourArmsLatch01:F2}, Recharged={TotalEnergyTransferredToPrawn:F1}, Repaired={TotalHealthRepairedOnPrawn:F1}";
         }
 
+        private static void GetFirstPersonWorldYawAndPitch(out float worldYawDeg, out float pitchDeg)
+        {
+            worldYawDeg = 0f;
+            pitchDeg = 0f;
+            if (Player.main != null)
+            {
+                worldYawDeg = Player.main.transform.eulerAngles.y;
+            }
+            MainCameraControl mcc = MainCameraControl.main;
+            if (mcc != null)
+            {
+                worldYawDeg += mcc.rotationX;
+                pitchDeg = mcc.rotationY;
+            }
+        }
+
+        private static void ApplyFirstPersonWorldYawAndPitch(float worldYawDeg, float pitchDeg)
+        {
+            if (Player.main == null) return;
+            MainCameraControl mcc = MainCameraControl.main;
+            if (mcc != null)
+            {
+                Player.main.transform.rotation = Quaternion.identity;
+                mcc.rotationX = Mathf.Repeat(worldYawDeg + 180f, 360f) - 180f;
+                mcc.rotationY = Mathf.Clamp(pitchDeg, -80f, 80f);
+            }
+            else
+            {
+                Player.main.transform.rotation = Quaternion.Euler(0f, worldYawDeg, 0f);
+            }
+        }
+
         private void OnDestroy()
         {
             if (_glideBeaconMat != null)
             {
                 Destroy(_glideBeaconMat);
                 _glideBeaconMat = null;
+            }
+            if (_proceduralLadderTiMat != null)
+            {
+                Destroy(_proceduralLadderTiMat);
+                _proceduralLadderTiMat = null;
+            }
+            if (_proceduralLadderCyanMat != null)
+            {
+                Destroy(_proceduralLadderCyanMat);
+                _proceduralLadderCyanMat = null;
             }
             for (int i = 0; i < _glideRingMeshes.Length; i++)
             {
@@ -4174,3 +5217,4 @@ namespace AlfaSubMod.Modules
         }
     }
 }
+

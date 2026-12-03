@@ -68,6 +68,8 @@ namespace AlfaSubMod.Core
 
         // [B4-06] Custom Alfa705Submarine PingType & hull paint color sync
         private AlfaCustomizationSystem _customization;
+        private Modules.PrawnSphericalBayController _prawnBay;
+        private Modules.LadderAirlockSystem _ladderSys;
         private bool _customPingInitialized;
         private Color _lastSyncedPingAccent = new Color(-1f, -1f, -1f, -1f);
 
@@ -94,6 +96,7 @@ namespace AlfaSubMod.Core
             _lastSubWorldPos = transform.position;
             _lastSubWorldRot = transform.rotation;
             _hasLastTransform = true;
+            if (!GetComponent<AlfaCabinVisibility>()) gameObject.AddComponent<AlfaCabinVisibility>();
             CreateInteriorTriggerCollider();
             EnsureInteriorObjectColliders();
             EnsureCustomPingTypeAndColorSync(force: true);
@@ -143,18 +146,18 @@ namespace AlfaSubMod.Core
             AddSolidBox("Solid_C11_TorpedoManifold_Port", new Vector3(+2.55f, -0.35f, +21.85f), new Vector3(0.56f, 0.56f, 3.20f));
             AddSolidBox("Solid_C11_TorpedoManifold_Stbd", new Vector3(-2.55f, -0.35f, +21.85f), new Vector3(0.56f, 0.56f, 3.20f));
 
-            // USER-FIX-88 + USER-FIX-110: Mobile Scanner Room Port & Starboard curved-wall display consoles recessed at |X|=3.31
-            // (inward solid face |X|=3.226m strictly behind Interact_MobileScannerScreen at |X|=3.185m and WorldSpace Canvas at |X|=3.156m!)
-            AddSolidBox("Solid_ScannerScreen_Port", new Vector3(+3.31f, +1.23f, +13.00f), new Vector3(0.18f, 1.18f, 1.38f));
-            AddSolidBox("Solid_ScannerScreen_Stbd", new Vector3(-3.31f, +1.23f, +13.00f), new Vector3(0.18f, 1.18f, 1.38f));
+            // USER-FIX-88 + USER-FIX-110 + NEXT-38: Mobile Scanner Room Port & Starboard raised curved-wall display consoles
+            // recessed at |X|=3.38, Y=+1.46, Euler(0, 0, ±11 deg) matching @geo-struct & @combat-holo 1:1!
+            AddSolidBox("Solid_ScannerScreen_Port", new Vector3(+3.15f, +1.48f, +13.00f), new Vector3(0.12f, 1.04f, 1.32f));
+            AddSolidBox("Solid_ScannerScreen_Stbd", new Vector3(-3.15f, +1.48f, +13.00f), new Vector3(0.12f, 1.04f, 1.32f));
             Transform spPort = root.transform.Find("Solid_ScannerScreen_Port");
-            if (spPort != null) spPort.localRotation = Quaternion.Euler(0f, 0f, +21f);
+            if (spPort != null) spPort.localRotation = Quaternion.Euler(0f, 0f, +24f);
             Transform spStbd = root.transform.Find("Solid_ScannerScreen_Stbd");
-            if (spStbd != null) spStbd.localRotation = Quaternion.Euler(0f, 0f, -21f);
+            if (spStbd != null) spStbd.localRotation = Quaternion.Euler(0f, 0f, -24f);
 
             // USER-FIX-89: Relocated Starboard (+X_u) SubName bezel onto flat rear Bulkhead_X12 at (+2.36, +1.52, +18.12);
             // kept Port (-X_u) Fire/Lights bezel on curved wall at (-3.08, +1.84, +20.75)!
-            AddSolidBox("Solid_BridgeWallBezel_Port", new Vector3(+2.36f, +1.52f, +18.12f), new Vector3(0.86f, 0.68f, 0.12f));
+            AddSolidBox("Solid_BridgeWallBezel_Port", new Vector3(-1.22f, +1.52f, +18.12f), new Vector3(0.86f, 0.68f, 0.12f));
             AddSolidBox("Solid_BridgeWallBezel_Stbd", new Vector3(-3.08f, +1.84f, +20.75f), new Vector3(0.16f, 0.85f, 0.92f));
 
             InteriorSolidObjectColliderCount = count;
@@ -177,18 +180,25 @@ namespace AlfaSubMod.Core
                 if (tf == null) continue;
                 if (tf.name == "Solid_BridgeWing_Port")
                 {
-                    // P0-04 (#543): Only disable if it sits on legacy +X Starboard (deleted USER-FIX-55); keep active -X Port pedestal SOLID!
+                    // P0-04 (#543) + NEXT-43: Only disable if it sits on legacy +X Starboard (deleted USER-FIX-55);
+                    // when seated on -X Port, align to widened 4x2 pedestal (-2.72, 0.52, 20.75), size=(0.58, 0.92, 1.50), top Y=0.98m < 1.01m!
                     if (tf.localPosition.x > 0f)
                     {
                         tf.gameObject.SetActive(false);
                     }
+                    else
+                    {
+                        tf.localPosition = new Vector3(-2.72f, 0.52f, 20.75f);
+                        BoxCollider bc = tf.GetComponent<BoxCollider>();
+                        if (bc != null) bc.size = new Vector3(0.58f, 0.92f, 1.50f);
+                    }
                 }
                 else if (tf.name == "Solid_BridgeWing_Stbd")
                 {
-                    // Single Unified Port Wing Pedestal base at (-2.72, 0.55, 20.95), top Y=1.03m < screen Y=1.22m!
-                    tf.localPosition = new Vector3(-2.72f, 0.55f, 20.95f);
+                    // [NEXT-43] Single Unified Port Wing 4x2 Pedestal base at (-2.72, 0.52, 20.75), top Y=0.98m < bottom button row Y=1.01m!
+                    tf.localPosition = new Vector3(-2.72f, 0.52f, 20.75f);
                     BoxCollider bc = tf.GetComponent<BoxCollider>();
-                    if (bc != null) bc.size = new Vector3(0.92f, 0.96f, 0.66f);
+                    if (bc != null) bc.size = new Vector3(0.58f, 0.92f, 1.50f);
                 }
                 else if (tf.name == "Solid_C09_VestibuleCurb")
                 {
@@ -241,18 +251,27 @@ namespace AlfaSubMod.Core
 
             Vector3 localPos = transform.InverseTransformPoint(player.transform.position);
             PlayerLocalPosition = localPos;
+            if (_rig && localPos.sqrMagnitude < 2500f) _rig.InitializePlayerContacts(IsPlayerInside);
+            if (_prawnBay == null) _prawnBay = GetComponent<Modules.PrawnSphericalBayController>();
+            if (_ladderSys == null) _ladderSys = GetComponent<Modules.LadderAirlockSystem>();
+            bool seatTransition = _sub != null && _sub.ARDomeController != null && _sub.ARDomeController.IsSeatTransitionActive;
+            bool personnelTransiting = seatTransition || (_prawnBay != null && _prawnBay.IsPersonnelTransitActive) ||
+                                       (_ladderSys != null && _ladderSys.IsTransitAnimating);
             bool withinBounds = IsLocalPointInsideHull(localPos);
 
-            if (withinBounds && !IsPlayerInside)
+            if (!personnelTransiting)
             {
-                SetPlayerInsideState(player, true);
-            }
-            else if (!withinBounds && IsPlayerInside && (_sub == null || !_sub.IsPiloting))
-            {
-                // Hysteresis margin of 0.45m prevents oscillation at airlock threshold
-                if (!IsLocalPointInsideHull(localPos, 0.45f))
+                if (withinBounds && !IsPlayerInside)
                 {
-                    SetPlayerInsideState(player, false);
+                    SetPlayerInsideState(player, true);
+                }
+                else if (!withinBounds && IsPlayerInside && (_sub == null || !_sub.IsPiloting))
+                {
+                    // Hysteresis margin of 0.45m prevents oscillation at airlock threshold
+                    if (!IsLocalPointInsideHull(localPos, 0.45f))
+                    {
+                        SetPlayerInsideState(player, false);
+                    }
                 }
             }
 
@@ -262,8 +281,11 @@ namespace AlfaSubMod.Core
                     ? AlfaDeckLevel.UpperDeck
                     : AlfaDeckLevel.LowerDeck;
 
-                EnforceInteriorWalkableBounds(player, ref localPos);
-                MaintainDryWalkingAndOxygen(player, Time.deltaTime);
+                if (!personnelTransiting)
+                {
+                    EnforceInteriorWalkableBounds(player, ref localPos);
+                    MaintainDryWalkingAndOxygen(player, Time.deltaTime);
+                }
             }
 
             UpdateProximityBoardingAndPilotFallback(player);
@@ -344,8 +366,12 @@ namespace AlfaSubMod.Core
 
         private void FixedUpdate()
         {
-            // [SCEN-30] Zero-GC immediate intercept before PhysX depenetrates newly dropped items against Exterior_Collider!
-            if (IsPlayerInside)
+            // [SCEN-30 + NEXT-27] Immediate FixedUpdate intercept ONLY while PDA is open or within 1.5s after closing PDA
+            // (prevents 50Hz full-ship OverlapBoxNonAlloc PhysX broadphase contention during normal interior door walking!).
+            if (!IsPlayerInside) return;
+            bool pdaActive = _pdaRecentDropGraceTimer > 0f ||
+                             (Player.main != null && Player.main.GetPDA() != null && Player.main.GetPDA().isOpen);
+            if (pdaActive)
             {
                 ScanAndAdoptInteriorDroppedPickups();
             }
@@ -372,7 +398,9 @@ namespace AlfaSubMod.Core
             // 2) When the submarine genuinely moves/turns, apply the exact incremental delta to BOTH transform.position
             //    AND rigidBody.position in lockstep!
             Player player = Player.main;
-            if (IsPlayerInside && player != null && (_sub == null || !_sub.IsPiloting))
+            if (IsPlayerInside && player != null && (_sub == null || (!_sub.IsPiloting &&
+                (_sub.ARDomeController == null || !_sub.ARDomeController.IsSeatTransitionActive))) &&
+                (_prawnBay == null || !_prawnBay.IsPersonnelTransitActive) && (_ladderSys == null || !_ladderSys.IsTransitAnimating))
             {
                 Vector3 posDelta = transform.position - _lastSubWorldPos;
                 float angDelta = Quaternion.Angle(_lastSubWorldRot, transform.rotation);
@@ -458,18 +486,23 @@ namespace AlfaSubMod.Core
         {
             if (player == null) return;
             if (_sub != null && _sub.IsPiloting) return;
-            var ladderSys = GetComponent<Modules.LadderAirlockSystem>();
-            if (ladderSys != null && ladderSys.IsTransitAnimating) return;
+            if (_ladderSys == null) _ladderSys = GetComponent<Modules.LadderAirlockSystem>();
+            if (_ladderSys != null && _ladderSys.IsTransitAnimating) return;
+            if (_prawnBay == null) _prawnBay = GetComponent<Modules.PrawnSphericalBayController>();
+            if (_prawnBay != null && _prawnBay.IsPersonnelTransitActive) return;
 
             bool needsRecovery = false;
             Vector3 safeLocal = localPos;
 
             if (localPos.z < -20.15f)
             {
-                // Inside Prawn Spherical Bay: catwalk top is at Y = -1.20m (player origin ~ +0.12m)
-                if (localPos.y < -1.65f)
+                // [NEXT-36 + #80/#82] Inside Prawn Spherical Bay (Y_catwalk_top = -1.260f -> standing waist +0.10f):
+                // when bottom walk deck (Y_top=-2.30m, waist ~ -0.94m) is active, allow full standing/walking down to -2.55m;
+                // only pull back to catwalk below -1.65m when bottom gate is open!
+                float minSafeBayY = (_prawnBay != null && _prawnBay.IsBottomWalkDeckActive) ? -2.55f : -1.65f;
+                if (localPos.y < minSafeBayY)
                 {
-                    safeLocal = new Vector3(0f, 0.12f, -20.85f);
+                    safeLocal = localPos.z < -23f ? Modules.LadderAirlockSystem.PrawnUpperLanding : new Vector3(0f, 0.10f, -20.85f);
                     needsRecovery = true;
                 }
             }
@@ -924,7 +957,7 @@ namespace AlfaSubMod.Core
                     {
                         try
                         {
-                            HandReticle.main?.SetText(HandReticle.TextType.Hand, AlfaLoc.Pick("Board Alfa-705", "登舰 阿尔法-705"), false, GameInput.Button.Exit);
+                            HandReticle.main?.SetText(HandReticle.TextType.Hand, AlfaLoc.Pick("Board Alfa-705", "登舰 阿尔法-705", "Подняться на борт «Альфы-705»"), false, GameInput.Button.Exit);
                             HandReticle.main?.SetText(HandReticle.TextType.HandSubscript, string.Empty, false);
                             HandReticle.main?.SetIcon(HandReticle.IconType.Interact, 1f);
                         }
@@ -938,7 +971,7 @@ namespace AlfaSubMod.Core
                     {
                         try
                         {
-                            HandReticle.main?.SetText(HandReticle.TextType.Hand, AlfaLoc.Pick("Board Alfa-705", "登舰 阿尔法-705"), false, GameInput.Button.Exit);
+                            HandReticle.main?.SetText(HandReticle.TextType.Hand, AlfaLoc.Pick("Board Alfa-705", "登舰 阿尔法-705", "Подняться на борт «Альфы-705»"), false, GameInput.Button.Exit);
                             HandReticle.main?.SetText(HandReticle.TextType.HandSubscript, string.Empty, false);
                             HandReticle.main?.SetIcon(HandReticle.IconType.Interact, 1f);
                         }
@@ -1136,7 +1169,16 @@ namespace AlfaSubMod.Core
             {
                 Collider col = _pickupOverlapBuffer[i];
                 if (col == null || _knownSubStructuralColliders.Contains(col)) continue;
-                if (player != null && col.transform.IsChildOf(player.transform)) continue;
+                Transform colTf = col.transform;
+                if (colTf == null) continue;
+                if (player != null && colTf.IsChildOf(player.transform)) continue;
+                // [NEXT-27] Fast-reject all submarine structural/fixture colliders spawned asynchronously after Start()
+                // unless they are loose items directly under InteriorConstructablesRoot!
+                if (colTf.IsChildOf(transform) && (InteriorConstructablesRoot == null || !colTf.IsChildOf(InteriorConstructablesRoot)))
+                {
+                    _knownSubStructuralColliders.Add(col);
+                    continue;
+                }
 
                 Pickupable p = col.GetComponentInParent<Pickupable>();
                 if (p == null || p.gameObject == null || !p.gameObject.activeInHierarchy) continue;

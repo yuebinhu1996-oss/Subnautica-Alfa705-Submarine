@@ -81,7 +81,7 @@ namespace AlfaSubMod.Modules
                 string sub = SubscriptBuilder != null ? SubscriptBuilder() : string.Empty;
                 HandReticle.main.SetText(
                     HandReticle.TextType.Hand,
-                    AlfaLoc.Pick("Use Mobile Scanner Room", "操作移动扫描室探测阵列"),
+                    AlfaLoc.Pick("Use Mobile Scanner Room", "操作移动扫描室探测阵列", "Пульт сканерной"),
                     false,
                     GameInput.Button.LeftHand);
                 HandReticle.main.SetText(HandReticle.TextType.HandSubscript, sub ?? string.Empty, false, GameInput.Button.None);
@@ -213,7 +213,7 @@ namespace AlfaSubMod.Modules
                 {
                     if (drillableCount > 0)
                     {
-                        string veinBadge = AlfaLoc.Pick("[VEIN]", "[大矿脉]");
+                        string veinBadge = AlfaLoc.Pick("[VEIN]", "[大矿脉]", "[ЖИЛА]");
                         NameText.text = $"{locName} <size=76%><color=#FFBD2E>{veinBadge}</color></size>";
                     }
                     else
@@ -226,15 +226,15 @@ namespace AlfaSubMod.Modules
                 {
                     if (largeVeinsOnly)
                     {
-                        CountText.text = AlfaLoc.Pick($"{drillableCount} VEIN(S)", $"{drillableCount} 处大矿脉");
+                        CountText.text = AlfaLoc.Pick($"{drillableCount} VEIN(S)", $"{drillableCount} 处大矿脉", $"КРУПНЫЕ ЗАЛЕЖИ: {drillableCount}");
                     }
                     else if (drillableCount > 0)
                     {
-                        CountText.text = AlfaLoc.Pick($"{contactCount} ({drillableCount} VEIN)", $"{contactCount} 处 (含{drillableCount}矿脉)");
+                        CountText.text = AlfaLoc.Pick($"{contactCount} ({drillableCount} VEIN)", $"{contactCount} 处 (含{drillableCount}矿脉)", $"{contactCount} (жил: {drillableCount})");
                     }
                     else
                     {
-                        CountText.text = AlfaLoc.Pick($"{contactCount} CONTACTS", $"{contactCount} 处目标");
+                        CountText.text = AlfaLoc.Pick($"{contactCount} CONTACTS", $"{contactCount} 处目标", $"ОТМЕТОК: {contactCount}");
                     }
                 }
 
@@ -257,7 +257,7 @@ namespace AlfaSubMod.Modules
                     if (StateBadgeBg != null) StateBadgeBg.color = new Color(0.12f, 0.05f, 0.06f, 0.55f);
                     if (StateBadgeText != null)
                     {
-                        StateBadgeText.text = AlfaLoc.Pick("NO POWER", "断电离线");
+                        StateBadgeText.text = AlfaLoc.Pick("NO POWER", "断电离线", "НЕТ ПИТАНИЯ");
                         StateBadgeText.color = new Color(0.72f, 0.28f, 0.28f, 0.70f);
                     }
                     return;
@@ -315,8 +315,8 @@ namespace AlfaSubMod.Modules
                 if (StateBadgeText != null)
                 {
                     StateBadgeText.text = IsActiveScanTarget
-                        ? AlfaLoc.Pick("● SCANNING", "● 正在扫描")
-                        : AlfaLoc.Pick("SCAN ▶", "扫描 ▶");
+                        ? AlfaLoc.Pick("● SCANNING", "● 正在扫描", "● ИДЁТ ПОИСК")
+                        : AlfaLoc.Pick("SCAN ▶", "扫描 ▶", "ПОИСК ▶");
                     StateBadgeText.color = IsActiveScanTarget
                         ? AlfaVanillaUiTheme.AccentEmerald
                         : (_hovered ? AlfaVanillaUiTheme.TextBright : AlfaVanillaUiTheme.TextMuted);
@@ -364,7 +364,7 @@ namespace AlfaSubMod.Modules
             private void OnDisable()
             {
                 _hovered = false;
-                ApplyVisualState();
+                if (Language.isNotQuitting) ApplyVisualState();
             }
 
             private void PushReticlePrompt()
@@ -375,7 +375,7 @@ namespace AlfaSubMod.Modules
                     ? AlfaLoc.Format("Alfa_Scanner_PromptCancel", LocalizedName)
                     : AlfaLoc.Format("Alfa_Scanner_PromptScan", LocalizedName);
                 string sub = DrillableVeinCount > 0
-                    ? AlfaLoc.Pick($"Includes {DrillableVeinCount} Large Drillable Vein(s)", $"包含 {DrillableVeinCount} 处大型可钻探矿脉")
+                    ? AlfaLoc.Pick($"Includes {DrillableVeinCount} Large Drillable Vein(s)", $"包含 {DrillableVeinCount} 处大型可钻探矿脉", $"Крупных залежей под бур: {DrillableVeinCount}")
                     : string.Empty;
                 HandReticle.main.SetText(HandReticle.TextType.Hand, prompt, false, GameInput.Button.LeftHand);
                 // [B3-02] Clear stale HandSubscript on row hover!
@@ -443,12 +443,13 @@ namespace AlfaSubMod.Modules
         private AlfaSubController _subController;
         private int _rangeUpgradeCount;
         private bool _hadSubPowerLastFrame = true;
-        private bool _lastSyncedLangZh;
+        private string _lastSyncedLanguage;
         private readonly List<TechType> _programmaticScannerUpgrades = new List<TechType>(UpgradeSlotCount);
         private Transform _storageRoot;
         private Transform _scannerRoot;
         private Transform _centerAnchor;
         private Transform _screenAnchor;
+        private readonly List<TMPro.TextMeshProUGUI> _tableReadouts = new List<TMPro.TextMeshProUGUI>(4);
         private Transform _upgradeAnchor;
         private MiniWorld _liveMiniWorld;
         private Transform _blipContainer;
@@ -598,27 +599,27 @@ namespace AlfaSubMod.Modules
             {
                 if (!HasSubPower)
                 {
-                    return AlfaLoc.Pick("OFFLINE — 0% Ship Power", "离线待机 — 全艇电力中断");
+                    return AlfaLoc.Pick("OFFLINE — 0% Ship Power", "离线待机 — 全艇电力中断", "ОТКЛЮЧЕНО — заряд корабля 0 %");
                 }
                 string state = IsScanningActive
-                    ? AlfaLoc.Pick($"SCANNING {GetFriendlyTechName(SelectedScanTarget)}", $"正在扫描 {GetFriendlyTechName(SelectedScanTarget)}")
-                    : AlfaLoc.Pick("STANDBY", "待命");
+                    ? AlfaLoc.Pick($"SCANNING {GetFriendlyTechName(SelectedScanTarget)}", $"正在扫描 {GetFriendlyTechName(SelectedScanTarget)}", $"ПОИСК: {GetFriendlyTechName(SelectedScanTarget)}")
+                    : AlfaLoc.Pick("STANDBY", "待命", "ОЖИДАНИЕ");
                 return AlfaLoc.Pick(
                     $"{state} | {LastScanContactCount} Contacts ({ScanRadiusMeters:F0}m) • Aim at rows/buttons",
-                    $"{state} | {ScanRadiusMeters:F0}m 内 {LastScanContactCount} 处目标 • 准星指向行/顶栏按钮直接点选");
+                    $"{state} | {ScanRadiusMeters:F0}m 内 {LastScanContactCount} 处目标 • 准星指向行/顶栏按钮直接点选", $"{state} | Объектов: {LastScanContactCount} ({ScanRadiusMeters:F0} м). Наведитесь на строку или кнопку");
             }
 
-            // USER-FIX-110: Keep Interact_MobileScannerScreen & Interact_MobileScannerScreen_Port on LayerID.Useable,
-            // positioned ~2cm behind the WorldSpace uGUI Canvas along the 21-deg tilted wall normal so uGUI_GraphicRaycaster
-            // hits the interactive resource rows first during live play while REAL-04 & PLAYER-LIVE-01 hit 100%!
+            // NEXT-38: Raised (+1.460m eye-level), straightened (11-deg near-vertical tilt), and recessed into the curved wall!
+            // Keep Interact_MobileScannerScreen & Interact_MobileScannerScreen_Port on LayerID.Useable ~2cm behind the
+            // WorldSpace uGUI Canvas along the 11-deg wall normal so uGUI_GraphicRaycaster hits resource rows first!
             if (transform.Find("Interact_MobileScannerScreen") == null)
             {
                 var go = new GameObject("Interact_MobileScannerScreen");
                 go.transform.SetParent(transform, false);
-                go.transform.localPosition = new Vector3(+3.185f, 1.229f, 13.00f);
-                go.transform.localRotation = Quaternion.Euler(0f, 0f, +21f);
+                go.transform.localPosition = new Vector3(+3.118f, 1.468f, 13.00f);
+                go.transform.localRotation = Quaternion.Euler(0f, 0f, +24f);
                 var col = go.AddComponent<BoxCollider>();
-                col.size = new Vector3(0.06f, 1.12f, 1.34f);
+                col.size = new Vector3(0.06f, 1.04f, 1.30f);
                 AlfaVanillaReuseLibrary.ConfigureUseableInteractable(go, col);
                 var target = go.AddComponent<AlfaScannerScreenHandTarget>();
                 target.Owner = this;
@@ -630,10 +631,10 @@ namespace AlfaSubMod.Modules
             {
                 var go = new GameObject("Interact_MobileScannerScreen_Port");
                 go.transform.SetParent(transform, false);
-                go.transform.localPosition = new Vector3(-3.185f, 1.229f, 13.00f);
-                go.transform.localRotation = Quaternion.Euler(0f, 0f, -21f);
+                go.transform.localPosition = new Vector3(-3.118f, 1.468f, 13.00f);
+                go.transform.localRotation = Quaternion.Euler(0f, 0f, -24f);
                 var col = go.AddComponent<BoxCollider>();
-                col.size = new Vector3(0.06f, 1.12f, 1.34f);
+                col.size = new Vector3(0.06f, 1.04f, 1.30f);
                 AlfaVanillaReuseLibrary.ConfigureUseableInteractable(go, col);
                 var target = go.AddComponent<AlfaScannerScreenHandTarget>();
                 target.Owner = this;
@@ -651,13 +652,13 @@ namespace AlfaSubMod.Modules
                 col.size = new Vector3(0.96f, 0.50f, 0.36f);
                 AlfaVanillaReuseLibrary.ConfigureUseableInteractable(go, col);
                 var target = go.AddComponent<AlfaActionHandTarget>();
-                target.dynamicHoverText = () => AlfaLoc.Pick("Mobile Scanner Room Upgrade Rack", "移动扫描室 4 槽升级模块插架");
+                target.dynamicHoverText = () => AlfaLoc.Pick("Mobile Scanner Room Upgrade Rack", "移动扫描室 4 槽升级模块插架", "Стойка модулей сканерной");
                 target.dynamicSubscript = () =>
                 {
                     int installed = GetTotalInstalledUpgradeCount();
                     return AlfaLoc.Pick(
                         $"Speed/Range Modules ({installed}/{UpgradeSlotCount} installed | {ScanRefreshIntervalSeconds:F1}s pulse, {ScanRadiusMeters:F0}m range)",
-                        $"扫描速度/距离增强模块（已装 {installed}/{UpgradeSlotCount} | 脉冲 {ScanRefreshIntervalSeconds:F1}秒，半径 {ScanRadiusMeters:F0}米）");
+                        $"扫描速度/距离增强模块（已装 {installed}/{UpgradeSlotCount} | 脉冲 {ScanRefreshIntervalSeconds:F1}秒，半径 {ScanRadiusMeters:F0}米）", $"Модули скорости и дальности: {installed}/{UpgradeSlotCount}; интервал {ScanRefreshIntervalSeconds:F1} с, радиус {ScanRadiusMeters:F0} м");
                 };
                 target.onClickAction = OpenScannerUpgradesUI;
                 ScannerUpgradeCollider = col;
@@ -850,7 +851,6 @@ namespace AlfaSubMod.Modules
             }
 
             BuildLive3DTopographyHolomap(tableMount.transform, miniWorld != null ? miniWorld.hologramMaterial : null, hasCinemaS01);
-            FixCinemaS01MirroredTouchpadUvs();
             BuildVisibleScannerUpgradeRack();
             MountDualCurvedWallScreens();
 
@@ -915,14 +915,17 @@ namespace AlfaSubMod.Modules
         {
             if (_scannerRoot == null) return;
 
+            // NEXT-38: Synchronized with @geo-struct & @art-v1/v2/v3 recessed wall-alcove screens:
+            // Raised to Y=+1.460m, straightened from 21 deg -> 11.0 deg tilt, and recessed flush at |X|=3.285m!
+            ResolveScannerWallScreenPose(isPort: true, out Vector3 portPos, out Quaternion portRot, out Vector3 portNormalInboard);
+            ResolveScannerWallScreenPose(isPort: false, out Vector3 stbdPos, out Quaternion stbdRot, out Vector3 stbdNormalInboard);
+
             if (_scannerRoot.Find("Vanilla_ScannerPortScreen_Mount") == null)
             {
                 var portScreenMount = new GameObject("Vanilla_ScannerPortScreen_Mount");
                 portScreenMount.transform.SetParent(_scannerRoot, false);
-                portScreenMount.transform.localPosition = new Vector3(-3.156f, 1.229f, 13.000f);
-                portScreenMount.transform.localRotation = Quaternion.LookRotation(
-                    new Vector3(+0.933580f, -0.358368f, 0f),
-                    new Vector3(+0.358368f, +0.933580f, 0f));
+                portScreenMount.transform.localPosition = portPos;
+                portScreenMount.transform.localRotation = portRot;
                 MountBacklitScannerOverlayQuad(portScreenMount.transform, Vector3.zero, new Vector2(1.22f, 0.98f));
             }
 
@@ -930,69 +933,52 @@ namespace AlfaSubMod.Modules
             {
                 var stbdScreenMount = new GameObject("Vanilla_ScannerStbdScreen_Mount");
                 stbdScreenMount.transform.SetParent(_scannerRoot, false);
-                stbdScreenMount.transform.localPosition = new Vector3(+3.156f, 1.229f, 13.000f);
-                stbdScreenMount.transform.localRotation = Quaternion.LookRotation(
-                    new Vector3(-0.933580f, -0.358368f, 0f),
-                    new Vector3(-0.358368f, +0.933580f, 0f));
+                stbdScreenMount.transform.localPosition = stbdPos;
+                stbdScreenMount.transform.localRotation = stbdRot;
                 MountBacklitScannerOverlayQuad(stbdScreenMount.transform, Vector3.zero, new Vector2(1.22f, 0.98f));
             }
 
+            // Keep Useable fallback colliders aligned 2cm behind the live screen face along its inward normal
+            Transform portInteract = transform.Find("Interact_MobileScannerScreen_Port");
+            if (portInteract != null)
+            {
+                portInteract.localPosition = portPos - portNormalInboard * 0.020f;
+                float portTiltDeg = Mathf.Atan2(-portNormalInboard.y, Mathf.Abs(portNormalInboard.x)) * Mathf.Rad2Deg;
+                portInteract.localRotation = Quaternion.Euler(0f, 0f, -portTiltDeg);
+            }
+            Transform stbdInteract = transform.Find("Interact_MobileScannerScreen");
+            if (stbdInteract != null)
+            {
+                stbdInteract.localPosition = stbdPos - stbdNormalInboard * 0.020f;
+                float stbdTiltDeg = Mathf.Atan2(-stbdNormalInboard.y, Mathf.Abs(stbdNormalInboard.x)) * Mathf.Rad2Deg;
+                stbdInteract.localRotation = Quaternion.Euler(0f, 0f, +stbdTiltDeg);
+            }
+
+            if (_tableReadouts.Count == 0 && HasCinemaS01ScannerConsole())
+            {
+                for (int i = 0; i < 4; ++i)
+                {
+                    float angle = (45f + 90f * i) * Mathf.Deg2Rad;
+                    Vector3 radial = new Vector3(Mathf.Cos(angle), 0f, Mathf.Sin(angle));
+                    Vector3 tangent = Vector3.Cross(Vector3.up, radial);
+                    Vector3 normal = Vector3.up * 0.99145f + radial * 0.13053f;
+                    Vector3 center = new Vector3(0f, 0.931f, 13f) + radial * 1.07f + tangent * 0.075f;
+                    _tableReadouts.Add(AlfaWorldReadout.Create(transform, "ScannerTableReadout" + i,
+                        center + normal * 0.002f, Quaternion.LookRotation(-normal, -radial),
+                        new Vector2(0.302f, 0.118f), 23f));
+                }
+            }
             UpdateLiveScreenStatusText();
         }
 
-        private bool _fixedCinemaS01TouchpadUvs;
-        private void FixCinemaS01MirroredTouchpadUvs()
+        private void ResolveScannerWallScreenPose(bool isPort, out Vector3 localPos, out Quaternion localRot, out Vector3 inboardNormal)
         {
-            if (_fixedCinemaS01TouchpadUvs) return;
-            _fixedCinemaS01TouchpadUvs = true;
-            try
-            {
-                foreach (MeshFilter mf in GetComponentsInChildren<MeshFilter>(true))
-                {
-                    if (mf == null) continue;
-                    string n = mf.gameObject.name;
-                    if (n.IndexOf("Cinema_S01_Scanner_Holo_Console", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        n.IndexOf("S01_Scanner_Holo_Console", StringComparison.OrdinalIgnoreCase) < 0)
-                    {
-                        continue;
-                    }
-                    MeshRenderer mr = mf.GetComponent<MeshRenderer>();
-                    if (mr == null) continue;
-                    Material[] mats = mr.sharedMaterials;
-                    if (mats == null || mats.Length == 0) continue;
-                    Mesh m = mf.mesh;
-                    if (m == null || m.subMeshCount == 0) continue;
-                    Vector2[] uvs = m.uv;
-                    if (uvs == null || uvs.Length == 0) continue;
-
-                    var targetVerts = new HashSet<int>();
-                    var otherVerts = new HashSet<int>();
-                    for (int subIdx = 0; subIdx < Mathf.Min(m.subMeshCount, mats.Length); subIdx++)
-                    {
-                        bool isPadUi = mats[subIdx] != null &&
-                                       mats[subIdx].name.IndexOf("Emissive_Console_UI", StringComparison.OrdinalIgnoreCase) >= 0;
-                        int[] tris = m.GetTriangles(subIdx);
-                        for (int ti = 0; ti < tris.Length; ti++)
-                        {
-                            if (isPadUi) targetVerts.Add(tris[ti]);
-                            else otherVerts.Add(tris[ti]);
-                        }
-                    }
-
-                    bool changed = false;
-                    foreach (int vi in targetVerts)
-                    {
-                        if (otherVerts.Contains(vi) || vi < 0 || vi >= uvs.Length) continue;
-                        uvs[vi].x = 1f - uvs[vi].x;
-                        changed = true;
-                    }
-                    if (changed)
-                    {
-                        m.uv = uvs;
-                    }
-                }
-            }
-            catch { }
+            float sideSign = isPort ? -1f : +1f;
+            const float tilt = 24f * Mathf.Deg2Rad;
+            inboardNormal = new Vector3(-sideSign * Mathf.Cos(tilt), -Mathf.Sin(tilt), 0f);
+            Vector3 up = new Vector3(-sideSign * Mathf.Sin(tilt), Mathf.Cos(tilt), 0f);
+            localPos = new Vector3(sideSign * 3.10f, 1.460f, 13f);
+            localRot = Quaternion.LookRotation(inboardNormal, up);
         }
 
         private bool HasCinemaS01ScannerConsole()
@@ -1166,16 +1152,17 @@ namespace AlfaSubMod.Modules
 
         private void MountLiveScreenStatusCanvas(Transform parent, Vector3 localPos, Vector2 size)
         {
-            var canvasGo = new GameObject("ScannerScreen_LiveTelemetryCanvas");
+            var canvasGo = new GameObject("ScannerScreen_LiveTelemetryCanvas", typeof(RectTransform), typeof(Canvas));
+            var canvas = canvasGo.GetComponent<Canvas>();
+            canvas.renderMode = RenderMode.WorldSpace;
+            canvas.overrideSorting = true;
+            canvas.sortingOrder = 5;
             canvasGo.transform.SetParent(parent, false);
             canvasGo.transform.localPosition = localPos + new Vector3(0f, 0f, +0.015f);
             canvasGo.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
             canvasGo.transform.localScale = Vector3.one * 0.001f;
 
-            var canvas = canvasGo.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.WorldSpace;
-            canvas.overrideSorting = true;
-            canvas.sortingOrder = 5;
+
 
             var rt = canvasGo.GetComponent<RectTransform>();
             rt.sizeDelta = new Vector2(size.x * 1000f, size.y * 1000f); // 1260 x 1020 px
@@ -1271,8 +1258,8 @@ namespace AlfaSubMod.Modules
                 new Vector2(1f, 0.5f), new Vector2(-318f, +27f), new Vector2(196f, 48f),
                 AlfaVanillaUiTheme.CardActiveFill, AlfaVanillaUiTheme.AccentEmerald,
                 () => AutoBiomeSmartLock
-                    ? AlfaLoc.Pick("Disable Auto-Biome Smart Lock", "关闭生态优选智能锁定")
-                    : AlfaLoc.Pick("Enable Auto-Biome Smart Lock (High-Value Veins)", "开启生态优选智能锁定（自动锁定高价值稀有矿脉）"),
+                    ? AlfaLoc.Pick("Disable Auto-Biome Smart Lock", "关闭生态优选智能锁定", "Выключить автопоиск по биому")
+                    : AlfaLoc.Pick("Enable Auto-Biome Smart Lock (High-Value Veins)", "开启生态优选智能锁定（自动锁定高价值稀有矿脉）", "Включить автопоиск ценных залежей по биому"),
                 ToggleAutoBiomeSmartLock,
                 out inst.AutoBiomeBtnLabel);
             inst.AutoBiomeBtnLabel.fontSize = 17.5f;
@@ -1283,8 +1270,8 @@ namespace AlfaSubMod.Modules
                 new Vector2(1f, 0.5f), new Vector2(-112f, +27f), new Vector2(192f, 48f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
                 () => LargeVeinsOnlyFilter
-                    ? AlfaLoc.Pick("Show All Resource Nodes (Chunks + Veins)", "显示全部矿点（散落小矿 + 大矿脉）")
-                    : AlfaLoc.Pick("Filter: Large Drillable Veins Only", "筛选：仅显示大型可钻探矿脉"),
+                    ? AlfaLoc.Pick("Show All Resource Nodes (Chunks + Veins)", "显示全部矿点（散落小矿 + 大矿脉）", "Показать все ресурсы (обломки и залежи)")
+                    : AlfaLoc.Pick("Filter: Large Drillable Veins Only", "筛选：仅显示大型可钻探矿脉", "Фильтр: только крупные залежи"),
                 ToggleLargeVeinsOnlyFilter,
                 out inst.LargeVeinsBtnLabel);
             inst.LargeVeinsBtnLabel.fontSize = 17.5f;
@@ -1294,7 +1281,7 @@ namespace AlfaSubMod.Modules
                 hdrRt, "Btn_Refresh", "[ REFRESH ]",
                 new Vector2(1f, 0.5f), new Vector2(-318f, -27f), new Vector2(196f, 48f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
-                () => AlfaLoc.Pick($"Refresh {ScanRadiusMeters:0}m Resource Scan", $"立即刷新 {ScanRadiusMeters:0}米 资源探测"),
+                () => AlfaLoc.Pick($"Refresh {ScanRadiusMeters:0}m Resource Scan", $"立即刷新 {ScanRadiusMeters:0}米 资源探测", $"Повторить поиск в радиусе {ScanRadiusMeters:0} м"),
                 () =>
                 {
                     PlayScannerSfx(_sfxStartScan);
@@ -1311,8 +1298,8 @@ namespace AlfaSubMod.Modules
                 new Vector2(1f, 0.5f), new Vector2(-112f, -27f), new Vector2(192f, 48f),
                 new Color(0.24f, 0.08f, 0.10f, 0.90f), AlfaVanillaUiTheme.AccentAmber,
                 () => IsScanningActive
-                    ? AlfaLoc.Pick("Stop Active Resource Scan", "停止当前资源扫描")
-                    : AlfaLoc.Pick("Resume Resource Scan", "恢复资源探测扫描"),
+                    ? AlfaLoc.Pick("Stop Active Resource Scan", "停止当前资源扫描", "Остановить поиск ресурсов")
+                    : AlfaLoc.Pick("Resume Resource Scan", "恢复资源探测扫描", "Возобновить поиск ресурсов"),
                 () =>
                 {
                     if (IsScanningActive)
@@ -1368,7 +1355,7 @@ namespace AlfaSubMod.Modules
                 ftrRt, "Btn_PrevPage", "◀ PREV",
                 new Vector2(0f, 0.5f), new Vector2(96f, 0f), new Vector2(154f, 54f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
-                () => AlfaLoc.Pick("Previous Resource Page", "上一页资源列表"),
+                () => AlfaLoc.Pick("Previous Resource Page", "上一页资源列表", "Предыдущая страница ресурсов"),
                 () => ChangePage(-1),
                 out inst.PrevPageBtnLabel);
 
@@ -1387,7 +1374,7 @@ namespace AlfaSubMod.Modules
                 ftrRt, "Btn_NextPage", "NEXT ▶",
                 new Vector2(0f, 0.5f), new Vector2(456f, 0f), new Vector2(154f, 54f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
-                () => AlfaLoc.Pick("Next Resource Page", "下一页资源列表"),
+                () => AlfaLoc.Pick("Next Resource Page", "下一页资源列表", "Следующая страница ресурсов"),
                 () => ChangePage(1),
                 out inst.NextPageBtnLabel);
 
@@ -1586,7 +1573,7 @@ namespace AlfaSubMod.Modules
             if (tt == TechType.None) return;
             if (!HasSubPower)
             {
-                ErrorMessage.AddMessage("[ALFA-705] Mobile Scanner Room offline: NO POWER.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。", "[АЛЬФА-705] Сканерная отключена: нет питания."));
                 return;
             }
             if (IsScanningActive && SelectedScanTarget == tt)
@@ -1605,7 +1592,7 @@ namespace AlfaSubMod.Modules
         {
             if (!HasSubPower)
             {
-                ErrorMessage.AddMessage("[ALFA-705] Mobile Scanner Room offline: NO POWER.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。", "[АЛЬФА-705] Сканерная отключена: нет питания."));
                 return;
             }
             RefreshAvailableTechTypes(computeCounts: true);
@@ -1622,7 +1609,7 @@ namespace AlfaSubMod.Modules
         {
             if (!HasSubPower)
             {
-                ErrorMessage.AddMessage("[ALFA-705] Mobile Scanner Room offline: NO POWER.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。", "[АЛЬФА-705] Сканерная отключена: нет питания."));
                 return;
             }
             if (!IsScanningActive)
@@ -1641,7 +1628,7 @@ namespace AlfaSubMod.Modules
         {
             if (_wallScreens.Count == 0) return;
 
-            _lastSyncedLangZh = AlfaLoc.IsChineseLanguage();
+            _lastSyncedLanguage = Language.main?.GetCurrentLanguage();
             bool powered = HasSubPower;
             int totalTargets = _selectableTargets.Count;
             int totalPages = Mathf.Max(1, Mathf.CeilToInt(totalTargets / (float)RowsPerPage));
@@ -1649,24 +1636,30 @@ namespace AlfaSubMod.Modules
 
             string activeName = GetFriendlyTechName(SelectedScanTarget);
             string veinNote = LastScanDrillableVeinCount > 0
-                ? AlfaLoc.Pick($" • {LastScanDrillableVeinCount} VEIN", $" • {LastScanDrillableVeinCount}大矿脉")
+                ? AlfaLoc.Pick($" • {LastScanDrillableVeinCount} VEIN", $" • {LastScanDrillableVeinCount}大矿脉", $" • ЖИЛ: {LastScanDrillableVeinCount}")
                 : string.Empty;
             string pillText = !powered
-                ? AlfaLoc.Pick("NO POWER  //  ELECTRICAL BUS OFFLINE", "电力中断  //  相控阵雷达待机离线")
+                ? AlfaLoc.Pick("NO POWER  //  ELECTRICAL BUS OFFLINE", "电力中断  //  相控阵雷达待机离线", "НЕТ ПИТАНИЯ  //  ШИНА ОБЕСТОЧЕНА")
                 : IsScanningActive
                     ? AlfaLoc.Pick(
                         $"SCANNING: {activeName.ToUpperInvariant()} ({LastScanContactCount}{veinNote})",
-                        $"正在扫描：{activeName}（{LastScanContactCount}处{veinNote}）")
-                    : AlfaLoc.Pick("STANDBY  //  SELECT RESOURCE TO SCAN", "待命就绪  //  请点击下方矿种启动扫描");
+                        $"正在扫描：{activeName}（{LastScanContactCount}处{veinNote}）", $"ПОИСК: {activeName.ToUpperInvariant()} ({LastScanContactCount}{veinNote})")
+                    : AlfaLoc.Pick("STANDBY  //  SELECT RESOURCE TO SCAN", "待命就绪  //  请点击下方矿种启动扫描", "ОЖИДАНИЕ  //  ВЫБЕРИТЕ РЕСУРС");
 
             int upgrades = GetTotalInstalledUpgradeCount();
+            foreach (var readout in _tableReadouts)
+            {
+                if (readout != null)
+                    readout.text = AlfaLoc.Pick("SCANNER", "扫描台", "СКАНЕР") + "  " + upgrades + "/" + UpgradeSlotCount
+                        + "\n" + (powered ? ScanRadiusMeters.ToString("0") + " m" : AlfaLoc.Pick("OFFLINE", "离线", "ОТКЛЮЧЁН"));
+            }
             string footerTelemetry = !powered
                 ? AlfaLoc.Pick(
                     $"NO POWER  •  ARRAY SUSPENDED  •  MODULES {upgrades}/{UpgradeSlotCount}",
-                    $"断电挂起  •  探测阵列离线  •  增强模块 {upgrades}/{UpgradeSlotCount}")
+                    $"断电挂起  •  探测阵列离线  •  增强模块 {upgrades}/{UpgradeSlotCount}", $"НЕТ ПИТАНИЯ  •  ПОИСК ОСТАНОВЛЕН  •  МОДУЛИ: {upgrades}/{UpgradeSlotCount}")
                 : AlfaLoc.Pick(
                     $"RANGE {ScanRadiusMeters:0}m  •  INTERVAL {ScanRefreshIntervalSeconds:0.0}s  •  MODULES {upgrades}/{UpgradeSlotCount}",
-                    $"探测半径 {ScanRadiusMeters:0}m  •  刷新间隔 {ScanRefreshIntervalSeconds:0.0}s  •  增强模块 {upgrades}/{UpgradeSlotCount}");
+                    $"探测半径 {ScanRadiusMeters:0}m  •  刷新间隔 {ScanRefreshIntervalSeconds:0.0}s  •  增强模块 {upgrades}/{UpgradeSlotCount}", $"РАДИУС: {ScanRadiusMeters:0} м  •  ИНТЕРВАЛ: {ScanRefreshIntervalSeconds:0.0} с  •  МОДУЛИ: {upgrades}/{UpgradeSlotCount}");
 
             string headerText = AlfaLoc.Get("Alfa_Scanner_Header");
             string autoBiomeLabel = AutoBiomeSmartLock
@@ -1753,30 +1746,30 @@ namespace AlfaSubMod.Modules
 
                 if (screen.RefreshBtnLabel != null)
                 {
-                    screen.RefreshBtnLabel.text = AlfaLoc.Pick("[ REFRESH ]", "[ 刷新探测 ]");
+                    screen.RefreshBtnLabel.text = AlfaLoc.Pick("[ REFRESH ]", "[ 刷新探测 ]", "[ ОБНОВИТЬ ]");
                 }
                 if (screen.StopScanBtnLabel != null)
                 {
                     screen.StopScanBtnLabel.text = !powered
-                        ? AlfaLoc.Pick("[ NO POWER ]", "[ 断电离线 ]")
+                        ? AlfaLoc.Pick("[ NO POWER ]", "[ 断电离线 ]", "[ НЕТ ПИТАНИЯ ]")
                         : (IsScanningActive
-                            ? AlfaLoc.Pick("[ STOP SCAN ]", "[ 停止扫描 ]")
-                            : AlfaLoc.Pick("[ RESUME ]", "[ 恢复扫描 ]"));
+                            ? AlfaLoc.Pick("[ STOP SCAN ]", "[ 停止扫描 ]", "[ СТОП ]")
+                            : AlfaLoc.Pick("[ RESUME ]", "[ 恢复扫描 ]", "[ ПРОДОЛЖИТЬ ]"));
                     screen.StopScanBtnLabel.color = !powered
                         ? AlfaVanillaUiTheme.TextMuted
                         : (IsScanningActive ? AlfaVanillaUiTheme.AccentAmber : AlfaVanillaUiTheme.AccentEmerald);
                 }
                 if (screen.PrevPageBtnLabel != null)
                 {
-                    screen.PrevPageBtnLabel.text = AlfaLoc.Pick("◀ PREV", "◀ 上一页");
+                    screen.PrevPageBtnLabel.text = AlfaLoc.Pick("◀ PREV", "◀ 上一页", "◀ НАЗАД");
                 }
                 if (screen.NextPageBtnLabel != null)
                 {
-                    screen.NextPageBtnLabel.text = AlfaLoc.Pick("NEXT ▶", "下一页 ▶");
+                    screen.NextPageBtnLabel.text = AlfaLoc.Pick("NEXT ▶", "下一页 ▶", "ДАЛЕЕ ▶");
                 }
                 if (screen.PageText != null)
                 {
-                    screen.PageText.text = AlfaLoc.Pick($"PAGE {_currentPage + 1} / {totalPages}", $"第 {_currentPage + 1} / {totalPages} 页");
+                    screen.PageText.text = AlfaLoc.Pick($"PAGE {_currentPage + 1} / {totalPages}", $"第 {_currentPage + 1} / {totalPages} 页", $"СТР. {_currentPage + 1} / {totalPages}");
                 }
                 if (screen.TelemetryFooterText != null)
                 {
@@ -1787,10 +1780,10 @@ namespace AlfaSubMod.Modules
                     screen.EmptyHintText.text = LargeVeinsOnlyFilter
                         ? AlfaLoc.Pick(
                             $"NO LARGE DRILLABLE VEINS DETECTED WITHIN {ScanRadiusMeters:0}M",
-                            $"{ScanRadiusMeters:0}米 范围内未探测到大型可钻探矿脉")
+                            $"{ScanRadiusMeters:0}米 范围内未探测到大型可钻探矿脉", $"В РАДИУСЕ {ScanRadiusMeters:0} М КРУПНЫХ ЗАЛЕЖЕЙ НЕТ")
                         : AlfaLoc.Pick(
                             $"NO RESOURCE NODES DETECTED WITHIN {ScanRadiusMeters:0}M",
-                            $"{ScanRadiusMeters:0}米 范围内未探测到可采集资源");
+                            $"{ScanRadiusMeters:0}米 范围内未探测到可采集资源", $"В РАДИУСЕ {ScanRadiusMeters:0} М РЕСУРСЫ НЕ ОБНАРУЖЕНЫ");
                     screen.EmptyHintText.gameObject.SetActive(totalTargets == 0);
                 }
 
@@ -2167,7 +2160,7 @@ namespace AlfaSubMod.Modules
                     {
                         w.Label.color = isLargeVein ? AlfaVanillaUiTheme.AccentAmber : AlfaVanillaUiTheme.TextCyan;
                         w.Label.text = isLargeVein
-                            ? AlfaLoc.Pick($"{targetName} [VEIN]\n{dist:0}m", $"{targetName} [大矿脉]\n{dist:0}m")
+                            ? AlfaLoc.Pick($"{targetName} [VEIN]\n{dist:0}m", $"{targetName} [大矿脉]\n{dist:0}m", $"{targetName} [ЖИЛА]\n{dist:0} м")
                             : $"{targetName}\n{dist:0}m";
                     }
                 }
@@ -2385,28 +2378,11 @@ namespace AlfaSubMod.Modules
                     Vector2 hz = new Vector2(rel.x * scale, rel.z * scale);
                     if (hz.magnitude > 0.88f) hz = hz.normalized * 0.88f;
                     float surfHy = SampleTopoSurfaceHeight(hz.x, hz.y);
-                    float hy = Mathf.Max(0.42f + 0.22f * Mathf.Clamp01(0.5f + rel.y / 140f), surfHy + 0.14f);
+                    float hy = surfHy + 0.045f;
                     positions.Add(new Vector3(hz.x, hy, hz.y));
                     isVeinFlags.Add(IsNodeDrillable(_scanNodes[i]));
                 }
 
-                if (positions.Count == 0 && !_userSelectedExplicitTarget && !LargeVeinsOnlyFilter)
-                {
-                    float[,] beaconSeeds =
-                    {
-                        {  0.34f,  0.56f,  0.42f },
-                        { -0.48f,  0.52f,  0.36f },
-                        {  0.62f,  0.46f, -0.24f },
-                        { -0.26f,  0.60f, -0.54f },
-                        {  0.18f,  0.58f,  0.68f },
-                        { -0.68f,  0.48f, -0.14f }
-                    };
-                    for (int b = 0; b < beaconSeeds.GetLength(0); b++)
-                    {
-                        positions.Add(new Vector3(beaconSeeds[b, 0], beaconSeeds[b, 1], beaconSeeds[b, 2]));
-                        isVeinFlags.Add(false);
-                    }
-                }
             }
 
             while (_topoDiamondBlips.Count < positions.Count)
@@ -2414,8 +2390,8 @@ namespace AlfaSubMod.Modules
                 var marker = new GameObject($"TopoDiamondBlip_{_topoDiamondBlips.Count + 1}");
                 marker.transform.SetParent(_topoBlipContainer, false);
 
-                var head = GameObject.CreatePrimitive(PrimitiveType.Cube);
-                head.name = "DiamondHead";
+                var head = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                head.name = "ResourceContact";
                 head.transform.SetParent(marker.transform, false);
                 head.transform.localPosition = Vector3.zero;
                 head.transform.localRotation = Quaternion.Euler(45f, 45f, 0f);
@@ -2426,8 +2402,8 @@ namespace AlfaSubMod.Modules
                 var stem = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
                 stem.name = "DropStem";
                 stem.transform.SetParent(marker.transform, false);
-                stem.transform.localPosition = new Vector3(0f, -0.16f, 0f);
-                stem.transform.localScale = new Vector3(0.008f, 0.16f, 0.008f);
+                stem.transform.localPosition = new Vector3(0f, -0.021f, 0f);
+                stem.transform.localScale = new Vector3(0.003f, 0.021f, 0.003f);
                 var sc = stem.GetComponent<Collider>(); if (sc != null) Destroy(sc);
                 var sr = stem.GetComponent<Renderer>(); if (sr != null) sr.sharedMaterial = _blipStemMat;
 
@@ -2448,7 +2424,7 @@ namespace AlfaSubMod.Modules
                         _topoDiamondHeadRenderers[i].sharedMaterial = (isVein && _blipLargeVeinGoldMat != null)
                             ? _blipLargeVeinGoldMat
                             : _blipDiamondMat;
-                        _topoDiamondHeadRenderers[i].transform.localScale = Vector3.one * (isVein ? 0.072f : 0.056f);
+                        _topoDiamondHeadRenderers[i].transform.localScale = Vector3.one * (isVein ? 0.034f : 0.022f);
                     }
                 }
             }
@@ -2685,8 +2661,8 @@ namespace AlfaSubMod.Modules
                 return;
             }
 
-            bool curLangZh = AlfaLoc.IsChineseLanguage();
-            if (curLangZh != _lastSyncedLangZh)
+            string currentLanguage = Language.main?.GetCurrentLanguage();
+            if (currentLanguage != _lastSyncedLanguage)
             {
                 UpdateLiveScreenStatusText();
             }
@@ -2754,7 +2730,7 @@ namespace AlfaSubMod.Modules
         {
             if (!HasSubPower)
             {
-                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。"));
+                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。", "[АЛЬФА-705] Сканерная отключена: нет питания."));
                 return;
             }
 
@@ -2772,8 +2748,8 @@ namespace AlfaSubMod.Modules
             RefreshMobileScanContacts();
             AlfaSoundscapeHarvester.PostCustomSubtitle(
                 LargeVeinsOnlyFilter
-                    ? AlfaLoc.Pick("Scanner Filter: Showing Large Drillable Veins only.", "扫描室筛选：已切换为仅显示大型可钻探矿脉。")
-                    : AlfaLoc.Pick("Scanner Filter: Showing all resource nodes.", "扫描室筛选：已恢复显示全部矿石与矿脉。"),
+                    ? AlfaLoc.Pick("Scanner Filter: Showing Large Drillable Veins only.", "扫描室筛选：已切换为仅显示大型可钻探矿脉。", "Фильтр сканера: только крупные залежи.")
+                    : AlfaLoc.Pick("Scanner Filter: Showing all resource nodes.", "扫描室筛选：已恢复显示全部矿石与矿脉。", "Фильтр сканера: все ресурсы."),
                 1.0f);
         }
 
@@ -2786,7 +2762,7 @@ namespace AlfaSubMod.Modules
         {
             if (!HasSubPower)
             {
-                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。"));
+                ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Mobile Scanner Room offline: NO POWER.", "[阿尔法-705] 移动扫描室离线：全艇断电。", "[АЛЬФА-705] Сканерная отключена: нет питания."));
                 return;
             }
 
@@ -2812,14 +2788,14 @@ namespace AlfaSubMod.Modules
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
                     AlfaLoc.Pick(
                         $"Auto-Biome Smart Lock ON — Locked {tName} ({LastScanContactCount} in {ScanRadiusMeters:0}m).",
-                        $"生态优选智能锁定已开启 — 当前锁定：{tName}（{ScanRadiusMeters:0}米内 {LastScanContactCount} 处）。"),
+                        $"生态优选智能锁定已开启 — 当前锁定：{tName}（{ScanRadiusMeters:0}米内 {LastScanContactCount} 处）。", $"Автопоиск по биому включён. Цель: {tName}, объектов: {LastScanContactCount}, радиус: {ScanRadiusMeters:0} м."),
                     1.0f);
             }
             else
             {
                 UpdateLiveScreenStatusText();
                 AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Auto-Biome Smart Lock OFF (Manual target hold).", "生态优选智能锁定已关闭（保持手动目标）。"),
+                    AlfaLoc.Pick("Auto-Biome Smart Lock OFF (Manual target hold).", "生态优选智能锁定已关闭（保持手动目标）。", "Автопоиск по биому выключен. Цель выбирается вручную."),
                     1.0f);
             }
         }
@@ -2966,7 +2942,7 @@ namespace AlfaSubMod.Modules
             AlfaSoundscapeHarvester.PostCustomSubtitle(
                 AlfaLoc.Pick(
                     $"Mobile Scanner ({ScanRadiusMeters:F0}m): Tracking {GetFriendlyTechName(target)} — {found} contact(s).",
-                    $"移动扫描室 ({ScanRadiusMeters:F0}m)：正在追踪 {GetFriendlyTechName(target)} — 锁定 {found} 处目标。"),
+                    $"移动扫描室 ({ScanRadiusMeters:F0}m)：正在追踪 {GetFriendlyTechName(target)} — 锁定 {found} 处目标。", $"Сканер ({ScanRadiusMeters:F0} м): {GetFriendlyTechName(target)}, объектов: {found}."),
                 1.0f);
         }
 
@@ -2986,7 +2962,7 @@ namespace AlfaSubMod.Modules
                 _hudOverlayGo.SetActive(false);
             }
             AlfaSoundscapeHarvester.PostCustomSubtitle(
-                AlfaLoc.Pick("Mobile Scanner Room: Scan stopped (Standby).", "移动扫描室：已停止扫描（待命就绪）。"),
+                AlfaLoc.Pick("Mobile Scanner Room: Scan stopped (Standby).", "移动扫描室：已停止扫描（待命就绪）。", "Поиск остановлен. Сканер в режиме ожидания."),
                 1.0f);
         }
 
@@ -3005,7 +2981,7 @@ namespace AlfaSubMod.Modules
             AlfaSoundscapeHarvester.PostCustomSubtitle(
                 AlfaLoc.Pick(
                     $"Mobile Scanner ({ScanRadiusMeters:F0}m): Scanning {GetFriendlyTechName(SelectedScanTarget)} — {found} contact(s).",
-                    $"移动扫描室 ({ScanRadiusMeters:F0}m)：正在扫描 {GetFriendlyTechName(SelectedScanTarget)} — {found} 处目标。"),
+                    $"移动扫描室 ({ScanRadiusMeters:F0}m)：正在扫描 {GetFriendlyTechName(SelectedScanTarget)} — {found} 处目标。", $"Сканер ({ScanRadiusMeters:F0} м): {GetFriendlyTechName(SelectedScanTarget)}, объектов: {found}."),
                 1.0f);
         }
 
@@ -3143,7 +3119,7 @@ namespace AlfaSubMod.Modules
                                 AlfaSoundscapeHarvester.PostCustomSubtitle(
                                     AlfaLoc.Pick(
                                         $"Auto-Biome Smart Lock: Switched to {lockedName} ({_scanNodes.Count} contacts).",
-                                        $"生态优选自动锁定：已切换至高价值矿脉【{lockedName}】（{_scanNodes.Count} 处）。"),
+                                        $"生态优选自动锁定：已切换至高价值矿脉【{lockedName}】（{_scanNodes.Count} 处）。", $"Автопоиск по биому: новая цель — {lockedName}, объектов: {_scanNodes.Count}."),
                                     3.5f);
                             }
                         }
@@ -3201,7 +3177,7 @@ namespace AlfaSubMod.Modules
             }
 
             float scale = HologramRadiusMeters / Mathf.Max(1f, ScanRadiusMeters);
-            int count = IsScanningActive ? Mathf.Min(_scanNodes.Count, MaxVisibleBlips) : 0;
+            int count = IsScanningActive && _topoBlipContainer == null ? Mathf.Min(_scanNodes.Count, MaxVisibleBlips) : 0;
             EnsureBlipPoolSize(count);
 
             for (int i = 0; i < _blipPool.Count; i++)

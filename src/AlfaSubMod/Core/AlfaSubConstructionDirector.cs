@@ -465,7 +465,7 @@ namespace AlfaSubMod.Core
             _hudTitleText = AlfaVanillaUiTheme.CreateTmpText(
                 card.transform,
                 "Title",
-                AlfaLoc.Pick("CONSTRUCTING PROJECT 705 ALFA-CLASS  —  0%", "正在建造 705工程“阿尔法级”核潜艇  —  0%"),
+                AlfaLoc.Pick("CONSTRUCTING PROJECT 705 ALFA-CLASS  —  0%", "正在建造 705工程“阿尔法级”核潜艇  —  0%", "СТРОИТЕЛЬСТВО ПОДЛОДКИ ПРОЕКТА 705 — 0%"),
                 15.5f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Center,
@@ -555,7 +555,7 @@ namespace AlfaSubMod.Core
                 AlfaVanillaUiTheme.ApplyTmpFont(_hudTitleText);
                 _hudTitleText.text = AlfaLoc.Pick(
                     $"CONSTRUCTING PROJECT 705 ALFA-CLASS  —  {pct:0}%",
-                    $"正在建造 705工程“阿尔法级”核潜艇  —  {pct:0}%");
+                    $"正在建造 705工程“阿尔法级”核潜艇  —  {pct:0}%", $"СТРОИТЕЛЬСТВО ПОДЛОДКИ ПРОЕКТА 705 — {pct:0}%");
             }
             if (_hudProgressFillImg != null)
             {
@@ -645,23 +645,23 @@ namespace AlfaSubMod.Core
             {
                 return AlfaLoc.Pick(
                     "HULL TITANIUM FRAMES  •  BOW SAPPHIRE DOME & AESA SONAR",
-                    "钛合金耐压肋骨成型  •  舰首蓝宝石球幕与相控阵声呐");
+                    "钛合金耐压肋骨成型  •  舰首蓝宝石球幕与相控阵声呐", "ТИТАНОВЫЙ НАБОР КОРПУСА • САПФИРОВЫЙ КУПОЛ И НОСОВОЙ СОНАР");
             }
             if (progress < 0.55f)
             {
                 return AlfaLoc.Pick(
                     "HULL TITANIUM FRAMES  •  CONNING SAIL & 20M KUKA WAREHOUSE",
-                    "中部双层船体合拢  •  指挥塔围壳与20米KUKA智能物流仓");
+                    "中部双层船体合拢  •  指挥塔围壳与20米KUKA智能物流仓", "СМЫКАНИЕ КОРПУСА • ОГРАЖДЕНИЕ РУБКИ И 20-МЕТРОВЫЙ СКЛАД KUKA");
             }
             if (progress < 0.85f)
             {
                 return AlfaLoc.Pick(
                     "REACTOR & PUMP-JET  •  LIQUID-METAL CORE & 6× VECTORED NOZZLES",
-                    "动力舱段总装  •  液态金属核反应堆与6组全向矢量泵喷");
+                    "动力舱段总装  •  液态金属核反应堆与6组全向矢量泵喷", "ЭНЕРГООТСЕК • ЖИДКОМЕТАЛЛИЧЕСКИЙ РЕАКТОР И ШЕСТЬ ВОДОМЁТОВ");
             }
             return AlfaLoc.Pick(
                 "FINALIZING SYSTEMS  •  SPHERICAL PRAWN BAY & OPTICAL CALIBRATION",
-                "全艇系统终检  •  球形海虾船坞密封与光学火控校准");
+                "全艇系统终检  •  球形海虾船坞密封与光学火控校准", "ПРОВЕРКА СИСТЕМ • СФЕРИЧЕСКИЙ ДОК «КРАБА» И КАЛИБРОВКА ОПТИКИ");
         }
 
         private void OnDestroy()

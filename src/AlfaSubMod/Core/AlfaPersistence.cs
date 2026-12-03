@@ -6,6 +6,7 @@ using Nautilus.Utility;
 using Newtonsoft.Json;
 using UnityEngine;
 using AlfaSubMod.Modules;
+using AlfaSubMod.Assets;
 
 namespace AlfaSubMod.Core
 {
@@ -61,6 +62,8 @@ namespace AlfaSubMod.Core
         public long SavedUnixUtc;
         public Vec3Dto Position;
         public QuatDto Rotation;
+        public Vec3Dto LastClearHullPosition;
+        public QuatDto LastClearHullRotation;
 
         // Customization
         public string SubmarineName;
@@ -89,9 +92,15 @@ namespace AlfaSubMod.Core
         public List<string> BackupCellTypes = new List<string>();
         public List<float> BackupCellCharges = new List<float>();
         public List<float> BackupCellCapacities = new List<float>();
+        public List<Vec3Dto> ReturnTrail = new List<Vec3Dto>();
         public List<string> InstalledUpgradeModules = new List<string>();
         public List<string> TorpedoLeftChambers = new List<string>();
         public List<string> TorpedoRightChambers = new List<string>();
+        public int TorpedoLeftModelSlot, TorpedoRightModelSlot;
+        public string TorpedoLeftTube;
+        public string TorpedoRightTube;
+        public float TorpedoLeftFeedRemaining;
+        public float TorpedoRightFeedRemaining;
         public int TorpedoLeftDrumIndex;
         public int TorpedoRightDrumIndex;
         public int TorpedoLeftLoadedCount;
@@ -283,6 +292,12 @@ namespace AlfaSubMod.Core
                 Position = new Vec3Dto(transform.position),
                 Rotation = new QuatDto(transform.rotation)
             };
+            var pump = GetComponent<VectoredPumpJetController>();
+            if (pump && pump.TerrainGuard.TryGetSafePose(out Pose lastClear))
+            {
+                state.LastClearHullPosition = new Vec3Dto(lastClear.position);
+                state.LastClearHullRotation = new QuatDto(lastClear.rotation);
+            }
 
             if (_sub != null)
             {
@@ -360,6 +375,7 @@ namespace AlfaSubMod.Core
             if (upgrades != null)
             {
                 state.InstalledUpgradeModules = upgrades.GetInstalledModuleNames();
+                state.ReturnTrail = upgrades.ReturnTrail.ConvertAll(point => new Vec3Dto(point));
             }
 
             // 3. Port & Starboard 8-Chamber Revolver Torpedo Drums
@@ -370,8 +386,14 @@ namespace AlfaSubMod.Core
                 TechType[] right = torpedoes.GetChamberSnapshot(false);
                 state.TorpedoLeftChambers.Clear();
                 state.TorpedoRightChambers.Clear();
-                for (int i = 0; i < left.Length; i++) state.TorpedoLeftChambers.Add(left[i].ToString());
-                for (int i = 0; i < right.Length; i++) state.TorpedoRightChambers.Add(right[i].ToString());
+                for (int i = 0; i < left.Length; i++) state.TorpedoLeftChambers.Add(AmmoId(left[i]));
+                for (int i = 0; i < right.Length; i++) state.TorpedoRightChambers.Add(AmmoId(right[i]));
+                state.TorpedoLeftModelSlot = torpedoes.GetLoadedModelSlot(true);
+                state.TorpedoRightModelSlot = torpedoes.GetLoadedModelSlot(false);
+                state.TorpedoLeftTube = AmmoId(torpedoes.LeftTube);
+                state.TorpedoRightTube = AmmoId(torpedoes.RightTube);
+                state.TorpedoLeftFeedRemaining = torpedoes.FeedRemaining(true);
+                state.TorpedoRightFeedRemaining = torpedoes.FeedRemaining(false);
                 state.TorpedoLeftDrumIndex = torpedoes.LeftDrumIndex;
                 state.TorpedoRightDrumIndex = torpedoes.RightDrumIndex;
                 state.TorpedoLeftLoadedCount = torpedoes.LeftLoadedCount;
@@ -421,7 +443,7 @@ namespace AlfaSubMod.Core
                                 state.LockerItems.Add(new LockerItemSaveRecord
                                 {
                                     LockerIdx = idx,
-                                    TechTypeName = tt.ToString(),
+                                    TechTypeName = AlfaWorkshop.StableId(tt),
                                     Count = 1,
                                     BatteryCharge = bat.charge
                                 });
@@ -437,7 +459,7 @@ namespace AlfaSubMod.Core
                             state.LockerItems.Add(new LockerItemSaveRecord
                             {
                                 LockerIdx = idx,
-                                TechTypeName = tt.ToString(),
+                                TechTypeName = AlfaWorkshop.StableId(tt),
                                 Count = stackableCount,
                                 BatteryCharge = -1f
                             });
@@ -455,11 +477,37 @@ namespace AlfaSubMod.Core
             }
         }
 
+        private static string AmmoId(TechType ammo) =>
+            ammo != TechType.None && ammo == AlfaCustomModulesCraftable.ExplosiveRound
+                ? AlfaCustomModulesCraftable.ExplosiveRoundId : AlfaWorkshop.StableId(ammo);
+
+        private static TechType ReadAmmo(string id)
+        {
+            if (id == AlfaCustomModulesCraftable.ExplosiveRoundId) return AlfaCustomModulesCraftable.ExplosiveRound;
+            return TryParseTechType(id, out var ammo) ? ammo : TechType.None;
+        }
+
+        internal static TechType[] DecodeDrum(List<string> names)
+        {
+            var slots = new TechType[RevolverTorpedoSystem.ChambersPerDrum];
+            if (names == null) return slots;
+            for (int i = 0; i < slots.Length && i < names.Count; i++) slots[i] = ReadAmmo(names[i]);
+            return slots;
+        }
+
+        internal static void RestoreTorpedoState(AlfaSubSaveState state, RevolverTorpedoSystem torpedoes)
+        {
+            if ((state.TorpedoLeftChambers?.Count ?? 0) == 0 && (state.TorpedoRightChambers?.Count ?? 0) == 0) return;
+            torpedoes.RestoreChambers(DecodeDrum(state.TorpedoLeftChambers), DecodeDrum(state.TorpedoRightChambers),
+                state.TorpedoLeftDrumIndex, state.TorpedoRightDrumIndex, ReadAmmo(state.TorpedoLeftTube), ReadAmmo(state.TorpedoRightTube),
+                state.TorpedoLeftFeedRemaining, state.TorpedoRightFeedRemaining, state.TorpedoLeftModelSlot, state.TorpedoRightModelSlot);
+        }
+
         private static bool TryParseTechType(string name, out TechType techType)
         {
             techType = TechType.None;
             if (string.IsNullOrEmpty(name)) return false;
-            return Enum.TryParse(name, ignoreCase: true, out techType);
+            return AlfaWorkshop.TryRead(name, out techType) || Enum.TryParse(name, ignoreCase: true, out techType);
         }
 
         /// <summary>
@@ -475,6 +523,9 @@ namespace AlfaSubMod.Core
                 if (state.Position != null) transform.position = state.Position.ToVector3();
                 if (state.Rotation != null) transform.rotation = state.Rotation.ToQuaternion();
             }
+            var pump = GetComponent<VectoredPumpJetController>();
+            if (pump && state.LastClearHullPosition != null && state.LastClearHullRotation != null)
+                pump.TerrainGuard.SeedSafePose(new Pose(state.LastClearHullPosition.ToVector3(), state.LastClearHullRotation.ToQuaternion()));
 
             // 1. Restore Upgrade Console FIRST so crush depth, decoy tube 5x capacity, thermal & shield flags exist before dependents!
             var upgrades = GetComponent<UpgradeConsoleSystem>() ?? GetComponentInChildren<UpgradeConsoleSystem>(true);
@@ -487,6 +538,8 @@ namespace AlfaSubMod.Core
                         parsedMods.Add(tt);
                 }
                 upgrades.RestoreModules(parsedMods);
+                upgrades.ReturnTrail.Clear();
+                if (state.ReturnTrail != null) foreach (var point in state.ReturnTrail) if (point != null) upgrades.ReturnTrail.Add(point.ToVector3());
             }
 
             // 2. Restore Nuclear Power Grid (6 Fuel Rods + 6 Backup Power Cells + Keel 4680 Bank)
@@ -525,25 +578,7 @@ namespace AlfaSubMod.Core
 
             // 3. Restore Port & Starboard Revolver Torpedo Drums
             var torpedoes = GetComponent<RevolverTorpedoSystem>() ?? GetComponentInChildren<RevolverTorpedoSystem>(true);
-            if (torpedoes != null &&
-                ((state.TorpedoLeftChambers != null && state.TorpedoLeftChambers.Count > 0) ||
-                 (state.TorpedoRightChambers != null && state.TorpedoRightChambers.Count > 0)))
-            {
-                var leftArr = new TechType[RevolverTorpedoSystem.ChambersPerDrum];
-                var rightArr = new TechType[RevolverTorpedoSystem.ChambersPerDrum];
-                if (state.TorpedoLeftChambers != null)
-                {
-                    for (int i = 0; i < leftArr.Length && i < state.TorpedoLeftChambers.Count; i++)
-                        leftArr[i] = TryParseTechType(state.TorpedoLeftChambers[i], out TechType lt) ? lt : TechType.None;
-                }
-                if (state.TorpedoRightChambers != null)
-                {
-                    for (int i = 0; i < rightArr.Length && i < state.TorpedoRightChambers.Count; i++)
-                        rightArr[i] = TryParseTechType(state.TorpedoRightChambers[i], out TechType rt) ? rt : TechType.None;
-                }
-                torpedoes.RestoreChambers(leftArr, rightArr, state.TorpedoLeftDrumIndex, state.TorpedoRightDrumIndex);
-                torpedoes.SendMessage("SyncDrumTorpedoVisuals", SendMessageOptions.DontRequireReceiver);
-            }
+            if (torpedoes != null) RestoreTorpedoState(state, torpedoes);
 
             // 4. Restore Creature Decoy Count & Capacity
             var decoys = GetComponent<DecoyLauncherSystem>() ?? GetComponentInChildren<DecoyLauncherSystem>(true);
@@ -909,7 +944,11 @@ namespace AlfaSubMod.Core
                 bool depthMatch = after.DepthModuleTier == before.DepthModuleTier;
                 bool upgradesMatch = after.InstalledUpgradeModules.Count == before.InstalledUpgradeModules.Count;
                 bool torpMatch = after.TorpedoLeftLoadedCount == before.TorpedoLeftLoadedCount &&
-                                 after.TorpedoRightLoadedCount == before.TorpedoRightLoadedCount;
+                                 after.TorpedoRightLoadedCount == before.TorpedoRightLoadedCount &&
+                                 after.TorpedoLeftTube == before.TorpedoLeftTube &&
+                                 after.TorpedoRightTube == before.TorpedoRightTube &&
+                                 string.Join("|", after.TorpedoLeftChambers) == string.Join("|", before.TorpedoLeftChambers) &&
+                                 string.Join("|", after.TorpedoRightChambers) == string.Join("|", before.TorpedoRightChambers);
                 bool decoyMatch = after.LoadedDecoyCount == before.LoadedDecoyCount;
                 bool prawnMatch = after.PrawnDocked == before.PrawnDocked;
                 bool lockerMatch = after.TotalLockerItemCount == before.TotalLockerItemCount;

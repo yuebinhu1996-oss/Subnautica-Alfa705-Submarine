@@ -12,6 +12,9 @@ namespace AlfaSubMod.Core
     /// </summary>
     public class AlfaHullBreachPoint : MonoBehaviour
     {
+        private static Material _sharedBreachFractureMat;
+        private static Material _sharedLeakBubbleMat;
+
         public int Index;
         public string ZoneName;
         public AlfaDamageFireSystem Owner;
@@ -46,7 +49,7 @@ namespace AlfaSubMod.Core
             }
             BreachLiveMixin.health = 100f;
 
-            // Visual fracture marker
+            // Visual fracture marker (shared material -> zero per-breach Material leak!)
             FractureVisual = GameObject.CreatePrimitive(PrimitiveType.Cube);
             FractureVisual.name = "BreachFractureMarker";
             FractureVisual.transform.SetParent(transform, false);
@@ -56,8 +59,12 @@ namespace AlfaSubMod.Core
             Renderer r = FractureVisual.GetComponent<Renderer>();
             if (r != null)
             {
-                r.sharedMaterial = AlfaSubController.CreateSafeMeshMaterial(
-                    "Alfa_BreachFracture_Mat", new Color(1.0f, 0.25f, 0.08f, 1f), false, 1.4f);
+                if (_sharedBreachFractureMat == null)
+                {
+                    _sharedBreachFractureMat = AlfaSubController.CreateSafeMeshMaterial(
+                        "Alfa_BreachFracture_SharedMat", new Color(1.0f, 0.25f, 0.08f, 1f), false, 1.4f);
+                }
+                r.sharedMaterial = _sharedBreachFractureMat;
             }
 
             // Leak warning glow
@@ -70,11 +77,12 @@ namespace AlfaSubMod.Core
             BreachGlowLight.range = 4.5f;
             BreachGlowLight.shadows = LightShadows.None;
 
-            // Exterior pressure-leak bubble jet (assigned valid soft-bubble particle material -> zero null materials!)
+            // Exterior pressure-leak bubble jet (shared particle material -> 0.00 Mat/s!)
             GameObject fxGo = new GameObject("LeakBubblesFX");
             fxGo.transform.SetParent(transform, false);
             LeakBubbles = fxGo.AddComponent<ParticleSystem>();
             var main = LeakBubbles.main;
+            main.playOnAwake = false;
             main.startLifetime = 1.4f;
             main.startSpeed = 2.2f;
             main.startSize = 0.14f;
@@ -89,8 +97,12 @@ namespace AlfaSubMod.Core
             ParticleSystemRenderer psr = fxGo.GetComponent<ParticleSystemRenderer>();
             if (psr != null)
             {
-                psr.sharedMaterial = AlfaSubController.CreateSafeParticleMaterial(
-                    "Alfa_LeakBubble_Mat", new Color(0.80f, 0.95f, 1.0f, 0.65f), false);
+                if (_sharedLeakBubbleMat == null)
+                {
+                    _sharedLeakBubbleMat = AlfaSubController.CreateSafeParticleMaterial(
+                        "Alfa_LeakBubble_SharedMat", new Color(0.80f, 0.95f, 1.0f, 0.65f), false);
+                }
+                psr.sharedMaterial = _sharedLeakBubbleMat;
             }
 
             SetBreached(false);
@@ -147,6 +159,11 @@ namespace AlfaSubMod.Core
             if (VanillaCrackVisual != null) VanillaCrackVisual.SetActive(breached);
             if (VanillaSparksVisual != null)
             {
+                if (!breached && VanillaSparksVisual.activeSelf)
+                {
+                    foreach (var ps in VanillaSparksVisual.GetComponentsInChildren<ParticleSystem>(true))
+                        ps.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                }
                 VanillaSparksVisual.SetActive(breached);
                 if (breached)
                 {
@@ -200,6 +217,9 @@ namespace AlfaSubMod.Core
     /// </summary>
     public class AlfaInteriorFireNode : HandTarget, IHandTarget
     {
+        private static Material _sharedFlameCoreMat;
+        private static Material _sharedFireSmokeMat;
+
         public int Index;
         public string RoomName;
         public AlfaDamageFireSystem Owner;
@@ -244,14 +264,20 @@ namespace AlfaSubMod.Core
             Renderer r = _flameCoreVisual.GetComponent<Renderer>();
             if (r != null)
             {
-                r.sharedMaterial = AlfaSubController.CreateSafeMeshMaterial(
-                    "Alfa_FlameCore_Mat", new Color(1.0f, 0.44f, 0.08f, 0.9f), false, 1.8f);
+                if (_sharedFlameCoreMat == null)
+                {
+                    _sharedFlameCoreMat = AlfaSubController.CreateSafeMeshMaterial(
+                        "Alfa_FlameCore_SharedMat", new Color(1.0f, 0.44f, 0.08f, 0.9f), false, 1.8f);
+                }
+                r.sharedMaterial = _sharedFlameCoreMat;
             }
 
             GameObject fxGo = new GameObject("FireSmokeFX");
             fxGo.transform.SetParent(transform, false);
             _fireParticles = fxGo.AddComponent<ParticleSystem>();
             var main = _fireParticles.main;
+            main.playOnAwake = false;
+            main.simulationSpace = ParticleSystemSimulationSpace.Local;
             main.startLifetime = new ParticleSystem.MinMaxCurve(0.65f, 1.05f);
             main.startSpeed = new ParticleSystem.MinMaxCurve(0.95f, 1.75f);
             main.startSize = new ParticleSystem.MinMaxCurve(0.18f, 0.36f);
@@ -284,8 +310,12 @@ namespace AlfaSubMod.Core
             if (psr != null)
             {
                 // IA2-111: Non-additive alpha-blended flame/smoke prevents radioactive neon-yellow-green color sum against cyan Cherenkov core!
-                psr.sharedMaterial = AlfaSubController.CreateSafeParticleMaterial(
-                    "Alfa_FireSmoke_Mat", new Color(0.95f, 0.36f, 0.08f, 0.72f), false);
+                if (_sharedFireSmokeMat == null)
+                {
+                    _sharedFireSmokeMat = AlfaSubController.CreateSafeParticleMaterial(
+                        "Alfa_FireSmoke_SharedMat", new Color(0.95f, 0.36f, 0.08f, 0.72f), false);
+                }
+                psr.sharedMaterial = _sharedFireSmokeMat;
             }
 
             SetBurning(false);
@@ -404,12 +434,17 @@ namespace AlfaSubMod.Core
             }
             if (_fireParticles != null)
             {
+                if (burning && !_fireParticles.gameObject.activeSelf) _fireParticles.gameObject.SetActive(true);
                 if (burning)
                 {
                     _fireParticles.Simulate(0.95f, true, false);
                     _fireParticles.Play();
                 }
-                else _fireParticles.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                else
+                {
+                    _fireParticles.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
+                    _fireParticles.gameObject.SetActive(false);
+                }
             }
             Collider col = GetComponent<Collider>();
             if (col != null)
@@ -459,7 +494,20 @@ namespace AlfaSubMod.Core
             if (!IsBurning) return;
             try
             {
-                HandReticle.main.SetText(HandReticle.TextType.Hand, $"Extinguish {RoomName} Fire", false, GameInput.Button.LeftHand);
+                string room = RoomName switch
+                {
+                    "Bridge Console" => "пульт на мостике",
+                    "Upper Hall Forward" => "носовая часть верхнего коридора",
+                    "Upper Hall Aft" => "кормовая часть верхнего коридора",
+                    "Reactor Front Port Catwalk" => "левый передний трап реакторного отсека",
+                    "Reactor Front Stbd Catwalk" => "правый передний трап реакторного отсека",
+                    "Prawn Bay Catwalk" => "площадка дока «КРАБа»",
+                    _ => RoomName
+                };
+                string label = AlfaLoc.Pick(
+                    $"Extinguish {RoomName} Fire",
+                    $"扑灭舱内起火点（{RoomName}）", $"Потушить пожар: {room}");
+                HandReticle.main.SetText(HandReticle.TextType.Hand, label, false, GameInput.Button.LeftHand);
                 HandReticle.main.SetIcon(HandReticle.IconType.Interact, 1f);
             }
             catch { }
@@ -485,8 +533,12 @@ namespace AlfaSubMod.Core
             try
             {
                 string status = DamageSystem.ActiveFireCount > 0
-                    ? $"Pull Fire Suppression Lever ({DamageSystem.ActiveFireCount} Fires Active)"
-                    : "Pull Fire Suppression System Lever";
+                    ? AlfaLoc.Pick(
+                        $"Pull Fire Suppression Lever ({DamageSystem.ActiveFireCount} Fires Active)",
+                        $"拉下全舰灭火拉杆（当前 {DamageSystem.ActiveFireCount} 处火情）", $"Потянуть рычаг пожаротушения • очагов: {DamageSystem.ActiveFireCount}")
+                    : AlfaLoc.Pick(
+                        "Pull Fire Suppression System Lever",
+                        "拉下全舰气体灭火系统拉杆", "Потянуть рычаг пожаротушения");
                 HandReticle.main.SetText(HandReticle.TextType.Hand, status, false, GameInput.Button.LeftHand);
                 HandReticle.main.SetIcon(HandReticle.IconType.Hand, 1f);
             }
@@ -872,7 +924,7 @@ namespace AlfaSubMod.Core
                 {
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         "[ALFA-705] All hull breaches sealed — pressure integrity 100%.",
-                        "[阿尔法-705] 全舰耐压壳裂口已焊合封闭 — 水密完整性 100%。"));
+                        "[阿尔法-705] 全舰耐压壳裂口已焊合封闭 — 水密完整性 100%。", "[АЛЬФА-705] Все пробоины заделаны. Герметичность корпуса — 100%."));
                 }
                 catch { }
             }
@@ -1393,7 +1445,7 @@ namespace AlfaSubMod.Core
             TriggerLeverPullAnimation();
             if (!bypassUpgradeCheck && !FireSuppressionInstalled)
             {
-                try { ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Fire Suppression Upgrade Module not installed.", "[阿尔法-705] 未安装全舰气体灭火升级模块。")); } catch { }
+                try { ErrorMessage.AddMessage(AlfaLoc.Pick("[ALFA-705] Fire Suppression Upgrade Module not installed.", "[阿尔法-705] 未安装全舰气体灭火升级模块。", "[АЛЬФА-705] Модуль пожаротушения не установлен.")); } catch { }
                 return false;
             }
             if (!bypassUpgradeCheck && Time.time - LastFireSuppressionTime < FireSuppressionCooldown)
@@ -1417,7 +1469,7 @@ namespace AlfaSubMod.Core
             {
                 ErrorMessage.AddMessage(AlfaLoc.Pick(
                     $"[ALFA-705] Fire Suppression engaged ({extinguished} fires extinguished).",
-                    $"[阿尔法-705] 全舰惰性气体灭火已喷射（扑灭 {extinguished} 处火情）。"));
+                    $"[阿尔法-705] 全舰惰性气体灭火已喷射（扑灭 {extinguished} 处火情）。", $"[АЛЬФА-705] Система пожаротушения сработала. Потушено очагов: {extinguished}."));
             }
             catch { }
             return true;

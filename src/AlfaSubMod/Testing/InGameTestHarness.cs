@@ -19,9 +19,10 @@ namespace AlfaSubMod.Testing
     public class AutoTestTriggerConfig
     {
         public int iteration = 1;
-        public string output_dir = @"C:\gemini2\AlfaSubMod\test_runs\iter_1";
+        public string output_dir = @"C:\gemini2\AlfaSubMod_Next\test_runs\iter_1";
         public bool skip_quit = false;
         public float timeout_seconds = 420f;
+        public string[] screenshot_files;
     }
 
     [Serializable]
@@ -78,11 +79,13 @@ namespace AlfaSubMod.Testing
     /// </summary>
     public partial class InGameTestHarness : MonoBehaviour
     {
-        public const string TriggerFilePath = @"C:\gemini2\AlfaSubMod\test_runs\AUTO_TEST_TRIGGER.json";
-        public const string PlaytestTriggerFilePath = @"C:\gemini2\AlfaSubMod\test_runs\PLAYTEST_TRIGGER.json";
-        public const string LiveAuditTriggerFilePath = @"C:\gemini2\AlfaSubMod\test_runs\LIVE_AUDIT_TRIGGER.json";
-        public const string LiveSpawnTriggerFilePath = @"C:\gemini2\AlfaSubMod\test_runs\LIVE_SPAWN_TRIGGER.json";
-        public const string LiveSpawnResultFilePath = @"C:\gemini2\AlfaSubMod\test_runs\LIVE_SPAWN_RESULT.json";
+        public static readonly string TriggerFilePath = Path.Combine(
+            Environment.GetEnvironmentVariable("ALFA_TEST_RUNS") ?? @"C:\gemini2\AlfaSubMod_Next\test_runs",
+            "AUTO_TEST_TRIGGER.json");
+        public const string PlaytestTriggerFilePath = @"C:\gemini2\AlfaSubMod_Next\test_runs\PLAYTEST_TRIGGER.json";
+        public const string LiveAuditTriggerFilePath = @"C:\gemini2\AlfaSubMod_Next\test_runs\LIVE_AUDIT_TRIGGER.json";
+        public const string LiveSpawnTriggerFilePath = @"C:\gemini2\AlfaSubMod_Next\test_runs\LIVE_SPAWN_TRIGGER.json";
+        public const string LiveSpawnResultFilePath = @"C:\gemini2\AlfaSubMod_Next\test_runs\LIVE_SPAWN_RESULT.json";
 
         [Serializable]
         public class LiveSpawnTriggerConfig
@@ -128,6 +131,10 @@ namespace AlfaSubMod.Testing
         private static ManualLogSource Log => Plugin.Log;
 
         private AutoTestTriggerConfig _triggerConfig;
+        internal string RunOutputDirectory => _triggerConfig?.output_dir;
+        private string _exitDiagnosticsPath;
+        private readonly Dictionary<string, int> _destroyActivationTraces = new Dictionary<string, int>();
+        private readonly Dictionary<string, int> _kinematicWarningTraces = new Dictionary<string, int>();
         private bool _autoTestActive;
         private bool _playtestMode;
         private bool _mainMenuTriggered;
@@ -235,6 +242,12 @@ namespace AlfaSubMod.Testing
 
         private void OnDestroy()
         {
+            if (Instance == this) LaunchAudioCapture.StopActive();
+            if (_exitDiagnosticsPath != null)
+            {
+                try { File.WriteAllText(_exitDiagnosticsPath, JsonConvert.SerializeObject(_destroyActivationTraces, Formatting.Indented)); }
+                catch (Exception ex) { Log?.LogWarning("[AlfaTestHarness] Could not save shutdown traces: " + ex.Message); }
+            }
             Log?.LogWarning($"[AlfaTestHarness] OnDestroy fired (activeScene={SceneManager.GetActiveScene().name}, autoTestActive={_autoTestActive}, worldSuiteRunning={_worldSuiteRunning})");
             Application.logMessageReceived -= OnUnityLogMessage;
             SceneManager.sceneLoaded -= OnSceneLoaded;
@@ -243,6 +256,20 @@ namespace AlfaSubMod.Testing
 
         private void OnUnityLogMessage(string condition, string stackTrace, LogType type)
         {
+            if (_autoTestActive && type == LogType.Warning && condition != null &&
+                condition.StartsWith("Kinematic body only supports Speculative Continuous collision detection", StringComparison.Ordinal))
+            {
+                string trace = Environment.StackTrace;
+                _kinematicWarningTraces.TryGetValue(trace, out int occurrences);
+                _kinematicWarningTraces[trace] = occurrences + 1;
+            }
+            if (_exitDiagnosticsPath != null && type == LogType.Error && condition != null &&
+                condition.StartsWith("GameObjects can not be made active when they are being destroyed.", StringComparison.Ordinal))
+            {
+                string trace = (stackTrace ?? "") + "\n" + Environment.StackTrace;
+                _destroyActivationTraces.TryGetValue(trace, out int occurrences);
+                _destroyActivationTraces[trace] = occurrences + 1;
+            }
             if (type == LogType.Exception || type == LogType.Error)
             {
                 // #474: Ignore benign Unity/Subnautica offline telemetry & VR init logs unrelated to AlfaSubMod
@@ -273,7 +300,7 @@ namespace AlfaSubMod.Testing
                     _triggerConfig = JsonConvert.DeserializeObject<AutoTestTriggerConfig>(json) ?? new AutoTestTriggerConfig();
                     if (string.IsNullOrWhiteSpace(_triggerConfig.output_dir))
                     {
-                        _triggerConfig.output_dir = $@"C:\gemini2\AlfaSubMod\test_runs\iter_{_triggerConfig.iteration}";
+                        _triggerConfig.output_dir = $@"C:\gemini2\AlfaSubMod_Next\test_runs\iter_{_triggerConfig.iteration}";
                     }
                     Directory.CreateDirectory(_triggerConfig.output_dir);
 
@@ -328,6 +355,7 @@ namespace AlfaSubMod.Testing
 
         private void Update()
         {
+            LaunchAudioCapture.StopExpired();
             if (!Application.runInBackground)
             {
                 Application.runInBackground = true;
@@ -1800,6 +1828,8 @@ namespace AlfaSubMod.Testing
 
             foreach (var s in shots)
             {
+                if (_triggerConfig?.screenshot_files?.Length > 0 && Array.IndexOf(_triggerConfig.screenshot_files, s.file) < 0)
+                    continue;
                 // Restore submarine cleanly to sunlit level anchor after ar2x_closeup dipped near the seabed!
                 if (subTemporarilyMoved && s.mode != "ar2x_closeup")
                 {
@@ -2046,6 +2076,60 @@ namespace AlfaSubMod.Testing
                 Log?.LogInfo($"[AlfaTestHarness] Captured {s.file}: ok={rec.captured}, bytes={rec.file_bytes}, localPos={s.localPos:F2}, localLook={s.localLook:F2}, fov={s.fov:F0}, interior={s.interior}");
             }
 
+            yield return CaptureR3VisualReview(sub, mainCam, outputDir, report, waterFogEffects, waterscapeVol);
+
+            if (report != null && _triggerConfig?.iteration >= 3 && Player.main != null)
+            {
+                // Sample in a stationary, occupied ship. Once camera teardown releases the player,
+                // a falling player streams additional world cells and their materials.
+                var interior = sub.GetComponent<AlfaSubMod.Core.AlfaInteriorController>();
+                var occupiedPoint = new Vector3(0f, 1.42f, 19.6f);
+                interior?.EnterSubmarine(Player.main, occupiedPoint);
+                var anchor = sub.transform.TransformPoint(occupiedPoint);
+                Vector3 hullPosition = sub.transform.position;
+                Quaternion hullRotation = sub.transform.rotation;
+                IEnumerator HoldStation(float seconds)
+                {
+                    // Keep streaming coordinates fixed while Unity continues simulating/rendering.
+                    // The screenshot rig has already detached the main camera from the player.
+                    float until = Time.realtimeSinceStartup + seconds;
+                    do
+                    {
+                        if (subRb != null)
+                        {
+                            subRb.position = hullPosition;
+                            subRb.rotation = hullRotation;
+                        }
+                        Player.main.SetPosition(anchor);
+                        yield return null;
+                    } while (Time.realtimeSinceStartup < until);
+                    Player.main.SetPosition(anchor);
+                    Physics.SyncTransforms();
+                }
+                yield return HoldStation(12f);
+                var samples = new List<string>();
+                Material[] previous = Resources.FindObjectsOfTypeAll<Material>();
+                int initial = previous.Length;
+                int stableSeconds = 0;
+                Vector3 startPlayer = Player.main.transform.position;
+                for (int sample = 0; sample < 24 && stableSeconds < 12; sample++)
+                {
+                    yield return HoldStation(3f);
+                    Material[] current = Resources.FindObjectsOfTypeAll<Material>();
+                    var ids = new HashSet<int>(previous.Where(m => m != null).Select(m => m.GetInstanceID()));
+                    var created = current.Where(m => !ids.Contains(m.GetInstanceID())).ToArray();
+                    stableSeconds = created.Length == 0 && current.Length == previous.Length ? stableSeconds + 3 : 0;
+                    string names = string.Join(", ", created.GroupBy(m => m.name).OrderByDescending(g => g.Count())
+                        .Take(10).Select(g => $"{g.Key} x{g.Count()}"));
+                    samples.Add($"{(sample+1)*3}s: total={current.Length}, new={created.Length}, player={Player.main.transform.position:F2}, added={names}");
+                    previous = current;
+                }
+                File.WriteAllLines(Path.Combine(outputDir, "r3_material_samples.txt"), samples);
+                float travel = Vector3.Distance(startPlayer, Player.main.transform.position);
+                AddCheck(report, "R3-MATERIALS", "Occupied stationary ship, stable material count and identities",
+                    stableSeconds >= 12 && travel < 1f,
+                    $"initial={initial}, final={previous.Length}, stationary window={stableSeconds}s, displacement={travel:F2}m; see r3_material_samples.txt");
+            }
             // Reset Silent Running back to normal & restore all camera, water effect, player renderer, and rigidbody states
             PrepareShotVisualState(sub, "normal");
 
@@ -2312,7 +2396,7 @@ namespace AlfaSubMod.Testing
 
         private void FinalizeAutoTestWithFailure(string reason)
         {
-            string outDir = _triggerConfig?.output_dir ?? @"C:\gemini2\AlfaSubMod\test_runs\iter_1";
+            string outDir = _triggerConfig?.output_dir ?? @"C:\gemini2\AlfaSubMod_Next\test_runs\iter_1";
             Directory.CreateDirectory(outDir);
             var report = new InGameTestReport
             {
@@ -2353,6 +2437,12 @@ namespace AlfaSubMod.Testing
             {
                 try
                 {
+                    File.WriteAllText(Path.Combine(outputDir, "kinematic_warning_traces.json"),
+                        JsonConvert.SerializeObject(_kinematicWarningTraces, Formatting.Indented));
+                }
+                catch (Exception ex) { Log?.LogWarning("[AlfaTestHarness] Could not save physics warning traces: " + ex.Message); }
+                try
+                {
                     if (File.Exists(TriggerFilePath))
                     {
                         File.Delete(TriggerFilePath);
@@ -2370,6 +2460,8 @@ namespace AlfaSubMod.Testing
             if (quitWhenFinished && (_triggerConfig == null || !_triggerConfig.skip_quit))
             {
                 Log?.LogInfo("[AlfaTestHarness] Calling Application.Quit() cleanly...");
+                _exitDiagnosticsPath = Path.Combine(outputDir, "shutdown_activation_traces.json");
+                Application.SetStackTraceLogType(LogType.Error, StackTraceLogType.Full);
                 Application.Quit();
             }
         }
@@ -2394,6 +2486,15 @@ namespace AlfaSubMod.Testing
             return sub != null
                 ? $"Spawned Project 705 Alfa-Class Submarine at {pos:F1}."
                 : "Failed to spawn Alfa Submarine. Check BepInEx log.";
+        }
+
+        [ConsoleCommand("alfainspect")]
+        public static string AlfaInspect()
+        {
+            var ship = InGameTestHarness.ActiveSubmarine;
+            if (ship == null && Player.main != null && Player.main.currentSub != null)
+                ship = Player.main.currentSub.gameObject;
+            return AlfaSurfaceInspection.Inspect(ship != null ? ship.transform : null, Camera.main);
         }
 
         [ConsoleCommand("alfateleport")]
@@ -2443,7 +2544,7 @@ namespace AlfaSubMod.Testing
         public static string AlfaTest()
         {
             if (InGameTestHarness.Instance == null) return "Test harness not initialized.";
-            string outDir = @"C:\gemini2\AlfaSubMod\test_runs\manual_run";
+            string outDir = @"C:\gemini2\AlfaSubMod_Next\test_runs\manual_run";
             InGameTestHarness.Instance.StartCoroutine(InGameTestHarness.Instance.RunFullAutomatedTestSuite(0, outDir, false));
             return $"Started automated 18+5 test suite -> {outDir}";
         }
@@ -2453,7 +2554,7 @@ namespace AlfaSubMod.Testing
         {
             if (InGameTestHarness.Instance == null || InGameTestHarness.ActiveSubmarine == null)
                 return "Spawn the Alfa Submarine first ('spawnalfa').";
-            string outDir = @"C:\gemini2\AlfaSubMod\test_runs\manual_capture";
+            string outDir = @"C:\gemini2\AlfaSubMod_Next\test_runs\manual_capture";
             InGameTestHarness.Instance.StartCoroutine(InGameTestHarness.Instance.CaptureAll10Screenshots(InGameTestHarness.ActiveSubmarine, outDir, null));
             return $"Capturing 10 multi-camera screenshots -> {outDir}";
         }
@@ -2513,3 +2614,8 @@ namespace AlfaSubMod.Testing
         }
     }
 }
+
+
+
+
+

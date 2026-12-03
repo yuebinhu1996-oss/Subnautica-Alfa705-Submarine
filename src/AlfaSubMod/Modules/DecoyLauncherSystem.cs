@@ -204,7 +204,7 @@ namespace AlfaSubMod.Modules
             NuclearPowerGridSystem.ConfigureInteractableCollider(go, col);
 
             var target = go.AddComponent<AlfaActionHandTarget>();
-            target.hoverText = "Access Creature Decoy Loading Tube";
+            target.dynamicHoverText = () => AlfaLoc.Pick("Access Creature Decoy Loading Tube", "打开生物诱饵装填管", "Открыть пусковую трубу приманок");
             target.dynamicSubscript = () => $"Loaded: {LoadedDecoyCount}/{MaxDecoyCapacity}";
             target.onClickAction = OpenLoadingTubeUI;
         }
@@ -253,7 +253,7 @@ namespace AlfaSubMod.Modules
             if (!_initialized) Initialize();
             if (LoadedDecoyCount <= 0)
             {
-                ErrorMessage.AddMessage("Creature Decoy tube is empty.");
+                ErrorMessage.AddMessage(AlfaLoc.Pick("Creature Decoy tube is empty.", "生物诱饵管已空。", "Пусковая труба приманок пуста."));
                 return false;
             }
             if (!ignoreCooldown && Time.time - _lastLaunchTime < LaunchCooldownSeconds)
@@ -289,7 +289,7 @@ namespace AlfaSubMod.Modules
                 StartCoroutine(SpawnVanillaDecoyRoutine());
             }
             PlaySafeDecoyLaunchAudio();
-            ErrorMessage.AddMessage($"Creature Decoy launched! ({LoadedDecoyCount}/{MaxDecoyCapacity} remaining)");
+            ErrorMessage.AddMessage(AlfaLoc.Pick($"Creature Decoy launched! ({LoadedDecoyCount}/{MaxDecoyCapacity} remaining)", $"已发射生物诱饵（剩余 {LoadedDecoyCount}/{MaxDecoyCapacity}）", $"Приманка выпущена! Осталось: {LoadedDecoyCount}/{MaxDecoyCapacity}"));
             return true;
         }
 

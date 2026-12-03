@@ -23,6 +23,26 @@ namespace AlfaSubMod.Assets
         public static TechType AnechoicCoatingTechType { get; private set; } = TechType.None;
         public static TechType CherenkovCogenTechType { get; private set; } = TechType.None;
 
+        public const string ExplosiveRoundId = "AlfaExplosiveTorpedo";
+        public static TechType ExplosiveRound { get; private set; }
+
+        private static void RegisterExplosiveRound()
+        {
+            const string name = "Alfa Explosive Torpedo";
+            const string description = "Explosive ammunition for the Alfa submarine.";
+            var info = PrefabInfo.WithTechType(ExplosiveRoundId, name, description, unlockAtStart: true)
+                .WithIcon(AlfaVanillaUiTheme.GetTechSprite(TechType.GasTorpedo));
+            var prefab = new CustomPrefab(info);
+            prefab.SetGameObject(new Nautilus.Assets.PrefabTemplates.CloneTemplate(info, TechType.GasTorpedo));
+            prefab.SetRecipe(new RecipeData(new List<Ingredient> {
+                new Ingredient(TechType.Titanium, 1), new Ingredient(TechType.CrashPowder, 1)
+            })).WithFabricatorType(CraftTree.Type.CyclopsFabricator).WithCraftingTime(3f);
+            prefab.Register();
+            ExplosiveRound = info.TechType;
+            AlfaLoc.Reg(ExplosiveRoundId, name, "阿尔法爆炸鱼雷");
+            AlfaLoc.Reg("Tooltip_" + ExplosiveRoundId, description, "用于阿尔法潜艇的爆炸鱼雷。");
+        }
+
         private static bool _registered;
 
         public static void RegisterAll()
@@ -32,6 +52,7 @@ namespace AlfaSubMod.Assets
 
             try
             {
+                RegisterExplosiveRound();
                 MhdOverdriveTechType = RegisterModule(
                     classId: "AlfaMhdOverdriveModule",
                     enName: "Alfa-705 MHD Supercavitation Overdrive",

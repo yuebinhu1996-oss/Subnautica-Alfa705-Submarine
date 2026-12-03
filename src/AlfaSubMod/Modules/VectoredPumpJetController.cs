@@ -46,12 +46,22 @@ namespace AlfaSubMod.Modules
         public float MaxPitchTrimDeg = 20.0f;
         public float PitchTrimRateDegPerSec = 14.0f;
 
+        [Header("Seamoth-Style 3D Flight Mode Settings (NEXT-42)")]
+        public float MaxFlightPitchDeg = 55.0f;
+        public float FlightMaxYawDegPerSec = 42.0f;
+        public float FlightMaxPitchDegPerSec = 36.0f;
+        public float FlightMouseSensitivity = 0.55f;
+        public float MaxStrafeSpeed = 9.5f;
+
         // Live Telemetry
         public Vector3 MoveInput { get; private set; }
         public float YawInput { get; private set; }
         public float PitchInput { get; private set; }
         public float PitchTrimDeg { get; private set; }
         public bool CruiseHoldActive { get; private set; }
+        public bool IsFlightModeActive { get; private set; }
+        public float FlightPitchDeg { get; private set; }
+        public Vector2 FlightLookLeadDeg { get; private set; }
         public float HoldTargetDepthY { get; private set; }
         public float CurrentThrottleMagnitude { get; private set; }
         public float CurrentMaxPodAzimuthDeg { get; private set; }
@@ -71,6 +81,7 @@ namespace AlfaSubMod.Modules
         public float SupercavitationBoostRemaining => Mathf.Max(0f, _supercavBoostTimer);
         public float SupercavitationCooldownRemaining => Mathf.Max(0f, _supercavCooldownTimer);
         public bool HasMhdOverdriveInstalled => GetInstalledMhdModuleCount() > 0;
+        public bool HasCyclopsCruiseReference => _calibratedCyclops != null;
 
         // Per-pod computed 360° azimuth outputs
         public readonly float[] JetThrustNormalized = new float[PumpJetCount];
@@ -103,6 +114,13 @@ namespace AlfaSubMod.Modules
         private float _lastBoostWarnTime = -10f;
         private float _lastCrashBackNotifyTime = -10f;
         private bool _crashBackLatched;
+        private float _flightTargetYawDeg;
+        private bool _flightTargetAnglesSynced;
+        private Material _sharedCavitationMat;
+        internal readonly AlfaTerrainGuard TerrainGuard = new AlfaTerrainGuard();
+        private GameObject _calibratedCyclops;
+        private float _calibratedTimeStep;
+        private float _nextParkedContactCheck;
 
         // USER-FIX-98: Mobile Vehicle Bay aerial construction hold & gravity splashdown into ocean
         internal static float PendingConstructHoldUntilRealtime = -1f;
@@ -134,6 +152,33 @@ namespace AlfaSubMod.Modules
         private void Start()
         {
             BindPumpJetPivots();
+            StartCoroutine(AlfaVanillaReuseLibrary.EnsureCyclopsPrefabAsync(CalibrateCruise));
+        }
+
+        private void CalibrateCruise(GameObject prefab)
+        {
+            if (!prefab) return;
+            var engine = prefab.GetComponentInChildren<CyclopsMotorMode>(true);
+            var control = prefab.GetComponentInChildren<SubControl>(true);
+            var referenceBody = control ? control.GetComponent<Rigidbody>() : null;
+            if (!engine || !referenceBody || engine.motorModeSpeeds == null || engine.motorModeSpeeds.Length < 3) return;
+            var forces = referenceBody.GetComponent<WorldForces>();
+            float drag = forces && forces.handleDrag ? forces.underwaterDrag : referenceBody.drag;
+            float dt = Time.fixedDeltaTime;
+            if (drag <= 0f || referenceBody.angularDrag <= 0f || dt <= 0f) return;
+            // Vanilla SubControl adds acceleration before PhysX applies its discrete drag factor.
+            float forwardScale = control.accelScale * Mathf.Max(0f, 1f - dt * drag) / drag;
+            float angularDrag = referenceBody.angularDrag;
+            float turn = control.BaseTurningTorque * control.turnScale * Mathf.Max(0f, 1f - dt * angularDrag) / angularDrag;
+            float yaw = Mathf.Min(referenceBody.maxAngularVelocity, turn) * Mathf.Rad2Deg * 1.5f;
+            if (forwardScale <= 0f || yaw <= 0f) return;
+            AheadSlowMaxSpeed = engine.motorModeSpeeds[0] * forwardScale;
+            AheadStandardMaxSpeed = engine.motorModeSpeeds[1] * forwardScale;
+            AheadFlankMaxSpeed = engine.motorModeSpeeds[2] * forwardScale;
+            MaxZeroRadiusYawDegPerSec = FlightMaxYawDegPerSec = yaw;
+            _calibratedCyclops = prefab;
+            _calibratedTimeStep = dt;
+            Plugin.Log?.LogInfo($"[AlfaCruise] Cyclops reference {AheadSlowMaxSpeed:F2}/{AheadStandardMaxSpeed:F2}/{AheadFlankMaxSpeed:F2} m/s, Alfa yaw {yaw:F2} deg/s.");
         }
 
         public void BindPumpJetPivots()
@@ -247,11 +292,25 @@ namespace AlfaSubMod.Modules
                 psr.renderMode = ParticleSystemRenderMode.Stretch;
                 psr.velocityScale = 0.085f;
                 psr.lengthScale = 1.45f;
-                psr.sharedMaterial = AlfaSubController.CreateSafeParticleMaterial(
-                    "Alfa_PumpJet_Cavitation_Mat", new Color(0.76f, 0.97f, 1.0f, 0.62f), true);
+                if (_sharedCavitationMat == null)
+                {
+                    _sharedCavitationMat = AlfaSubController.CreateSafeParticleMaterial(
+                        "Alfa_PumpJet_Cavitation_Mat", new Color(0.76f, 0.97f, 1.0f, 0.62f), true);
+                }
+                psr.sharedMaterial = _sharedCavitationMat;
             }
 
             _cavitationFX[index] = ps;
+        }
+
+        private void OnDestroy()
+        {
+            AlfaSoundscapeHarvester.ReleaseSubmarinePropulsionAudio(transform);
+            if (_sharedCavitationMat != null)
+            {
+                Destroy(_sharedCavitationMat);
+                _sharedCavitationMat = null;
+            }
         }
 
         /// <summary>
@@ -303,19 +362,18 @@ namespace AlfaSubMod.Modules
         public int GetInstalledMhdModuleCount()
         {
             TechType mhdTt = AlfaCustomModulesCraftable.MhdOverdriveTechType;
-            if (mhdTt == TechType.None) return 0;
-
             if (_upgradeConsole == null)
             {
                 _upgradeConsole = GetComponent<UpgradeConsoleSystem>() ?? GetComponentInChildren<UpgradeConsoleSystem>(true);
             }
             if (_upgradeConsole == null) return 0;
 
-            int containerCount = _upgradeConsole.UpgradeContainer != null
-                ? _upgradeConsole.UpgradeContainer.GetCount(mhdTt)
-                : 0;
-            if (containerCount > 0) return containerCount;
-            return _upgradeConsole.HasModule(mhdTt) ? 1 : 0;
+            int Installed(TechType type) => type == TechType.None ? 0 : Mathf.Max(
+                _upgradeConsole.UpgradeContainer?.GetCount(type) ?? 0, _upgradeConsole.HasModule(type) ? 1 : 0);
+            int count = Installed(mhdTt);
+            if (AlfaWorkshop.Modules.TryGetValue(21, out TechType workshopType) && workshopType != mhdTt)
+                count += Installed(workshopType);
+            return count;
         }
 
         /// <summary>
@@ -330,7 +388,7 @@ namespace AlfaSubMod.Modules
                     _lastBoostWarnTime = Time.unscaledTime;
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         "MHD Supercavitation Overdrive Module required.",
-                        "未安装 阿尔法-705 磁流体超空泡过载增压模块。"));
+                        "未安装 阿尔法-705 磁流体超空泡过载增压模块。", "Требуется модуль МГД-форсажа."));
                 }
                 return false;
             }
@@ -342,7 +400,7 @@ namespace AlfaSubMod.Modules
                     _lastBoostWarnTime = Time.unscaledTime;
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         $"MHD Supercavitation cooling down ({_supercavCooldownTimer:0.0}s)",
-                        $"磁流体超空泡过载冷却中 ({_supercavCooldownTimer:0.0}秒)"));
+                        $"磁流体超空泡过载冷却中 ({_supercavCooldownTimer:0.0}秒)", $"МГД-форсаж остывает ({_supercavCooldownTimer:0.0} с)"));
                 }
                 return false;
             }
@@ -372,7 +430,7 @@ namespace AlfaSubMod.Modules
             AlfaSubController.PlayFmodEventOneShot("event:/sub/cyclops/shield_on", transform.position, 0.75f);
             ErrorMessage.AddMessage(AlfaLoc.Pick(
                 "MHD SUPERCAVITATION OVERDRIVE — 2.1× THRUST (2.8s)",
-                "磁流体超空泡过载激发 — 2.1× 突防/闪避冲刺 (2.8秒)"));
+                "磁流体超空泡过载激发 — 2.1× 突防/闪避冲刺 (2.8秒)", "МГД-ФОРСАЖ — ТЯГА ×2,1 НА 2,8 с"));
             return true;
         }
 
@@ -400,6 +458,23 @@ namespace AlfaSubMod.Modules
             SolveSixPodAzimuthAllocation(MoveInput, YawInput, PitchInput);
             UpdateFullPodAzimuthVisuals(dt);
             UpdateRotorsAndCavitation(dt);
+
+            // [NEXT-07] Drive authentic submarine propulsion & hydrodynamic hull water-flow soundscape
+            bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
+            bool seatExiting = _sub != null && _sub.ARDomeController != null && _sub.ARDomeController.IsExitingPilotSeat;
+            bool activelyPilotingOrCam = _overrideTimer > 0f || (!seatExiting && _sub != null && (_sub.IsPiloting || viewingExtCam));
+            float liveSpeedMs = (_rb != null && !_rb.isKinematic) ? _rb.velocity.magnitude : 0f;
+            AlfaSoundscapeHarvester.UpdateSubmarinePropulsionAudio(
+                transform,
+                _sub == null || _sub.EngineRunning,
+                _sub == null || _sub.HasPower,
+                _sub != null && _sub.SilentRunning,
+                activelyPilotingOrCam,
+                _sub != null ? _sub.SpeedMode : AlfaSpeedMode.AheadStandard,
+                CurrentThrottleMagnitude,
+                liveSpeedMs,
+                IsSupercavitationBoostActive,
+                dt);
         }
 
         private void LateUpdate()
@@ -407,10 +482,19 @@ namespace AlfaSubMod.Modules
             ClampAngularVelocitySafe();
         }
 
+        private void SetConstraints(RigidbodyConstraints constraints)
+        {
+            if (_rb.constraints != constraints) _rb.constraints = constraints;
+        }
+
         private void FixedUpdate()
         {
             if (_rb == null) _rb = GetComponent<Rigidbody>();
             if (_rb == null) return;
+
+            var reference = AlfaVanillaReuseLibrary.CachedCyclopsPrefab;
+            if (reference && (reference != _calibratedCyclops || Time.fixedDeltaTime != _calibratedTimeStep))
+                CalibrateCruise(reference);
 
             WorldForces wf = GetComponent<WorldForces>();
             if (wf != null && wf.enabled)
@@ -452,10 +536,11 @@ namespace AlfaSubMod.Modules
                 // once speed < 0.12 m/s, lock FreezeAll for 0.000mm parked cabin walking!
                 if (!_rb.isKinematic && _rb.velocity.sqrMagnitude > CoastStopSpeedThreshold * CoastStopSpeedThreshold)
                 {
-                    _rb.useGravity = false;
-                    _rb.constraints = RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ;
+                    if (_rb.useGravity) _rb.useGravity = false;
+                    SetConstraints(RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
                     ApplyHydrodynamicCoastDamping(Mathf.Max(Time.fixedDeltaTime, 0.005f));
                     _rb.angularVelocity = Vector3.Lerp(_rb.angularVelocity, Vector3.zero, Mathf.Clamp01(Time.fixedDeltaTime * AngularHoverDamping));
+                    TerrainGuard.Constrain(_rb, _rig, Time.fixedDeltaTime);
                     return;
                 }
 
@@ -466,8 +551,13 @@ namespace AlfaSubMod.Modules
                     _rb.velocity = Vector3.zero;
                     _rb.angularVelocity = Vector3.zero;
                 }
-                _rb.useGravity = false;
-                _rb.constraints = RigidbodyConstraints.FreezeAll;
+                if (_rb.useGravity) _rb.useGravity = false;
+                SetConstraints(RigidbodyConstraints.FreezeAll);
+                if (Time.fixedTime >= _nextParkedContactCheck)
+                {
+                    _nextParkedContactCheck = Time.fixedTime + 0.2f;
+                    TerrainGuard.RefreshParkedContacts(_rb, _rig);
+                }
                 return;
             }
 
@@ -476,12 +566,13 @@ namespace AlfaSubMod.Modules
                 _rb.isKinematic = false;
             }
 
-            _rb.useGravity = false;
-            _rb.centerOfMass = Vector3.zero;
+            if (_rb.useGravity) _rb.useGravity = false;
+            if (!_rb.centerOfMass.Equals(Vector3.zero)) _rb.centerOfMass = Vector3.zero;
 
             ApplySixDofPropulsionPhysics();
             ApplyStabilizationAndHoverDamping();
             ClampAngularVelocitySafe();
+            TerrainGuard.Constrain(_rb, _rig, Time.fixedDeltaTime);
         }
 
         /// <summary>
@@ -491,14 +582,15 @@ namespace AlfaSubMod.Modules
         private void ClampAngularVelocitySafe()
         {
             if (_rb == null || _rb.isKinematic) return;
-            float maxAngRad = MaxZeroRadiusYawDegPerSec * Mathf.Deg2Rad * 1.12f;
+            float maxYawDeg = IsFlightModeActive ? FlightMaxYawDegPerSec : MaxZeroRadiusYawDegPerSec;
+            float maxAngRad = maxYawDeg * Mathf.Deg2Rad * 1.15f;
             if (_rb.angularVelocity.sqrMagnitude > maxAngRad * maxAngRad)
             {
                 _rb.angularVelocity = _rb.angularVelocity.normalized * maxAngRad;
             }
 
             float trimErrDeg = GetPitchTrimEulerErrorDeg();
-            bool pitchActive = Mathf.Abs(PitchInput) >= 0.01f || Mathf.Abs(trimErrDeg) > 0.08f;
+            bool pitchActive = IsFlightModeActive || Mathf.Abs(PitchInput) >= 0.01f || Mathf.Abs(trimErrDeg) > 0.08f;
             Vector3 localAng = transform.InverseTransformDirection(_rb.angularVelocity);
             bool modified = false;
             if (!pitchActive && Mathf.Abs(localAng.x) > 0.001f)
@@ -519,10 +611,51 @@ namespace AlfaSubMod.Modules
 
         private float GetPitchTrimEulerErrorDeg()
         {
-            float targetEulerX = -PitchTrimDeg;
+            float desiredPitchDeg = IsFlightModeActive ? FlightPitchDeg : PitchTrimDeg;
+            float targetEulerX = -desiredPitchDeg;
             float curEulerX = Mathf.DeltaAngle(0f, transform.eulerAngles.x);
             return Mathf.DeltaAngle(curEulerX, targetEulerX);
         }
+
+        public void SetFlightMode(bool enabled, bool notify = true)
+        {
+            if (IsFlightModeActive == enabled) return;
+            IsFlightModeActive = enabled;
+
+            if (enabled)
+            {
+                CruiseHoldActive = false;
+                _flightTargetYawDeg = transform.eulerAngles.y;
+                FlightPitchDeg = Mathf.Clamp(-Mathf.DeltaAngle(0f, transform.eulerAngles.x), -MaxFlightPitchDeg, MaxFlightPitchDeg);
+                _flightTargetAnglesSynced = true;
+                FlightLookLeadDeg = Vector2.zero;
+                if (notify)
+                {
+                    AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        "FLIGHT MODE: ON (Seamoth Controls — Mouse Pitch/Yaw • W/S Fly • A/D & Q/E Strafe • Space/C Heave)",
+                        "飞行模式：已开启（海蛾号同款操控 — 鼠标自由俯仰/转向 • W/S指向潜航 • A/D与Q/E横移 • 空格/C潜浮）", "Свободное маневрирование: мышь — курс и дифферент, W/S — ход, A/D или Q/E — вбок, пробел/C — вверх/вниз."));
+                }
+            }
+            else
+            {
+                _flightTargetAnglesSynced = false;
+                FlightPitchDeg = 0f;
+                FlightLookLeadDeg = Vector2.zero;
+                PitchTrimDeg = 0f;
+                YawInput = 0f;
+                PitchInput = 0f;
+                if (notify)
+                {
+                    AlfaSoundscapeHarvester.PlayUiClick(transform.position);
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        "FLIGHT MODE: OFF (Standard Submarine Helm — Level Keel Restored)",
+                        "飞行模式：已关闭（恢复常规大型潜艇定深稳平操控）", "Режим свободного маневрирования выключен. Лодка выровнена."));
+                }
+            }
+        }
+
+        public void ToggleFlightMode(bool notify = true) => SetFlightMode(!IsFlightModeActive, notify);
 
         private float GetGearMaxForwardSpeed()
         {
@@ -550,8 +683,7 @@ namespace AlfaSubMod.Modules
             }
 
             // Smooth hydrodynamic drag + gentle viscous finish -> ~1.2..1.5s graceful coast-to-stop (zero 110G slam!)
-            _rb.AddForce(-vel * LinearHoverDamping, ForceMode.Acceleration);
-            float postViscousSpeed = Mathf.Max(0f, speed - 0.65f * dtFixed);
+            float postViscousSpeed = Mathf.Max(0f, speed - (speed * LinearHoverDamping + 0.65f) * dtFixed);
             if (postViscousSpeed <= CoastStopSpeedThreshold)
             {
                 _rb.velocity = Vector3.zero;
@@ -588,6 +720,14 @@ namespace AlfaSubMod.Modules
             if (!canDrive)
             {
                 if (CruiseHoldActive) CruiseHoldActive = false;
+                if (IsFlightModeActive)
+                {
+                    IsFlightModeActive = false;
+                    _flightTargetAnglesSynced = false;
+                    FlightPitchDeg = 0f;
+                    PitchTrimDeg = 0f;
+                }
+                FlightLookLeadDeg = Vector2.zero;
                 _supercavBoostTimer = 0f;
                 _crashBackLatched = false;
                 IsCrashBackBraking = false;
@@ -597,7 +737,35 @@ namespace AlfaSubMod.Modules
                 return;
             }
 
+            // [NEXT-47] CRITICAL FIX: Subnautica binds [X] to GameInput.Button.AutoMove by default!
+            // Pressing [X] for Silent Running toggled GameInput.AutoMove = true, forcing GameInput.GetMoveDirection().z = +1.0f
+            // and causing sudden unintended forward acceleration! Always clear AutoMove while piloting and read raw non-AutoMove axes.
+            try
+            {
+                if (GameInput.AutoMove)
+                {
+                    GameInput.AutoMove = false;
+                }
+            }
+            catch { }
+
+            bool textFocused = AlfaSubController.IsAnyTextInputFocused();
+            if (textFocused)
+            {
+                MoveInput = Vector3.zero;
+                YawInput = 0f;
+                PitchInput = 0f;
+                FlightLookLeadDeg = Vector2.Lerp(FlightLookLeadDeg, Vector2.zero, Mathf.Clamp01(dt * 10f));
+                return;
+            }
+
             bool altHeld = Input.GetKey(KeyCode.LeftAlt) || Input.GetKey(KeyCode.RightAlt);
+
+            // [NEXT-42] [F] toggles Seamoth-style 3D Flight Mode while seated in AR Dome cockpit
+            if (!altHeld && !viewingExtCam && _sub.IsPiloting && Input.GetKeyDown(KeyCode.F))
+            {
+                ToggleFlightMode(notify: true);
+            }
 
             // [B2-07] [LeftShift] ignites 2.8s 2.1x MHD Supercavitation forward/lateral dodge burst when module is installed
             if (!altHeld && Input.GetKeyDown(KeyCode.LeftShift) && HasMhdOverdriveInstalled)
@@ -605,9 +773,13 @@ namespace AlfaSubMod.Modules
                 TriggerSupercavitationBoost();
             }
 
-            // [B2-05] [Z] toggles Depth & Cruise Hold while piloting
+            // [B2-05] [Z] toggles Depth & Cruise Hold while piloting (exits Flight Mode if engaged)
             if (!altHeld && Input.GetKeyDown(KeyCode.Z))
             {
+                if (IsFlightModeActive)
+                {
+                    SetFlightMode(false, notify: false);
+                }
                 CruiseHoldActive = !CruiseHoldActive;
                 if (CruiseHoldActive)
                 {
@@ -618,42 +790,52 @@ namespace AlfaSubMod.Modules
                     }
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         $"Depth & Cruise Hold ENGAGED (Depth {Mathf.Max(0f, -HoldTargetDepthY):F0}m, Trim {PitchTrimDeg:+0;-0;0}°)",
-                        $"定深巡航保持 已开启（水深 {Mathf.Max(0f, -HoldTargetDepthY):F0}m，俯仰配平 {PitchTrimDeg:+0;-0;0}°）"));
+                        $"定深巡航保持 已开启（水深 {Mathf.Max(0f, -HoldTargetDepthY):F0}m，俯仰配平 {PitchTrimDeg:+0;-0;0}°）", $"Удержание глубины и хода включено. Глубина: {Mathf.Max(0f, -HoldTargetDepthY):F0} м, дифферент: {PitchTrimDeg:+0;-0;0}°."));
                 }
                 else
                 {
-                    ErrorMessage.AddMessage(AlfaLoc.Pick("Depth & Cruise Hold DISENGAGED", "定深巡航保持 已解除"));
+                    ErrorMessage.AddMessage(AlfaLoc.Pick("Depth & Cruise Hold DISENGAGED", "定深巡航保持 已解除", "Удержание глубины и хода отключено"));
                 }
             }
 
-            // Read BOTH Subnautica's IME-immune GameInput.GetMoveDirection() AND raw KeyCode fallbacks so driving
-            // works 100% reliably even when Windows Chinese Pinyin IME is active!
-            Vector3 giMove = Vector3.zero;
+            // Read raw non-AutoMove GameInput axes (for gamepad / custom rebinds) + direct KeyCode fallbacks (IME-immune)
+            Vector2 rawPlanarMove = Vector2.zero;
+            float rawHeave = 0f;
             try
             {
-                giMove = GameInput.GetMoveDirection();
+                rawPlanarMove = GameInput.GetVector2(GameInput.Button.Move);
+                if (GameInput.GetButtonHeld(GameInput.Button.MoveForward)) rawPlanarMove.y = 1f;
+                else if (GameInput.GetButtonHeld(GameInput.Button.MoveBackward)) rawPlanarMove.y = -1f;
+
+                if (GameInput.GetButtonHeld(GameInput.Button.MoveRight)) rawPlanarMove.x = 1f;
+                else if (GameInput.GetButtonHeld(GameInput.Button.MoveLeft)) rawPlanarMove.x = -1f;
+
+                if (GameInput.GetButtonHeld(GameInput.Button.MoveUp)) rawHeave += 1f;
+                if (GameInput.GetButtonHeld(GameInput.Button.MoveDown)) rawHeave -= 1f;
             }
             catch { }
 
-            float surge = altHeld ? 0f : Mathf.Clamp(giMove.z, -1f, 1f);
+            float surge = altHeld ? 0f : Mathf.Clamp(rawPlanarMove.y, -1f, 1f);
             float strafe = 0f;
-            float heave = Mathf.Clamp(giMove.y, -1f, 1f);
-            float yaw = Mathf.Clamp(giMove.x, -1f, 1f);
+            float heave = Mathf.Clamp(rawHeave, -1f, 1f);
+            float yaw = 0f;
             float pitch = 0f;
 
             bool wKey = Input.GetKey(KeyCode.W) || Input.GetKey(KeyCode.UpArrow);
             bool sKey = Input.GetKey(KeyCode.S) || Input.GetKey(KeyCode.DownArrow);
+            bool aKey = Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow);
+            bool dKey = Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow);
 
             // [B2-05] [LeftAlt] + W/S adjusts Pitch Trim in [-20°, +20°] (+Bow Up / -Bow Down for Lost River slopes!);
             // [LeftAlt] + X or [LeftAlt] + W+S resets Pitch Trim cleanly to 0°!
-            if (altHeld)
+            if (altHeld && !IsFlightModeActive)
             {
                 if ((wKey && sKey) || Input.GetKeyDown(KeyCode.X) || Input.GetKeyDown(KeyCode.Backspace))
                 {
                     PitchTrimDeg = 0f;
                     _lastPitchTrimNotifyDeg = 0f;
                     _lastPitchTrimNotifyTime = Time.unscaledTime;
-                    ErrorMessage.AddMessage(AlfaLoc.Pick("Pitch Trim Reset: 0° (Level Keel)", "俯仰配平已归零：0°（水平龙骨）"));
+                    ErrorMessage.AddMessage(AlfaLoc.Pick("Pitch Trim Reset: 0° (Level Keel)", "俯仰配平已归零：0°（水平龙骨）", "Дифферент сброшен: 0° (ровный киль)"));
                 }
                 else if (wKey || sKey)
                 {
@@ -664,11 +846,11 @@ namespace AlfaSubMod.Modules
                         _lastPitchTrimNotifyDeg = PitchTrimDeg;
                         _lastPitchTrimNotifyTime = Time.unscaledTime;
                         string attitude = PitchTrimDeg > 0.4f
-                            ? AlfaLoc.Pick("Bow Up", "昂首")
-                            : (PitchTrimDeg < -0.4f ? AlfaLoc.Pick("Bow Down", "俯冲") : AlfaLoc.Pick("Level", "水平"));
+                            ? AlfaLoc.Pick("Bow Up", "昂首", "Нос вверх")
+                            : (PitchTrimDeg < -0.4f ? AlfaLoc.Pick("Bow Down", "俯冲", "Нос вниз") : AlfaLoc.Pick("Level", "水平", "Ровный киль"));
                         ErrorMessage.AddMessage(AlfaLoc.Pick(
                             $"Pitch Trim: {PitchTrimDeg:+0.0;-0.0;0.0}° ({attitude})",
-                            $"俯仰配平：{PitchTrimDeg:+0.0;-0.0;0.0}°（{attitude}）"));
+                            $"俯仰配平：{PitchTrimDeg:+0.0;-0.0;0.0}°（{attitude}）", $"Дифферент: {PitchTrimDeg:+0.0;-0.0;0.0}° ({attitude})"));
                     }
                 }
             }
@@ -678,14 +860,14 @@ namespace AlfaSubMod.Modules
                 else if (sKey) surge = -1f;
             }
 
-            if (CruiseHoldActive)
+            if (CruiseHoldActive && !IsFlightModeActive)
             {
                 if (!altHeld && surge < -0.1f)
                 {
                     CruiseHoldActive = false;
                     ErrorMessage.AddMessage(AlfaLoc.Pick(
                         "Depth & Cruise Hold DISENGAGED (Manual Brake)",
-                        "定深巡航保持 已解除（手动制动）"));
+                        "定深巡航保持 已解除（手动制动）", "Удержание глубины и хода отключено торможением"));
                 }
                 else if (_sub == null || !_sub.HasPower || !_sub.EngineRunning)
                 {
@@ -700,13 +882,75 @@ namespace AlfaSubMod.Modules
             if (Input.GetKey(KeyCode.Space)) heave = 1f;
             else if (Input.GetKey(KeyCode.LeftControl) || (!viewingExtCam && Input.GetKey(KeyCode.C))) heave = -1f;
 
-            if (Input.GetKey(KeyCode.D) || Input.GetKey(KeyCode.RightArrow)) yaw = 1f;
-            else if (Input.GetKey(KeyCode.A) || Input.GetKey(KeyCode.LeftArrow)) yaw = -1f;
-
-            if (_sub.IsPiloting && !viewingExtCam)
+            if (IsFlightModeActive && !viewingExtCam)
             {
+                // [NEXT-42] Seamoth Flight Mode:
+                //   - A / D (plus Q / E) strafe Left / Right (identical to Seamoth!)
+                //   - Mouse LookDelta freely steers Submarine Yaw & Pitch ("指哪往哪潜航")
+                strafe = Mathf.Clamp(rawPlanarMove.x, -1f, 1f);
+                if (dKey) strafe = 1f;
+                else if (aKey) strafe = -1f;
+
                 if (Input.GetKey(KeyCode.Q)) strafe -= 1f;
-                if (Input.GetKey(KeyCode.F)) strafe += 1f;
+                if (Input.GetKey(KeyCode.E)) strafe += 1f;
+                strafe = Mathf.Clamp(strafe, -1f, 1f);
+
+                if (!_flightTargetAnglesSynced)
+                {
+                    _flightTargetYawDeg = transform.eulerAngles.y;
+                    FlightPitchDeg = Mathf.Clamp(-Mathf.DeltaAngle(0f, transform.eulerAngles.x), -MaxFlightPitchDeg, MaxFlightPitchDeg);
+                    _flightTargetAnglesSynced = true;
+                }
+
+                bool pdaOpen = Player.main != null && Player.main.GetPDA() != null && Player.main.GetPDA().isOpen;
+                Vector2 lookDelta = Vector2.zero;
+                if (!pdaOpen)
+                {
+                    try { lookDelta = GameInput.GetLookDelta(); } catch { }
+                    if (lookDelta.sqrMagnitude < 1e-6f)
+                    {
+                        try
+                        {
+                            lookDelta = new Vector2(Input.GetAxisRaw("Mouse X") * 1.6f, Input.GetAxisRaw("Mouse Y") * 1.6f);
+                        }
+                        catch { }
+                    }
+                }
+
+                if (lookDelta.sqrMagnitude > 1e-5f)
+                {
+                    _flightTargetYawDeg = Mathf.Repeat(_flightTargetYawDeg + lookDelta.x * FlightMouseSensitivity, 360f);
+                    FlightPitchDeg = Mathf.Clamp(FlightPitchDeg + lookDelta.y * FlightMouseSensitivity, -MaxFlightPitchDeg, MaxFlightPitchDeg);
+                }
+
+                FlightLookLeadDeg = Vector2.Lerp(
+                    FlightLookLeadDeg,
+                    new Vector2(Mathf.Clamp(lookDelta.x * 1.4f, -7.5f, 7.5f), Mathf.Clamp(lookDelta.y * 1.2f, -6.0f, 6.0f)),
+                    Mathf.Clamp01(dt * 12f));
+
+                float yawErr = Mathf.DeltaAngle(transform.eulerAngles.y, _flightTargetYawDeg);
+                float curPitchDeg = -Mathf.DeltaAngle(0f, transform.eulerAngles.x);
+                float pitchErr = FlightPitchDeg - curPitchDeg;
+
+                yaw = Mathf.Clamp(yawErr / 10.0f, -1f, 1f);
+                pitch = Mathf.Clamp(-pitchErr / 10.0f, -1f, 1f); // Note: +localAng.x pitches nose DOWN (+EulerX), so bow-up (+pitchErr) -> negative PitchInput!
+                if (Mathf.Abs(yawErr) < 0.08f) yaw = 0f;
+                if (Mathf.Abs(pitchErr) < 0.08f) pitch = 0f;
+            }
+            else
+            {
+                FlightLookLeadDeg = Vector2.Lerp(FlightLookLeadDeg, Vector2.zero, Mathf.Clamp01(dt * 10f));
+
+                yaw = Mathf.Clamp(rawPlanarMove.x, -1f, 1f);
+                if (dKey) yaw = 1f;
+                else if (aKey) yaw = -1f;
+
+                // [NEXT-41] [Q] / [E] smooth left / right lateral strafe while piloting!
+                if (_sub.IsPiloting && !viewingExtCam)
+                {
+                    if (Input.GetKey(KeyCode.Q)) strafe -= 1f;
+                    if (Input.GetKey(KeyCode.E)) strafe += 1f;
+                }
             }
 
             // [B2-07] Sustain forward burst during active MHD Supercavitation Overdrive unless braking or dodging purely laterally
@@ -723,7 +967,8 @@ namespace AlfaSubMod.Modules
             }
 
             // Auto-engage engine if the seated Captain commands thrust while main power is available
-            bool anyCommand = Mathf.Abs(surge) > 0.05f || Mathf.Abs(heave) > 0.05f || Mathf.Abs(yaw) > 0.05f || Mathf.Abs(strafe) > 0.05f;
+            bool anyCommand = Mathf.Abs(surge) > 0.05f || Mathf.Abs(heave) > 0.05f || Mathf.Abs(yaw) > 0.05f || Mathf.Abs(strafe) > 0.05f ||
+                              (IsFlightModeActive && Mathf.Abs(pitch) > 0.05f);
             if (anyCommand && _sub != null && _sub.HasPower)
             {
                 if (!_sub.EngineRunning)
@@ -841,6 +1086,9 @@ namespace AlfaSubMod.Modules
             float trimErrDeg = GetPitchTrimEulerErrorDeg();
             bool pitchCommanded = Mathf.Abs(PitchInput) >= 0.01f;
             bool pitchTrimSlewing = pitchCommanded || Mathf.Abs(trimErrDeg) > 0.08f;
+            // [NEXT-42 P0-1 FIX]: NEVER use world-axis FreezeRotationZ during Flight Mode or non-zero Pitch, because at
+            // Yaw = 90° (East) / 270° (West) world Z coincides with hull pitch axis (transform.right) and locks pitch dead!
+            bool free3DRotation = IsFlightModeActive || pitchTrimSlewing || Mathf.Abs(PitchTrimDeg) > 0.05f;
 
             bool depthHoldCorrectionNeeded = CruiseHoldActive &&
                                              Mathf.Abs(MoveInput.y) < 0.05f &&
@@ -856,24 +1104,24 @@ namespace AlfaSubMod.Modules
                 IsCrashBackBraking = false;
                 if (_rb.velocity.sqrMagnitude > CoastStopSpeedThreshold * CoastStopSpeedThreshold)
                 {
-                    _rb.constraints = pitchTrimSlewing
-                        ? RigidbodyConstraints.FreezeRotationZ
-                        : (RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
+                    SetConstraints(free3DRotation
+                        ? RigidbodyConstraints.None
+                        : (RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ));
                     ApplyHydrodynamicCoastDamping(dtFixed);
                 }
                 else
                 {
-                    _rb.constraints = pitchTrimSlewing
-                        ? (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationZ)
-                        : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
+                    SetConstraints(free3DRotation
+                        ? RigidbodyConstraints.FreezePosition
+                        : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ));
                     _rb.velocity = Vector3.zero;
                 }
             }
             else
             {
-                _rb.constraints = pitchTrimSlewing
-                    ? RigidbodyConstraints.FreezeRotationZ
-                    : (RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
+                SetConstraints(free3DRotation
+                    ? RigidbodyConstraints.None
+                    : (RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ));
 
                 float boostMult = IsSupercavitationBoostActive ? SupercavitationBoostMultiplier : 1.0f;
                 float gearMaxFwd = GetGearMaxForwardSpeed() * boostMult;
@@ -901,7 +1149,7 @@ namespace AlfaSubMod.Modules
                         catch { }
                         ErrorMessage.AddMessage(AlfaLoc.Pick(
                             "CRASH-BACK BRAKING — 18.5 m/s² WATER CURTAIN",
-                            "紧急全速倒车反推水幕制动 — 18.5 m/s²"));
+                            "紧急全速倒车反推水幕制动 — 18.5 m/s²", "АВАРИЙНОЕ ТОРМОЖЕНИЕ РЕВЕРСОМ — 18,5 м/с²"));
                     }
                 }
                 else if (MoveInput.z >= -0.05f || localVel.z <= 0.20f)
@@ -943,7 +1191,8 @@ namespace AlfaSubMod.Modules
                     localVel.x = Mathf.MoveTowards(localVel.x, 0f, 10.0f * boostMult * dtFixed);
                 }
 
-                // Smooth terminal speed clamping on forward gear & 7.5 m/s reverse ceiling
+                // Smooth terminal speed clamping on forward gear, reverse ceiling, and lateral Q/E & A/D strafe
+                float gearMaxStrafe = Mathf.Min(MaxStrafeSpeed, Mathf.Max(4.5f, gearMaxFwd * 0.78f)) * boostMult;
                 if (localVel.z > gearMaxFwd)
                 {
                     localVel.z = Mathf.MoveTowards(localVel.z, gearMaxFwd, 9.0f * dtFixed);
@@ -951,6 +1200,10 @@ namespace AlfaSubMod.Modules
                 else if (localVel.z < -gearMaxRev)
                 {
                     localVel.z = Mathf.MoveTowards(localVel.z, -gearMaxRev, 11.0f * dtFixed);
+                }
+                if (Mathf.Abs(localVel.x) > gearMaxStrafe)
+                {
+                    localVel.x = Mathf.MoveTowards(localVel.x, Mathf.Sign(localVel.x) * gearMaxStrafe, 10.0f * dtFixed);
                 }
                 _rb.velocity = transform.TransformDirection(localVel);
 
@@ -970,7 +1223,14 @@ namespace AlfaSubMod.Modules
                 }
 
                 float heaveAccel = MoveInput.y * MaxVerticalAccel * Mathf.Clamp(speedScale, 0.55f, 1.15f);
-                float swayAccel = MoveInput.x * MaxStrafeAccel * Mathf.Clamp(speedScale, 0.55f, 1.15f) * boostMult;
+                float swayAccel = 0f;
+                if (Mathf.Abs(MoveInput.x) > 0.01f)
+                {
+                    float targetVelX = MoveInput.x * gearMaxStrafe;
+                    float maxSwayAcc = MaxStrafeAccel * boostMult;
+                    float swayBoost = Mathf.Clamp((targetVelX - localVel.x) * 1.55f * boostMult, -maxSwayAcc, maxSwayAcc);
+                    swayAccel = targetVelX * dragCompFactor + swayBoost * 0.55f;
+                }
 
                 if (CruiseHoldActive)
                 {
@@ -982,14 +1242,14 @@ namespace AlfaSubMod.Modules
                     {
                         float depthErr = HoldTargetDepthY - transform.position.y;
                         float worldHoldAccelY = Mathf.Clamp(depthErr * 3.5f - _rb.velocity.y * 2.6f, -5.5f, 5.5f);
-                        _rb.AddForce(new Vector3(0f, worldHoldAccelY, 0f), ForceMode.Acceleration);
+                        _rb.velocity += Vector3.up * (worldHoldAccelY * dtFixed);
                     }
                 }
 
                 Vector3 localAccel = new Vector3(swayAccel, heaveAccel, surgeAccel);
                 if (localAccel.sqrMagnitude > 0.0001f)
                 {
-                    _rb.AddRelativeForce(localAccel, ForceMode.Acceleration);
+                    _rb.velocity += transform.TransformDirection(localAccel) * dtFixed;
                 }
 
                 // Final safety clamp on reverse terminal velocity (<= 7.5 m/s)
@@ -1001,28 +1261,50 @@ namespace AlfaSubMod.Modules
                 }
             }
 
-            // Inertia-independent ZERO-RADIUS yaw (16 deg/s) & Pitch Trim angular servo
+            // Inertia-independent ZERO-RADIUS yaw & Pitch Trim / Seamoth Flight Mode 3D angular servo
             Vector3 localAngVel = transform.InverseTransformDirection(_rb.angularVelocity);
             float yawFactor = Mathf.Clamp(speedScale, 0.85f, 1.0f);
+            float activeMaxYawDeg = IsFlightModeActive ? FlightMaxYawDegPerSec : MaxZeroRadiusYawDegPerSec;
+            float activeMaxPitchDeg = IsFlightModeActive ? FlightMaxPitchDegPerSec : MaxZeroRadiusPitchDegPerSec;
+            float servoGain = IsFlightModeActive ? (YawResponseGain * 1.35f) : YawResponseGain;
 
             float yawAngularAccel = 0f;
             if (Mathf.Abs(YawInput) > 0.01f)
             {
-                float targetYawRad = YawInput * MaxZeroRadiusYawDegPerSec * Mathf.Deg2Rad * yawFactor;
-                yawAngularAccel = (targetYawRad - localAngVel.y) * YawResponseGain;
+                float targetYawRad = YawInput * activeMaxYawDeg * Mathf.Deg2Rad;
+                float angularDrag = _rb.angularDrag;
+                yawAngularAccel = (targetYawRad - localAngVel.y) * servoGain
+                    + targetYawRad * angularDrag / Mathf.Max(0.01f, 1f - angularDrag * dtFixed);
             }
 
             float pitchAngularAccel = 0f;
-            if (pitchCommanded)
+            if (IsFlightModeActive)
             {
-                float targetPitchRad = PitchInput * MaxZeroRadiusPitchDegPerSec * Mathf.Deg2Rad * yawFactor;
-                pitchAngularAccel = (targetPitchRad - localAngVel.x) * YawResponseGain;
+                if (Mathf.Abs(trimErrDeg) > 0.06f)
+                {
+                    float targetPitchRad = Mathf.Clamp(trimErrDeg * 4.2f, -activeMaxPitchDeg, activeMaxPitchDeg) * Mathf.Deg2Rad * yawFactor;
+                    pitchAngularAccel = (targetPitchRad - localAngVel.x) * servoGain;
+                }
+                else
+                {
+                    Vector3 eul = transform.eulerAngles;
+                    float targetX = -FlightPitchDeg;
+                    if (Mathf.Abs(Mathf.DeltaAngle(eul.x, targetX)) > 0.005f || Mathf.Abs(Mathf.DeltaAngle(eul.z, 0f)) > 0.005f)
+                    {
+                        _rb.MoveRotation(Quaternion.Euler(targetX, eul.y, 0f));
+                    }
+                }
+            }
+            else if (pitchCommanded)
+            {
+                float targetPitchRad = PitchInput * activeMaxPitchDeg * Mathf.Deg2Rad * yawFactor;
+                pitchAngularAccel = (targetPitchRad - localAngVel.x) * servoGain;
                 PitchTrimDeg = Mathf.Clamp(-Mathf.DeltaAngle(0f, transform.eulerAngles.x), -MaxPitchTrimDeg, MaxPitchTrimDeg);
             }
             else if (Mathf.Abs(trimErrDeg) > 0.08f)
             {
-                float targetPitchRad = Mathf.Clamp(trimErrDeg * 3.0f, -MaxZeroRadiusPitchDegPerSec, MaxZeroRadiusPitchDegPerSec) * Mathf.Deg2Rad;
-                pitchAngularAccel = (targetPitchRad - localAngVel.x) * YawResponseGain;
+                float targetPitchRad = Mathf.Clamp(trimErrDeg * 3.0f, -activeMaxPitchDeg, activeMaxPitchDeg) * Mathf.Deg2Rad;
+                pitchAngularAccel = (targetPitchRad - localAngVel.x) * servoGain;
             }
             else
             {
@@ -1035,12 +1317,17 @@ namespace AlfaSubMod.Modules
                 }
             }
 
-            if (Mathf.Abs(yawAngularAccel) > 0.0001f || Mathf.Abs(pitchAngularAccel) > 0.0001f)
+            float rollErrDeg = Mathf.DeltaAngle(transform.eulerAngles.z, 0f);
+            float rollAngularAccel = free3DRotation
+                ? (rollErrDeg * 4.5f * Mathf.Deg2Rad - localAngVel.z) * servoGain
+                : 0f;
+
+            if (Mathf.Abs(yawAngularAccel) > 0.0001f || Mathf.Abs(pitchAngularAccel) > 0.0001f || Mathf.Abs(rollAngularAccel) > 0.0001f)
             {
-                _rb.AddRelativeTorque(new Vector3(pitchAngularAccel, yawAngularAccel, 0f), ForceMode.Acceleration);
+                _rb.angularVelocity += transform.TransformDirection(new Vector3(pitchAngularAccel, yawAngularAccel, rollAngularAccel)) * dtFixed;
             }
 
-            float maxAngRad = MaxZeroRadiusYawDegPerSec * Mathf.Deg2Rad * 1.15f;
+            float maxAngRad = activeMaxYawDeg * Mathf.Deg2Rad * 1.15f;
             if (_rb.angularVelocity.sqrMagnitude > maxAngRad * maxAngRad)
             {
                 _rb.angularVelocity = _rb.angularVelocity.normalized * maxAngRad;
@@ -1057,7 +1344,8 @@ namespace AlfaSubMod.Modules
         private void ApplyStabilizationAndHoverDamping()
         {
             float trimErrDeg = GetPitchTrimEulerErrorDeg();
-            bool pitchActive = Mathf.Abs(PitchInput) >= 0.01f || Mathf.Abs(trimErrDeg) > 0.08f;
+            bool pitchActive = IsFlightModeActive || Mathf.Abs(PitchInput) >= 0.01f || Mathf.Abs(trimErrDeg) > 0.08f;
+            bool free3DRotation = pitchActive || Mathf.Abs(PitchTrimDeg) > 0.05f;
             bool depthHoldActive = CruiseHoldActive &&
                                    Mathf.Abs(MoveInput.y) < 0.05f &&
                                    Mathf.Abs(PitchTrimDeg) <= 0.5f &&
@@ -1068,9 +1356,9 @@ namespace AlfaSubMod.Modules
             if (stoppedLinear)
             {
                 _rb.velocity = Vector3.zero;
-                _rb.constraints = pitchActive
-                    ? (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationZ)
-                    : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
+                SetConstraints(free3DRotation
+                    ? RigidbodyConstraints.FreezePosition
+                    : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ));
             }
 
             if (Mathf.Abs(YawInput) < 0.01f && !pitchActive)
@@ -1081,7 +1369,7 @@ namespace AlfaSubMod.Modules
                     _rb.angularVelocity = Vector3.zero;
                     if (stoppedLinear)
                     {
-                        _rb.constraints = RigidbodyConstraints.FreezeAll;
+                        SetConstraints(RigidbodyConstraints.FreezeAll);
                     }
                 }
             }
@@ -1102,12 +1390,16 @@ namespace AlfaSubMod.Modules
                 if (pod == null) continue;
 
                 // Shortest-path continuous 360° angular slew around the radial pylon axis
+                float previousAngle = JetCurrentPodAzimuthDeg[i];
                 JetCurrentPodAzimuthDeg[i] = Mathf.MoveTowardsAngle(JetCurrentPodAzimuthDeg[i], JetTargetPodAzimuthDeg[i], maxStep);
                 Quaternion azimuthRot = Quaternion.AngleAxis(JetCurrentPodAzimuthDeg[i], _podLocalPylonAxis[i]);
-                pod.localRotation = azimuthRot * _podBaseLocalRot[i];
+                Quaternion targetRotation = azimuthRot * _podBaseLocalRot[i];
+                // The pump shares a transform with its hull collider. Do not dirty it between steering changes.
+                if (previousAngle != JetCurrentPodAzimuthDeg[i] || pod.localRotation != targetRotation)
+                    pod.localRotation = targetRotation;
 
                 // Guarantee rear nozzle ring NEVER rotates independently of the pod cowling!
-                if (NozzleTransforms[i] != null && NozzleTransforms[i] != pod)
+                if (NozzleTransforms[i] != null && NozzleTransforms[i] != pod && NozzleTransforms[i].localRotation != _nozzleFixedLocalRot[i])
                 {
                     NozzleTransforms[i].localRotation = _nozzleFixedLocalRot[i];
                 }
@@ -1187,9 +1479,10 @@ namespace AlfaSubMod.Modules
             PitchInput = _overridePitchInput;
             if (MoveInput.sqrMagnitude < 0.01f && _rb != null)
             {
-                _rb.constraints = Mathf.Abs(PitchInput) >= 0.01f
-                    ? (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationZ)
-                    : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ);
+                bool free3D = IsFlightModeActive || Mathf.Abs(PitchInput) >= 0.01f || Mathf.Abs(PitchTrimDeg) > 0.05f;
+                SetConstraints(free3D
+                    ? RigidbodyConstraints.FreezePosition
+                    : (RigidbodyConstraints.FreezePosition | RigidbodyConstraints.FreezeRotationX | RigidbodyConstraints.FreezeRotationZ));
                 _rb.velocity = Vector3.zero;
                 _rb.angularVelocity = Vector3.zero;
             }
@@ -1219,8 +1512,11 @@ namespace AlfaSubMod.Modules
                 if (pod == null) continue;
                 JetCurrentPodAzimuthDeg[i] = JetTargetPodAzimuthDeg[i];
                 Quaternion azimuthRot = Quaternion.AngleAxis(JetCurrentPodAzimuthDeg[i], _podLocalPylonAxis[i]);
-                pod.localRotation = azimuthRot * _podBaseLocalRot[i];
-                if (NozzleTransforms[i] != null && NozzleTransforms[i] != pod)
+                Quaternion targetRotation = azimuthRot * _podBaseLocalRot[i];
+                // The pump shares a transform with its hull collider. Do not dirty it between steering changes.
+                if (pod.localRotation != targetRotation)
+                    pod.localRotation = targetRotation;
+                if (NozzleTransforms[i] != null && NozzleTransforms[i] != pod && NozzleTransforms[i].localRotation != _nozzleFixedLocalRot[i])
                 {
                     NozzleTransforms[i].localRotation = _nozzleFixedLocalRot[i];
                 }
@@ -1259,12 +1555,25 @@ namespace AlfaSubMod.Modules
             _overrideTimer = 0f;
             ManualOverrideActive = false;
             CruiseHoldActive = false;
+            if (IsFlightModeActive)
+            {
+                IsFlightModeActive = false;
+                _flightTargetAnglesSynced = false;
+                FlightPitchDeg = 0f;
+                PitchTrimDeg = 0f;
+            }
+            FlightLookLeadDeg = Vector2.zero;
             _supercavBoostTimer = 0f;
             _crashBackLatched = false;
             IsCrashBackBraking = false;
             MoveInput = Vector3.zero;
             YawInput = 0f;
             PitchInput = 0f;
+            try
+            {
+                if (GameInput.AutoMove) GameInput.AutoMove = false;
+            }
+            catch { }
         }
 
         public void SetPitchTrimDegrees(float trimDegrees)
@@ -1490,7 +1799,7 @@ namespace AlfaSubMod.Modules
                 _rb.angularVelocity = Vector3.zero;
                 _rb.isKinematic = true;
             }
-            _rb.useGravity = false;
+            if (_rb.useGravity) _rb.useGravity = false;
 
             // Hold airborne while Mobile Vehicle Bay laser beam is actively constructing
             if (Time.realtimeSinceStartup < _constructHoldUntilRealtime)
@@ -1568,8 +1877,8 @@ namespace AlfaSubMod.Modules
                 _rb.isKinematic = false;
                 _rb.velocity = Vector3.zero;
                 _rb.angularVelocity = Vector3.zero;
-                _rb.useGravity = false;
-                _rb.constraints = RigidbodyConstraints.FreezeAll;
+                if (_rb.useGravity) _rb.useGravity = false;
+                SetConstraints(RigidbodyConstraints.FreezeAll);
 
                 Plugin.Log?.LogInfo($"[AlfaPumpJet] USER-FIX-98 Aerial splashdown complete: ALFA-705 settled in ocean at {settledPos:F2}.");
             }

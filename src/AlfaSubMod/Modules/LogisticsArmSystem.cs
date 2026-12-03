@@ -52,9 +52,10 @@ namespace AlfaSubMod.Modules
         public const float ArmWristToTip = 0.34f;
 
         // Stowed Aisle Transit Pose (max radial extent 0.684m -> +98cm clear of walls during 360-deg turret yaw!)
-        private const float StowedShoulderDeg = 116f;
-        private const float StowedElbowDeg = -138f;
-        private const float StowedWristDeg = 85f;
+        // Park along the ceiling rail. The previous folded elbow hung more than a metre into the aisle.
+        private const float StowedShoulderDeg = -4f;
+        private const float StowedElbowDeg = 4f;
+        private const float StowedWristDeg = 0f;
 
         // Parallel servo gripper jaw half-gaps (meters)
         private const float JawClosedHalfGap = 0.115f;
@@ -179,6 +180,7 @@ namespace AlfaSubMod.Modules
 
         // Glowing Alterra Cargo Pod visual carried between lockers / chute / terminal
         private Transform _cargoPodVisual;
+        private readonly List<Material> _ownedCargoMaterials = new List<Material>(4);
         private bool _cargoAttachedToArm;
         private bool _cargoActiveInScene;
         private Vector3 _cargoShelfSubPos;
@@ -213,6 +215,7 @@ namespace AlfaSubMod.Modules
         private bool _uiOpenedFromExterior;
         private bool _uiOpenedFromTopHatch;
         private bool _uiOpenedNearChute;
+        private bool _uiOpenedAtUpperChute;
         private bool _pausedMainCamCtrl;
         private string _searchFilter = string.Empty;
         private string _statusBanner = "Alfa 30-Bay Modular Logistics Network Online";
@@ -255,6 +258,26 @@ namespace AlfaSubMod.Modules
         private bool _suppressSearchCallback;
         private bool _initialized;
 
+        // NEXT-34: Per-locker vanilla 3D first-item showcase state (zero steady-state GC, 0.00 Mat/s)
+        private static Transform s_showcasePrototypePoolRoot;
+        private static readonly Dictionary<TechType, GameObject> s_showcaseVisualPrototypes = new Dictionary<TechType, GameObject>();
+        private static readonly HashSet<TechType> s_showcaseLoadingTechs = new HashSet<TechType>();
+        private static readonly HashSet<TechType> s_showcaseFailedTechs = new HashSet<TechType>();
+        private static readonly List<Renderer> s_skyMergeBuffer = new List<Renderer>(512);
+        private static readonly HashSet<Renderer> s_skySeenSet = new HashSet<Renderer>();
+
+        private Transform _lockerShowcaseRoot;
+        private readonly Transform[] _lockerShowcaseAnchors = new Transform[BuiltInLockerCount];
+        private readonly GameObject[] _lockerShowcaseModels = new GameObject[BuiltInLockerCount];
+        private readonly TechType[] _lockerDisplayedTech = new TechType[BuiltInLockerCount];
+        private readonly bool[] _lockerShowcaseDirty = new bool[BuiltInLockerCount];
+        private readonly ItemsContainer[] _lockerBoundContainers = new ItemsContainer[BuiltInLockerCount];
+        private readonly int[] _lockerLastKnownCounts = new int[BuiltInLockerCount];
+        private readonly TechType[] _lockerLastFirstTechs = new TechType[BuiltInLockerCount];
+        private float _lockerSaveSyncTimer;
+        private bool _skyApplierPruneDirty;
+        private float _skyApplierPruneTimer;
+
         // Telemetry & QA Test Hooks
         public int DrawerCount => 0;
         public bool HasHardcodedCategoryNames => false;
@@ -294,6 +317,7 @@ namespace AlfaSubMod.Modules
             DiscoverPivotsAndChute();
             Discover90LockerDoors();
             Create30SuperDeepLockers();
+            Initialize30LockerWindowShowcases();
             CreateChuteAndTerminalInteractables();
             CreateChuteCapsuleVisual();
             CreateHeldCargoPodVisual();
@@ -321,6 +345,23 @@ namespace AlfaSubMod.Modules
         {
             return (rig != null ? rig.FindNode(name) : null)
                 ?? NuclearPowerGridSystem.FindDeepChild(transform, name);
+        }
+
+        private static void AddMovingArmSolids(Transform turret)
+        {
+            if (turret == null) return;
+            foreach (MeshFilter part in turret.GetComponentsInChildren<MeshFilter>(true))
+            {
+                if (part.sharedMesh == null || part.GetComponent<Renderer>() == null ||
+                    part.GetComponent<Collider>() != null || part.transform.Find("Solid_LogisticsArm") != null) continue;
+                Bounds bounds = part.sharedMesh.bounds;
+                if (bounds.size.sqrMagnitude < 0.0001f) continue;
+                var solid = new GameObject("Solid_LogisticsArm");
+                solid.transform.SetParent(part.transform, false);
+                BoxCollider shape = solid.AddComponent<BoxCollider>();
+                shape.center = bounds.center;
+                shape.size = bounds.size;
+            }
         }
 
         private void DiscoverPivotsAndChute()
@@ -380,6 +421,8 @@ namespace AlfaSubMod.Modules
                 if (allJoints[i] != null) joints++;
             }
             BoundArticulatedJointCount = joints;
+            AddMovingArmSolids(fwdArmTurret);
+            AddMovingArmSolids(aftArmTurret);
 
             if (chuteTopHatch == null)
                 chuteTopHatch = FindSubNode(rig, "Pivot_Chute_Top_Hatch") ?? FindSubNode(rig, "Logistics_Chute_Top_Hatch");
@@ -417,12 +460,15 @@ namespace AlfaSubMod.Modules
             if (chuteBottomHatch != null) _chuteBottomBaseRot = chuteBottomHatch.localRotation;
             if (chuteInnerDoor != null) _chuteInnerDoorBaseScale = chuteInnerDoor.localScale;
 
-            int clamshells = 0;
-            if (chuteDoorLowerLeft != null) { _chuteDoorLowerLBaseRot = chuteDoorLowerLeft.localRotation; clamshells++; }
-            if (chuteDoorLowerRight != null) { _chuteDoorLowerRBaseRot = chuteDoorLowerRight.localRotation; clamshells++; }
-            if (chuteDoorUpperLeft != null) { _chuteDoorUpperLBaseRot = chuteDoorUpperLeft.localRotation; clamshells++; }
-            if (chuteDoorUpperRight != null) { _chuteDoorUpperRBaseRot = chuteDoorUpperRight.localRotation; clamshells++; }
-            ChuteClamshellDoorCount = clamshells;
+            if (chuteDoorLowerLeft != null) _chuteDoorLowerLBaseRot = chuteDoorLowerLeft.localRotation;
+            if (chuteDoorLowerRight != null) _chuteDoorLowerRBaseRot = chuteDoorLowerRight.localRotation;
+            if (chuteDoorUpperLeft != null) _chuteDoorUpperLBaseRot = chuteDoorUpperLeft.localRotation;
+            if (chuteDoorUpperRight != null) _chuteDoorUpperRBaseRot = chuteDoorUpperRight.localRotation;
+
+            // Each curved leaf must include a section of visible tube glass.
+            ChuteClamshellDoorCount = 0;
+            foreach (Transform leaf in new[] {chuteDoorLowerLeft, chuteDoorLowerRight, chuteDoorUpperLeft, chuteDoorUpperRight})
+                if (leaf != null && leaf.GetComponentInChildren<MeshRenderer>(true) != null) ChuteClamshellDoorCount++;
         }
 
         /// <summary>
@@ -542,6 +588,704 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        // =====================================================================
+        // NEXT-34: VANILLA 3D FIRST-ITEM SHOWCASE BEHIND EACH LOCKER GLASS WINDOW
+        // =====================================================================
+
+        private void Initialize30LockerWindowShowcases()
+        {
+            Transform existingRoot = transform.Find("Alfa_LockerWindowShowcases");
+            GameObject rootGo = existingRoot != null ? existingRoot.gameObject : new GameObject("Alfa_LockerWindowShowcases");
+            if (existingRoot == null)
+            {
+                rootGo.transform.SetParent(transform, false);
+            }
+            _lockerShowcaseRoot = rootGo.transform;
+
+            for (int i = 0; i < BuiltInLockerCount; i++)
+            {
+                float shipX = i < _lockerShipX.Count ? _lockerShipX[i] : GetLockerColumnShipX(i);
+                float side = i < _lockerSide.Count ? _lockerSide[i] : GetLockerColumnSide(i);
+                string anchorName = $"LockerWindowShowcase_{i + 1:00}";
+
+                Transform existingAnchor = _lockerShowcaseRoot.Find(anchorName);
+                GameObject anchorGo = existingAnchor != null ? existingAnchor.gameObject : new GameObject(anchorName);
+                if (existingAnchor == null)
+                {
+                    anchorGo.transform.SetParent(_lockerShowcaseRoot, false);
+                }
+
+                // Centered behind the middle eye-level clear glass window (`Cinema_C05_Door_{col:00}_1`):
+                // Window clear opening: Y in [-1.484, -1.156] (center -1.320m, H=0.328m), Z width=0.710m, inner door rim |X|=1.728m, back wall |X|=2.725m.
+                // Anchor at |X|=2.040m faces +Z outward through the glass into the central aisle (+90 deg on Port -X, -90 deg on Starboard +X).
+                anchorGo.transform.localPosition = new Vector3(side * 2.040f, -1.320f, 30f - shipX);
+                anchorGo.transform.localRotation = Quaternion.Euler(0f, side < 0f ? 90f : -90f, 0f);
+                anchorGo.transform.localScale = Vector3.one;
+
+                _lockerShowcaseAnchors[i] = anchorGo.transform;
+                _lockerDisplayedTech[i] = TechType.None;
+                _lockerLastKnownCounts[i] = -1;
+                _lockerLastFirstTechs[i] = TechType.None;
+                _lockerShowcaseDirty[i] = true;
+                BindLockerContainerCallbacksIfNeeded(i);
+            }
+        }
+
+        private void BindLockerContainerCallbacksIfNeeded(int idx)
+        {
+            if (idx < 0 || idx >= BuiltInLockers.Count) return;
+            StorageContainer sc = BuiltInLockers[idx];
+            ItemsContainer container = sc != null ? sc.container : null;
+            if (container == null || ReferenceEquals(_lockerBoundContainers[idx], container)) return;
+
+            _lockerBoundContainers[idx] = container;
+            int capturedIdx = idx;
+            container.onAddItem += _ => MarkLockerShowcaseDirty(capturedIdx);
+            container.onRemoveItem += _ => MarkLockerShowcaseDirty(capturedIdx);
+            container.onChangeItemPosition += _ => MarkLockerShowcaseDirty(capturedIdx);
+            _lockerShowcaseDirty[idx] = true;
+        }
+
+        private void MarkLockerShowcaseDirty(int idx)
+        {
+            _stockRefreshTime = 0f;
+            if (idx >= 0 && idx < BuiltInLockerCount)
+            {
+                _lockerShowcaseDirty[idx] = true;
+            }
+        }
+
+        /// <summary>
+        /// Zero-allocation lookup of the first item's TechType in a locker's ItemsContainer
+        /// (top-leftmost occupied cell in `itemsMap`, with safe fallback for unsorted state).
+        /// </summary>
+        private static TechType ResolveLockerFirstItemTechType(ItemsContainer container)
+        {
+            if (container == null || container.count <= 0) return TechType.None;
+
+            try
+            {
+                if (container.unsorted)
+                {
+                    container.Sort();
+                }
+
+                InventoryItem[,] map = container.itemsMap;
+                if (map != null)
+                {
+                    int w = map.GetLength(0);
+                    int h = map.GetLength(1);
+                    for (int y = 0; y < h; y++)
+                    {
+                        for (int x = 0; x < w; x++)
+                        {
+                            InventoryItem cell = map[x, y];
+                            if (cell != null && cell.item != null)
+                            {
+                                TechType tt = cell.item.GetTechType();
+                                if (tt != TechType.None) return tt;
+                            }
+                        }
+                    }
+                }
+
+                List<TechType> types = container.GetItemTypes();
+                if (types != null)
+                {
+                    for (int i = 0; i < types.Count; i++)
+                    {
+                        TechType tt = types[i];
+                        if (tt != TechType.None && container.GetCount(tt) > 0)
+                        {
+                            return tt;
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            return TechType.None;
+        }
+
+        private void UpdateLockerWindowShowcases(float dt)
+        {
+            if (_lockerShowcaseRoot == null) return;
+
+            // Lightweight 0.45s save-restore & container-swap poll (zero steady-state GC allocations)
+            _lockerSaveSyncTimer += dt;
+            if (_lockerSaveSyncTimer >= 0.45f)
+            {
+                _lockerSaveSyncTimer = 0f;
+                int count = Mathf.Min(BuiltInLockerCount, BuiltInLockers.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    StorageContainer sc = BuiltInLockers[i];
+                    ItemsContainer c = sc != null ? sc.container : null;
+                    if (!ReferenceEquals(c, _lockerBoundContainers[i]))
+                    {
+                        BindLockerContainerCallbacksIfNeeded(i);
+                    }
+                    int curCount = c != null ? c.count : 0;
+                    if (curCount != _lockerLastKnownCounts[i])
+                    {
+                        _lockerLastKnownCounts[i] = curCount;
+                        _lockerShowcaseDirty[i] = true;
+                    }
+                    else if (curCount > 0)
+                    {
+                        TechType curFirst = ResolveLockerFirstItemTechType(c);
+                        if (curFirst != _lockerLastFirstTechs[i] ||
+                            (curFirst != _lockerDisplayedTech[i] && !s_showcaseLoadingTechs.Contains(curFirst) && !s_showcaseFailedTechs.Contains(curFirst)))
+                        {
+                            _lockerShowcaseDirty[i] = true;
+                        }
+                    }
+                }
+            }
+
+            // Process dirty lockers & temporarily hide Tier-1 showcase while KUKA gripper reaches into that exact cubby
+            int total = Mathf.Min(BuiltInLockerCount, BuiltInLockers.Count);
+            for (int i = 0; i < total; i++)
+            {
+                Transform anchor = _lockerShowcaseAnchors[i];
+                if (anchor == null) continue;
+
+                bool kukaInsideMidCubby =
+                    (_showcasePoseLocked && _showcaseCol == i && _showcaseTier == 1) ||
+                    (_activeDoorCol == i && _activeDoorTier == 1 && _lockerDoorOpen01[i, 1] > 0.12f);
+
+                if (_lockerShowcaseDirty[i])
+                {
+                    SyncSingleLockerShowcase(i);
+                }
+
+                GameObject model = _lockerShowcaseModels[i];
+                if (model != null)
+                {
+                    bool shouldShow = (_lockerDisplayedTech[i] != TechType.None) && !kukaInsideMidCubby;
+                    if (model.activeSelf != shouldShow)
+                    {
+                        model.SetActive(shouldShow);
+                    }
+                }
+            }
+
+            if (_skyApplierPruneDirty)
+            {
+                _skyApplierPruneTimer += dt;
+                if (_skyApplierPruneTimer >= 0.25f)
+                {
+                    _skyApplierPruneDirty = false;
+                    _skyApplierPruneTimer = 0f;
+                    SyncSubSkyApplierWithShowcases(null);
+                }
+            }
+        }
+
+        private void SyncSingleLockerShowcase(int idx)
+        {
+            if (idx < 0 || idx >= BuiltInLockers.Count) return;
+            StorageContainer sc = BuiltInLockers[idx];
+            ItemsContainer container = sc != null ? sc.container : null;
+            TechType wantTech = ResolveLockerFirstItemTechType(container);
+            _lockerLastFirstTechs[idx] = wantTech;
+            _lockerLastKnownCounts[idx] = container != null ? container.count : 0;
+
+            if (wantTech == TechType.None)
+            {
+                _lockerShowcaseDirty[idx] = false;
+                if (_lockerShowcaseModels[idx] != null)
+                {
+                    Destroy(_lockerShowcaseModels[idx]);
+                    _lockerShowcaseModels[idx] = null;
+                    _skyApplierPruneDirty = true;
+                }
+                _lockerDisplayedTech[idx] = TechType.None;
+                return;
+            }
+
+            if (_lockerDisplayedTech[idx] == wantTech && _lockerShowcaseModels[idx] != null)
+            {
+                _lockerShowcaseDirty[idx] = false;
+                return;
+            }
+
+            if (s_showcaseFailedTechs.Contains(wantTech))
+            {
+                _lockerShowcaseDirty[idx] = false;
+                if (_lockerShowcaseModels[idx] != null)
+                {
+                    Destroy(_lockerShowcaseModels[idx]);
+                    _lockerShowcaseModels[idx] = null;
+                    _skyApplierPruneDirty = true;
+                }
+                _lockerDisplayedTech[idx] = TechType.None;
+                return;
+            }
+
+            if (s_showcaseVisualPrototypes.TryGetValue(wantTech, out GameObject cachedProto) && cachedProto != null)
+            {
+                _lockerShowcaseDirty[idx] = false;
+                InstantiateAndFitShowcaseModel(idx, wantTech, cachedProto);
+                return;
+            }
+
+            // Prototype not cached yet: start single async load per TechType and re-sync when ready
+            _lockerShowcaseDirty[idx] = false;
+            if (s_showcaseLoadingTechs.Add(wantTech))
+            {
+                StartCoroutine(LoadAndCacheShowcasePrototypeRoutine(wantTech));
+            }
+        }
+
+        private IEnumerator LoadAndCacheShowcasePrototypeRoutine(TechType techType)
+        {
+            CoroutineTask<GameObject> task = CraftData.GetPrefabForTechTypeAsync(techType, false);
+            if (task != null)
+            {
+                yield return task;
+            }
+
+            s_showcaseLoadingTechs.Remove(techType);
+            GameObject rawPrefab = task != null ? task.GetResult() : null;
+            GameObject cleanProto = rawPrefab != null ? PrepareCleanShowcasePrototype(techType, rawPrefab) : null;
+            if (cleanProto == null)
+            {
+                s_showcaseFailedTechs.Add(techType);
+                yield break;
+            }
+
+            s_showcaseVisualPrototypes[techType] = cleanProto;
+
+            // Mark any locker whose first item matches `techType` dirty so it instantiates immediately
+            if (this != null && _initialized)
+            {
+                int count = Mathf.Min(BuiltInLockerCount, BuiltInLockers.Count);
+                for (int i = 0; i < count; i++)
+                {
+                    StorageContainer sc = BuiltInLockers[i];
+                    if (sc != null && sc.container != null && sc.container.count > 0)
+                    {
+                        if (ResolveLockerFirstItemTechType(sc.container) == techType)
+                        {
+                            _lockerShowcaseDirty[i] = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        private static Transform EnsureShowcasePrototypePoolRoot()
+        {
+            if (s_showcasePrototypePoolRoot != null) return s_showcasePrototypePoolRoot;
+            var poolGo = new GameObject("Alfa_LockerShowcasePrototypeCache");
+            poolGo.SetActive(false);
+            DontDestroyOnLoad(poolGo);
+            s_showcasePrototypePoolRoot = poolGo.transform;
+            return s_showcasePrototypePoolRoot;
+        }
+
+        private static GameObject PrepareCleanShowcasePrototype(TechType techType, GameObject rawPrefab)
+        {
+            if (rawPrefab == null) return null;
+            Transform poolRoot = EnsureShowcasePrototypePoolRoot();
+            GameObject proto = AlfaVanillaReuseLibrary.CloneInactiveSafe(rawPrefab, poolRoot, $"LockerProto_{techType}");
+            if (proto == null) return null;
+
+            proto.transform.localPosition = Vector3.zero;
+            proto.transform.localRotation = Quaternion.identity;
+            proto.transform.localScale = Vector3.one;
+
+            // 1. Resolve FPModel (keep world `propModel` active, strip first-person `viewModel` arms/duplicates)
+            FPModel[] fpModels = proto.GetComponentsInChildren<FPModel>(true);
+            for (int i = 0; i < fpModels.Length; i++)
+            {
+                FPModel fp = fpModels[i];
+                if (fp == null) continue;
+                if (fp.propModel != null)
+                {
+                    fp.propModel.SetActive(true);
+                    if (fp.viewModel != null && fp.viewModel != fp.propModel && !fp.propModel.transform.IsChildOf(fp.viewModel.transform))
+                    {
+                        DestroyImmediate(fp.viewModel);
+                    }
+                }
+            }
+
+            // 2. Collapse LODGroup to LOD0 only so display models never render stacked LOD meshes or cull at corridor distance
+            LODGroup[] lodGroups = proto.GetComponentsInChildren<LODGroup>(true);
+            for (int i = 0; i < lodGroups.Length; i++)
+            {
+                LODGroup lg = lodGroups[i];
+                if (lg == null) continue;
+                LOD[] lods = lg.GetLODs();
+                if (lods != null && lods.Length > 0)
+                {
+                    var lod0Set = new HashSet<Renderer>();
+                    Renderer[] r0 = lods[0].renderers;
+                    if (r0 != null)
+                    {
+                        for (int k = 0; k < r0.Length; k++)
+                        {
+                            if (r0[k] != null)
+                            {
+                                lod0Set.Add(r0[k]);
+                                r0[k].enabled = true;
+                                if (!r0[k].gameObject.activeSelf) r0[k].gameObject.SetActive(true);
+                            }
+                        }
+                    }
+                    for (int l = 1; l < lods.Length; l++)
+                    {
+                        Renderer[] rl = lods[l].renderers;
+                        if (rl == null) continue;
+                        for (int k = 0; k < rl.Length; k++)
+                        {
+                            if (rl[k] != null && !lod0Set.Contains(rl[k]))
+                            {
+                                rl[k].enabled = false;
+                            }
+                        }
+                    }
+                }
+                DestroyImmediate(lg);
+            }
+
+            // 3. Strip all gameplay scripts, Colliders, Rigidbodies, Particles, Lights, Audio & foreign SkyAppliers
+            AlfaVanillaReuseLibrary.StripForVisualOnly(
+                proto,
+                preserveUiGraphics: false,
+                preserveParticles: false,
+                preserveLights: false,
+                preserveAudio: false);
+
+            SkyApplier[] skies = proto.GetComponentsInChildren<SkyApplier>(true);
+            for (int i = 0; i < skies.Length; i++)
+            {
+                if (skies[i] != null) DestroyImmediate(skies[i]);
+            }
+
+            // 4. Sanitize active mesh renderers (0 shadow casting overhead, hide helper/collision/glow-plane cards)
+            int validMeshCount = 0;
+            Renderer[] rends = proto.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < rends.Length; i++)
+            {
+                Renderer r = rends[i];
+                if (r == null || !r.enabled) continue;
+
+                string lower = r.gameObject.name.ToLowerInvariant();
+                if (lower.Contains("collision") || lower.Contains("collider") || lower.Contains("shadow") ||
+                    lower.Contains("vfx") || lower.Contains("bubble") || lower.Contains("beam"))
+                {
+                    r.enabled = false;
+                    continue;
+                }
+
+                Mesh m = null;
+                if (r is SkinnedMeshRenderer smr)
+                {
+                    smr.updateWhenOffscreen = true;
+                    m = smr.sharedMesh;
+                }
+                else
+                {
+                    MeshFilter mf = r.GetComponent<MeshFilter>();
+                    if (mf != null) m = mf.sharedMesh;
+                }
+
+                if (m == null || m.bounds.size.sqrMagnitude < 1e-8f)
+                {
+                    r.enabled = false;
+                    continue;
+                }
+
+                r.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+                r.receiveShadows = true;
+                r.gameObject.layer = 0;
+                validMeshCount++;
+            }
+
+            if (validMeshCount == 0)
+            {
+                DestroyImmediate(proto);
+                return null;
+            }
+
+            proto.SetActive(false);
+            return proto;
+        }
+
+        private void InstantiateAndFitShowcaseModel(int idx, TechType techType, GameObject proto)
+        {
+            Transform anchor = _lockerShowcaseAnchors[idx];
+            if (anchor == null || proto == null) return;
+
+            if (_lockerShowcaseModels[idx] != null)
+            {
+                Destroy(_lockerShowcaseModels[idx]);
+                _lockerShowcaseModels[idx] = null;
+            }
+
+            GameObject instance = Instantiate(proto, anchor, false);
+            instance.name = $"ShowcaseItem_{techType}";
+            instance.transform.localPosition = Vector3.zero;
+            instance.transform.localRotation = Quaternion.identity;
+            instance.transform.localScale = Vector3.one;
+
+            // 1. Measure raw unrotated visual bounds so flat chips/kits & elongated tools orient their broadest face toward the window (+Z)
+            if (TryMeasureShowcaseBoundsInAnchor(instance, anchor, out Vector3 rawMin, out Vector3 rawMax))
+            {
+                Vector3 rawSize = rawMax - rawMin;
+                Quaternion displayRot;
+                if (rawSize.y < Mathf.Min(rawSize.x, rawSize.z) * 0.48f)
+                {
+                    // Flat wafer / chip / kit / ingot lying on XZ -> tilt upright toward window!
+                    displayRot = Quaternion.Euler(-62f, -18f, 0f);
+                }
+                else if (rawSize.z > rawSize.x * 1.28f)
+                {
+                    // Elongated along Z (tools, torpedoes, salvage, seaglide) -> turn broadside across the 0.71m wide glass!
+                    displayRot = Quaternion.Euler(-8f, 74f, 5f);
+                }
+                else
+                {
+                    // Upright canister / ore / flora -> crisp 3/4 Alterra display angle
+                    displayRot = Quaternion.Euler(-10f, -22f, 0f);
+                }
+                instance.transform.localRotation = displayRot;
+            }
+
+            // 2. Uniformly scale to fill the 0.710m x 0.328m clear window generously while maintaining strict interior safety margins:
+            //    Target showcase envelope: Width 0.55m (<= 0.71m window), Height 0.295m (<= 0.328m window), Depth 0.34m (<= 0.945m cubby)
+            const float targetWidthX = 0.550f;
+            const float targetHeightY = 0.295f;
+            const float targetDepthZ = 0.340f;
+
+            if (TryMeasureShowcaseBoundsInAnchor(instance, anchor, out Vector3 rotMin, out Vector3 rotMax))
+            {
+                Vector3 sz = rotMax - rotMin;
+                float rx = sz.x > 0.002f ? (targetWidthX / sz.x) : 99f;
+                float ry = sz.y > 0.002f ? (targetHeightY / sz.y) : 99f;
+                float rz = sz.z > 0.002f ? (targetDepthZ / sz.z) : 99f;
+                float uniformScale = Mathf.Clamp(Mathf.Min(rx, Mathf.Min(ry, rz)), 0.04f, 3.50f);
+                instance.transform.localScale = Vector3.one * uniformScale;
+
+                // 3. Re-measure scaled bounds in anchor space, center cleanly at (0, 0, 0), and hard-clamp away from glass/walls!
+                if (TryMeasureShowcaseBoundsInAnchor(instance, anchor, out Vector3 scaledMin, out Vector3 scaledMax))
+                {
+                    Vector3 center = 0.5f * (scaledMin + scaledMax);
+                    Vector3 pos = instance.transform.localPosition - center;
+
+                    // Hard anti-clipping guard: inner door frame is at z = +0.312m, back wall at z = -0.685m,
+                    // cubby side walls at x = +-0.439m, cubby floor/ceiling at y = +-0.280m.
+                    float halfX = 0.5f * (scaledMax.x - scaledMin.x);
+                    float halfY = 0.5f * (scaledMax.y - scaledMin.y);
+                    float halfZ = 0.5f * (scaledMax.z - scaledMin.z);
+                    if (halfZ > 0.22f || halfX > 0.36f || halfY > 0.23f)
+                    {
+                        float shrink = Mathf.Min(0.36f / Mathf.Max(halfX, 0.001f),
+                                       Mathf.Min(0.23f / Mathf.Max(halfY, 0.001f), 0.22f / Mathf.Max(halfZ, 0.001f)));
+                        instance.transform.localScale *= shrink;
+                        if (TryMeasureShowcaseBoundsInAnchor(instance, anchor, out Vector3 cMin, out Vector3 cMax))
+                        {
+                            pos = -0.5f * (cMin + cMax);
+                        }
+                    }
+
+                    instance.transform.localPosition = pos;
+                }
+            }
+
+            instance.SetActive(true);
+            _lockerShowcaseModels[idx] = instance;
+            _lockerDisplayedTech[idx] = techType;
+
+            Renderer[] newRenderers = instance.GetComponentsInChildren<Renderer>(true);
+            SyncSubSkyApplierWithShowcases(newRenderers);
+        }
+
+        private static bool IsActiveWithinShowcaseSubtree(Transform leaf, Transform subtreeRoot)
+        {
+            Transform cur = leaf;
+            while (cur != null && cur != subtreeRoot)
+            {
+                if (!cur.gameObject.activeSelf) return false;
+                cur = cur.parent;
+            }
+            return true;
+        }
+
+        private static bool TryMeasureShowcaseBoundsInAnchor(
+            GameObject modelRoot,
+            Transform anchor,
+            out Vector3 outMin,
+            out Vector3 outMax)
+        {
+            outMin = new Vector3(float.PositiveInfinity, float.PositiveInfinity, float.PositiveInfinity);
+            outMax = new Vector3(float.NegativeInfinity, float.NegativeInfinity, float.NegativeInfinity);
+            if (modelRoot == null || anchor == null) return false;
+
+            bool found = false;
+            Matrix4x4 worldToAnchor = anchor.worldToLocalMatrix;
+            Renderer[] renderers = modelRoot.GetComponentsInChildren<Renderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer r = renderers[i];
+                if (r == null || !r.enabled) continue;
+                if (r is ParticleSystemRenderer || r is LineRenderer || r is TrailRenderer) continue;
+                if (!IsActiveWithinShowcaseSubtree(r.transform, modelRoot.transform)) continue;
+
+                Mesh mesh = null;
+                if (r is SkinnedMeshRenderer smr) mesh = smr.sharedMesh;
+                else
+                {
+                    MeshFilter mf = r.GetComponent<MeshFilter>();
+                    if (mf != null) mesh = mf.sharedMesh;
+                }
+                if (mesh == null) continue;
+
+                Matrix4x4 toAnchor = worldToAnchor * r.transform.localToWorldMatrix;
+                Bounds mb = mesh.bounds;
+                Vector3 bMin = mb.min;
+                Vector3 bMax = mb.max;
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMin.x, bMin.y, bMin.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMax.x, bMin.y, bMin.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMin.x, bMax.y, bMin.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMax.x, bMax.y, bMin.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMin.x, bMin.y, bMax.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMax.x, bMin.y, bMax.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMin.x, bMax.y, bMax.z)), ref outMin, ref outMax);
+                EncapsulateShowcasePoint(toAnchor.MultiplyPoint3x4(new Vector3(bMax.x, bMax.y, bMax.z)), ref outMin, ref outMax);
+                found = true;
+            }
+            return found;
+        }
+
+        private static void EncapsulateShowcasePoint(Vector3 p, ref Vector3 min, ref Vector3 max)
+        {
+            if (p.x < min.x) min.x = p.x;
+            if (p.y < min.y) min.y = p.y;
+            if (p.z < min.z) min.z = p.z;
+            if (p.x > max.x) max.x = p.x;
+            if (p.y > max.y) max.y = p.y;
+            if (p.z > max.z) max.z = p.z;
+        }
+
+        private void SyncSubSkyApplierWithShowcases(Renderer[] addedRenderers)
+        {
+            try
+            {
+                AlfaSubRig rig = GetComponent<AlfaSubRig>();
+                SkyApplier mainSky = (rig != null && rig.SkyApplier != null) ? rig.SkyApplier : GetComponent<SkyApplier>();
+                if (mainSky == null) return;
+
+                s_skyMergeBuffer.Clear();
+                s_skySeenSet.Clear();
+
+                if (mainSky.renderers != null)
+                {
+                    for (int i = 0; i < mainSky.renderers.Length; i++)
+                    {
+                        Renderer r = mainSky.renderers[i];
+                        if (r != null && s_skySeenSet.Add(r))
+                        {
+                            s_skyMergeBuffer.Add(r);
+                        }
+                    }
+                }
+
+                if (addedRenderers != null)
+                {
+                    for (int i = 0; i < addedRenderers.Length; i++)
+                    {
+                        Renderer r = addedRenderers[i];
+                        if (r != null && r.enabled && s_skySeenSet.Add(r))
+                        {
+                            s_skyMergeBuffer.Add(r);
+                        }
+                    }
+                }
+
+                mainSky.renderers = s_skyMergeBuffer.ToArray();
+                mainSky.RefreshDirtySky();
+                s_skyMergeBuffer.Clear();
+                s_skySeenSet.Clear();
+                _skyApplierPruneDirty = false;
+                _skyApplierPruneTimer = 0f;
+            }
+            catch { }
+        }
+
+        private readonly List<TextMeshProUGUI> _warehouseDisplays = new List<TextMeshProUGUI>(2);
+        private string _warehouseList = null;
+        private float _stockRefreshTime, _scrollPixels, _listHeight;
+        private float _lastDisplayScrollY = float.NaN;
+
+        private void CreateWarehouseDisplays()
+        {
+            foreach (int side in new[] { -1, 1 })
+            {
+                Vector3 pos = new Vector3(side * 2.54f, -1.36f, -10.034f);
+                string id = "WarehouseInventory_" + (side < 0 ? "Port" : "Starboard");
+                var label = AlfaWorldReadout.Create(transform, id, pos, Quaternion.identity,
+                    new Vector2(0.96f, 1.60f), 47f);
+                var clip = label.transform.parent.gameObject.AddComponent<RectMask2D>();
+                clip.padding = new Vector4(18f, 20f, 18f, 20f);
+                label.alignment = TextAlignmentOptions.TopLeft;
+                label.enableWordWrapping = true;
+                label.overflowMode = TextOverflowModes.Overflow;
+                label.margin = new Vector4(32f, 22f, 32f, 22f);
+                RectTransform rect = label.rectTransform;
+                rect.anchorMin = new Vector2(0f, 1f);
+                rect.anchorMax = Vector2.one;
+                rect.pivot = new Vector2(0.5f, 1f);
+                _warehouseDisplays.Add(label);
+                SpawnLogisticsTrigger("Interact_" + id, pos - Vector3.forward * 0.017f,
+                    new Vector3(0.96f, 1.60f, 0.03f),
+                    () => AlfaLoc.Pick("Ship inventory", "本舰仓储", "Корабельный склад"), () => {
+                        _uiOpenedNearChute = false;
+                        OpenUnifiedLogisticsUI(false, false);
+                    });
+            }
+        }
+
+        private void UpdateWarehouseDisplays(float dt)
+        {
+            if (_warehouseDisplays.Count == 0 || Player.main == null ||
+                (Player.main.transform.position - _warehouseDisplays[0].transform.position).sqrMagnitude > 324f)
+                return;
+
+            _stockRefreshTime -= dt;
+            if (_stockRefreshTime <= 0f)
+            {
+                _stockRefreshTime = 1f;
+                var rows = new List<string>();
+                foreach (var pair in SearchShipInventory())
+                    rows.Add(GetFriendlyItemName(pair.Key) + "  × " + pair.Value);
+                rows.Sort(StringComparer.CurrentCulture);
+                string text = rows.Count == 0 ? AlfaLoc.Pick("Storage empty", "仓储为空", "Склад пуст") : string.Join("\n", rows);
+                if (text != _warehouseList)
+                {
+                    _warehouseList = text;
+                    _scrollPixels = 0f;
+                    _listHeight = _warehouseDisplays[0].GetPreferredValues(text, 896f, Mathf.Infinity).y + 48f;
+                    foreach (var display in _warehouseDisplays)
+                    {
+                        display.text = text;
+                        display.rectTransform.sizeDelta = new Vector2(0f, Mathf.Max(1600f, _listHeight));
+                    }
+                }
+            }
+            // Pause at each end so the final and first rows remain legible.
+            float travel = Mathf.Max(0f, _listHeight - 1600f);
+            _scrollPixels = travel > 0f ? Mathf.Repeat(_scrollPixels + dt * 49f, travel + 196f) : 0f;
+            float y = Mathf.Clamp(_scrollPixels - 98f, 0f, travel);
+            if (_lastDisplayScrollY == y) return;
+            _lastDisplayScrollY = y;
+            foreach (var display in _warehouseDisplays)
+                display.rectTransform.anchoredPosition = new Vector2(0f, y);
+        }
+
         private void CreateChuteAndTerminalInteractables()
         {
             // Remove legacy Interact_LogisticsTerminalAft if present (aft floor pedestal deleted in Iter 27!)
@@ -551,22 +1295,24 @@ namespace AlfaSubMod.Modules
                 Destroy(oldAftTrig.gameObject);
             }
 
+            CreateWarehouseDisplays();
+
             // 1. Exterior Top Pressurized Logistics Chute Hatch (X=41.25m, Y=+4.45m)
             Vector3 topPos = NuclearPowerGridSystem.ShipToUnityLocal(41.25f, 4.45f, 0f);
             SpawnLogisticsTrigger("Interact_ExteriorChuteTopHatch", topPos, new Vector3(2.4f, 1.5f, 2.4f),
-                () => AlfaLoc.Pick("Top Pressurized Logistics Hatch", "舰背加压物资传输舱口"),
+                () => AlfaLoc.Pick("Top Pressurized Logistics Hatch", "舰背加压物资传输舱口", "Верхний герметичный грузовой люк"),
                 () => OpenUnifiedLogisticsUI(true, true));
 
             // 2. Exterior Bottom Pressurized Logistics Chute Hatch (X=41.25m, Y=-4.45m)
             Vector3 botPos = NuclearPowerGridSystem.ShipToUnityLocal(41.25f, -4.45f, 0f);
             SpawnLogisticsTrigger("Interact_ExteriorChuteBottomHatch", botPos, new Vector3(2.4f, 1.5f, 2.4f),
-                () => AlfaLoc.Pick("Ventral Pressurized Logistics Hatch", "舰底加压物资传输舱口"),
+                () => AlfaLoc.Pick("Ventral Pressurized Logistics Hatch", "舰底加压物资传输舱口", "Нижний герметичный грузовой люк"),
                 () => OpenUnifiedLogisticsUI(true, false));
 
             // 3. Forward Warehouse Smart Delivery Terminal (X_b=22.7m, Port -1.35m)
             SpawnLogisticsTrigger("Interact_LogisticsTerminalFwd",
-                NuclearPowerGridSystem.ShipToUnityLocal(22.7f, -1.5f, -1.35f), new Vector3(0.9f, 1.5f, 0.9f),
-                () => AlfaLoc.Pick("Smart Logistics Terminal (Fwd)", "全舰智能物流终端（前仓）"),
+                NuclearPowerGridSystem.ShipToUnityLocal(22.62f, -1.23f, -2.02f), new Vector3(0.55f, 0.42f, 0.08f),
+                () => AlfaLoc.Pick("Smart Logistics Terminal (Fwd)", "全舰智能物流终端（前仓）", "Носовой терминал склада"),
                 () =>
                 {
                     _uiOpenedNearChute = false;
@@ -574,14 +1320,29 @@ namespace AlfaSubMod.Modules
                 });
 
             // 4. Interior Pressurized Chute Airlock Station (X_b=40.55m — serves the entire aft warehouse!)
-            SpawnLogisticsTrigger("Interact_LogisticsChuteInterior",
-                NuclearPowerGridSystem.ShipToUnityLocal(40.55f, -1.25f, 0f), new Vector3(1.35f, 1.85f, 0.75f),
-                () => AlfaLoc.Pick("Pressurized Chute & Smart Logistics", "后部气压传输井与物流终端"),
-                () =>
-                {
-                    _uiOpenedNearChute = true;
-                    OpenUnifiedLogisticsUI(false, false);
-                });
+            AddChutePickup("Interact_LogisticsChuteInterior", -1.25f);
+            AddChutePickup("Interact_LogisticsChuteUpper", 1.23f);
+        }
+
+        private void AddChutePickup(string name, float height)
+        {
+            SpawnLogisticsTrigger(name, NuclearPowerGridSystem.ShipToUnityLocal(40.65f, height, 0f),
+                new Vector3(0.84f, 1.10f, 0.30f),
+                () => AlfaLoc.Pick("Open glass cargo hatch", "打开玻璃取物门", "Открыть стеклянный грузовой люк"),
+                () => OpenChutePickup(height > 0f));
+        }
+
+        private void OpenChutePickup(bool upper)
+        {
+            OpenUnifiedLogisticsUI(false, false);
+            // The clicked hatch defines the deck even when the motor or camera
+            // is still settling. Give the player immediate physical access.
+            _uiOpenedNearChute = true;
+            _uiOpenedAtUpperChute = upper;
+            _chuteShowcaseLocked = false;
+            if (upper) _chuteUpperOpen01 = 1f;
+            else _chuteLowerOpen01 = 1f;
+            ApplyChuteClamshellTransforms();
         }
 
         private void SpawnLogisticsTrigger(string goName, Vector3 localPos, Vector3 size, Func<string> dynamicLabel, Action onClick)
@@ -620,24 +1381,7 @@ namespace AlfaSubMod.Modules
                 return;
             }
 
-            var go = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
-            go.name = "LogisticsChute_TransferCapsule";
-            go.transform.SetParent(transform, false);
-            go.transform.localPosition = NuclearPowerGridSystem.ShipToUnityLocal(41.25f, -1.2f, 0f);
-            go.transform.localScale = new Vector3(0.75f, 0.45f, 0.75f);
-            var col = go.GetComponent<Collider>();
-            if (col != null) Destroy(col);
-            var r = go.GetComponent<Renderer>();
-            if (r != null)
-            {
-                r.sharedMaterial = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(
-                    transform,
-                    new Color(0.92f, 0.45f, 0.10f),
-                    transparent: false,
-                    glowColor: new Color(0.1f, 0.85f, 1f),
-                    glowStrength: 1.2f);
-            }
-            chuteCapsuleVisual = go.transform;
+            // A missing cargo asset leaves the transparent tube empty.
         }
 
         /// <summary>
@@ -650,37 +1394,48 @@ namespace AlfaSubMod.Modules
             if (_cargoPodVisual != null) return;
 
             Transform existing = transform.Find("KukaHeldCargoVisual");
-            if (existing != null)
+            if (existing != null && existing.GetComponent<ProceduralCargoPod>() == null)
             {
+                // Authored pods retain their imported shared materials.
                 _cargoPodVisual = existing;
-                _cargoPodVisual.gameObject.SetActive(false);
+                existing.gameObject.SetActive(false);
                 return;
             }
 
-            var root = new GameObject("KukaHeldCargoVisual");
-            root.transform.SetParent(transform, false);
+            GameObject root = existing != null ? existing.gameObject : new GameObject("KukaHeldCargoVisual");
+            if (existing == null)
+            {
+                root.transform.SetParent(transform, false);
+                root.AddComponent<ProceduralCargoPod>();
+            }
 
-            Material matDark = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(
-                transform, new Color(0.16f, 0.19f, 0.23f), transparent: false);
-            Material matWhite = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(
-                transform, new Color(0.92f, 0.95f, 0.98f), transparent: false);
-            Material matOrange = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(
-                transform, new Color(0.94f, 0.43f, 0.08f), transparent: false);
-            Material matCyan = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(
-                transform, new Color(0.08f, 0.88f, 1.00f), transparent: false,
-                glowColor: new Color(0.06f, 0.90f, 1.00f), glowStrength: 1.55f);
+            Material OwnMaterial(Color color, Color? glow = null, float strength = 0f)
+            {
+                Material material = NuclearPowerGridSystem.CreateSafeRuntimeMaterial(transform, color, false, glow, strength);
+                _ownedCargoMaterials.Add(material);
+                return material;
+            }
+            Material matDark = OwnMaterial(new Color(0.16f, 0.19f, 0.23f));
+            Material matWhite = OwnMaterial(new Color(0.92f, 0.95f, 0.98f));
+            Material matOrange = OwnMaterial(new Color(0.94f, 0.43f, 0.08f));
+            Material matCyan = OwnMaterial(new Color(0.08f, 0.88f, 1.00f), new Color(0.06f, 0.90f, 1.00f), 1.55f);
 
             void AddPart(string partName, Vector3 localPos, Vector3 scale, Material mat)
             {
-                var p = GameObject.CreatePrimitive(PrimitiveType.Cube);
-                p.name = partName;
-                p.transform.SetParent(root.transform, false);
-                p.transform.localPosition = localPos;
-                p.transform.localScale = scale;
-                var c = p.GetComponent<Collider>();
-                if (c != null) Destroy(c);
-                var rend = p.GetComponent<Renderer>();
-                if (rend != null) rend.sharedMaterial = mat;
+                Transform part = root.transform.Find(partName);
+                if (part == null)
+                {
+                    part = GameObject.CreatePrimitive(PrimitiveType.Cube).transform;
+                    part.name = partName;
+                    part.SetParent(root.transform, false);
+                    part.localPosition = localPos;
+                    part.localScale = scale;
+                    var collider = part.GetComponent<Collider>();
+                    if (collider != null) Destroy(collider);
+                }
+                // Cloned renderers initially reference the source ship's materials.
+                // Rebind them to this ship's four allocations before displaying it.
+                part.GetComponent<Renderer>().sharedMaterial = mat;
             }
 
             // Sleek layered Alterra modular cargo pod sized cleanly for 0.236m jaw clamp & 0.57m cubby aperture
@@ -1341,7 +2096,8 @@ namespace AlfaSubMod.Modules
             if (!fromExterior && Player.main != null)
             {
                 Vector3 pLocal = transform.InverseTransformPoint(Player.main.transform.position);
-                _uiOpenedNearChute = pLocal.z < -2.0f;
+                _uiOpenedNearChute = pLocal.z < -8f;
+                _uiOpenedAtUpperChute = pLocal.y > 0.1f;
             }
             if (fromExterior)
             {
@@ -1419,11 +2175,24 @@ namespace AlfaSubMod.Modules
 
         private void OnDestroy()
         {
+            foreach (Material material in _ownedCargoMaterials)
+                if (material != null) Destroy(material);
+            _ownedCargoMaterials.Clear();
             CloseUnifiedLogisticsUI();
             if (_logisticsModalCanvasGo != null)
             {
                 Destroy(_logisticsModalCanvasGo);
                 _logisticsModalCanvasGo = null;
+            }
+            for (int i = 0; i < BuiltInLockerCount; i++)
+            {
+                if (_lockerShowcaseModels[i] != null)
+                {
+                    Destroy(_lockerShowcaseModels[i]);
+                    _lockerShowcaseModels[i] = null;
+                }
+                _lockerDisplayedTech[i] = TechType.None;
+                _lockerBoundContainers[i] = null;
             }
         }
 
@@ -1600,9 +2369,11 @@ namespace AlfaSubMod.Modules
             float dt = Time.deltaTime;
             if (dt <= 0f || dt > 0.5f) return;
 
+            UpdateWarehouseDisplays(dt);
             CheckWelcomeWarehouseDemo(dt);
             UpdateKukaArmsAndDoors(dt);
             UpdatePressurizedChute(dt);
+            UpdateLockerWindowShowcases(dt);
 
             if (_uiOpen)
             {
@@ -1741,7 +2512,6 @@ namespace AlfaSubMod.Modules
 
             if (_showcasePoseLocked)
             {
-                ApplyAllLockerDoorTransforms();
                 bool showcaseAft = _showcaseCol >= 0 && _lockerShipX[_showcaseCol] > 31.6f && aftArmPivot != null;
                 UpdateCargoPodTransform(showcaseAft);
                 return;
@@ -2171,6 +2941,7 @@ namespace AlfaSubMod.Modules
 
         private void StepAllDoorsTowardTarget(float dt, float speed, int openCol, int openTier, float targetOpen01)
         {
+            int openCount = 0;
             for (int c = 0; c < BuiltInLockerCount; c++)
             {
                 for (int t = 0; t < TiersPerLocker; t++)
@@ -2179,11 +2950,14 @@ namespace AlfaSubMod.Modules
                     float cur = _lockerDoorOpen01[c, t];
                     if (!Mathf.Approximately(cur, want))
                     {
-                        _lockerDoorOpen01[c, t] = Mathf.MoveTowards(cur, want, speed * dt);
+                        float next = Mathf.MoveTowards(cur, want, speed * dt);
+                        _lockerDoorOpen01[c, t] = next;
+                        ApplyLockerDoorTransform(c, t, next);
                     }
+                    if (_lockerDoorOpen01[c, t] > 0.02f) openCount++;
                 }
             }
-            ApplyAllLockerDoorTransforms();
+            ActiveDoorOpenCount = openCount;
         }
 
         private void ApplyAllLockerDoorTransforms()
@@ -2196,20 +2970,25 @@ namespace AlfaSubMod.Modules
                     float open01 = _lockerDoorOpen01[c, t];
                     if (open01 > 0.02f) openCount++;
 
-                    Transform piv = _lockerDoors[c, t];
-                    if (piv == null) continue;
-
-                    // All 90 C-05 locker doors rotate smoothly OUTWARD into the central aisle (86.0 deg) around their
-                    // bottom horizontal hinge (+10..+45mm above -2.44m floor on Tier 0 & >= +195mm below horizontal gripper!)
-                    float swingDeg = _lockerDoorSwingSigns[c, t] * DoorOpenAngleDeg * open01;
-                    Vector3 hingeAxis = _lockerDoorHingeAxes[c, t].sqrMagnitude > 0.01f
-                        ? _lockerDoorHingeAxes[c, t]
-                        : Vector3.forward;
-                    piv.localRotation = Quaternion.AngleAxis(swingDeg, hingeAxis) * _lockerDoorBaseRots[c, t];
-                    piv.localScale = _lockerDoorBaseScales[c, t];
+                    ApplyLockerDoorTransform(c, t, open01);
                 }
             }
             ActiveDoorOpenCount = openCount;
+        }
+
+        private void ApplyLockerDoorTransform(int c, int t, float open01)
+        {
+            Transform piv = _lockerDoors[c, t];
+            if (piv == null) return;
+
+            // All 90 C-05 locker doors rotate smoothly OUTWARD into the central aisle (86.0 deg) around their
+            // bottom horizontal hinge (+10..+45mm above -2.44m floor on Tier 0 & >= +195mm below horizontal gripper!)
+            float swingDeg = _lockerDoorSwingSigns[c, t] * DoorOpenAngleDeg * open01;
+            Vector3 hingeAxis = _lockerDoorHingeAxes[c, t].sqrMagnitude > 0.01f
+                ? _lockerDoorHingeAxes[c, t]
+                : Vector3.forward;
+            piv.localRotation = Quaternion.AngleAxis(swingDeg, hingeAxis) * _lockerDoorBaseRots[c, t];
+            piv.localScale = _lockerDoorBaseScales[c, t];
         }
 
         private float MoveArmTowards(Transform arm, Vector3 targetLocalPos, float maxDelta)
@@ -2291,13 +3070,13 @@ namespace AlfaSubMod.Modules
         private void ApplyChuteClamshellTransforms()
         {
             const float maxArcDeg = 55f;
-            if (chuteDoorLowerLeft != null)
+            if (chuteDoorLowerLeft != null && chuteDoorLowerLeft.gameObject.activeSelf)
                 chuteDoorLowerLeft.localRotation = _chuteDoorLowerLBaseRot * Quaternion.Euler(0f, -maxArcDeg * _chuteLowerOpen01, 0f);
-            if (chuteDoorLowerRight != null)
+            if (chuteDoorLowerRight != null && chuteDoorLowerRight.gameObject.activeSelf)
                 chuteDoorLowerRight.localRotation = _chuteDoorLowerRBaseRot * Quaternion.Euler(0f, maxArcDeg * _chuteLowerOpen01, 0f);
-            if (chuteDoorUpperLeft != null)
+            if (chuteDoorUpperLeft != null && chuteDoorUpperLeft.gameObject.activeSelf)
                 chuteDoorUpperLeft.localRotation = _chuteDoorUpperLBaseRot * Quaternion.Euler(0f, -maxArcDeg * _chuteUpperOpen01, 0f);
-            if (chuteDoorUpperRight != null)
+            if (chuteDoorUpperRight != null && chuteDoorUpperRight.gameObject.activeSelf)
                 chuteDoorUpperRight.localRotation = _chuteDoorUpperRBaseRot * Quaternion.Euler(0f, maxArcDeg * _chuteUpperOpen01, 0f);
         }
 
@@ -2305,8 +3084,10 @@ namespace AlfaSubMod.Modules
         {
             if (!_chuteShowcaseLocked)
             {
-                _chuteLowerOpen01 = Mathf.MoveTowards(_chuteLowerOpen01, innerOpen01, 4.0f * dt);
-                float wantUpper = _uiOpen && !_uiOpenedFromExterior ? 1f : 0f;
+                bool pickup = _uiOpen && !_uiOpenedFromExterior && _uiOpenedNearChute;
+                float wantLower = pickup && !_uiOpenedAtUpperChute ? 1f : innerOpen01;
+                _chuteLowerOpen01 = Mathf.MoveTowards(_chuteLowerOpen01, wantLower, 4.0f * dt);
+                float wantUpper = pickup && _uiOpenedAtUpperChute ? 1f : 0f;
                 _chuteUpperOpen01 = Mathf.MoveTowards(_chuteUpperOpen01, wantUpper, 4.0f * dt);
                 ApplyChuteClamshellTransforms();
             }
@@ -2487,8 +3268,12 @@ namespace AlfaSubMod.Modules
 
                 if (moved > 0)
                 {
-                    _statusBanner = $"KUKA Staging Buffer auto-transferred {moved} item(s) into Modular Warehouse.";
-                    ErrorMessage.AddMessage($"ALFA-705 KUKA Buffer: Auto-deposited {moved} item(s) into 30-Bay Warehouse.");
+                    _statusBanner = AlfaLoc.Pick(
+                        $"KUKA Staging Buffer auto-transferred {moved} item(s) into Modular Warehouse.",
+                        $"KUKA 投料中转箱已自动将 {moved} 件物资转入模块化智能仓库。", $"Буфер KUKA передал на склад предметов: {moved}.");
+                    ErrorMessage.AddMessage(AlfaLoc.Pick(
+                        $"ALFA-705 KUKA Buffer: Auto-deposited {moved} item(s) into 30-Bay Warehouse.",
+                        $"ALFA-705 KUKA 投料箱：已自动将 {moved} 件物资存入 30 柜模块化仓库。", $"АЛЬФА-705: из буфера KUKA в складские ячейки перенесено предметов: {moved}."));
                 }
             }
             finally
@@ -2569,7 +3354,7 @@ namespace AlfaSubMod.Modules
             {
                 _statusBanner = AlfaLoc.Pick(
                     "No blueprints pinned on HUD — pin a recipe in your PDA first.",
-                    "当前屏幕右上角未钉选任何配方 — 请先在 PDA 蓝图中钉选配方。");
+                    "当前屏幕右上角未钉选任何配方 — 请先在 PDA 蓝图中钉选配方。", "Нет закреплённых чертежей. Закрепите рецепт в КПК.");
                 ErrorMessage.AddMessage(_statusBanner);
                 return 0;
             }
@@ -2582,7 +3367,7 @@ namespace AlfaSubMod.Modules
 
             if (totalNeeded.Count == 0)
             {
-                _statusBanner = AlfaLoc.Pick("Pinned blueprints require no raw ingredients.", "钉选蓝图无需基础原料。");
+                _statusBanner = AlfaLoc.Pick("Pinned blueprints require no raw ingredients.", "钉选蓝图无需基础原料。", "Для закреплённых рецептов сырьё не требуется.");
                 return 0;
             }
 
@@ -2605,19 +3390,19 @@ namespace AlfaSubMod.Modules
             {
                 _statusBanner = AlfaLoc.Pick(
                     "All pinned recipe ingredients are already in your inventory!",
-                    "钉选配方所需的全部材料已在您的背包中！");
+                    "钉选配方所需的全部材料已在您的背包中！", "Все ингредиенты закреплённых рецептов уже в инвентаре.");
             }
             else if (totalPulled > 0)
             {
                 _statusBanner = AlfaLoc.Pick(
                     $"KUKA Recipe Pull: dispatched {totalPulled} ingredient(s) for {pinnedList.Count} pinned blueprint(s).",
-                    $"KUKA 智能配料完成：已为 {pinnedList.Count} 项钉选蓝图调拨 {totalPulled} 件缺口原料入包！");
+                    $"KUKA 智能配料完成：已为 {pinnedList.Count} 项钉选蓝图调拨 {totalPulled} 件缺口原料入包！", $"KUKA: отправлено ингредиентов: {totalPulled}. Чертежей: {pinnedList.Count}.");
             }
             else
             {
                 _statusBanner = AlfaLoc.Pick(
                     "Pinned recipe ingredients not in stock (or inventory full).",
-                    "仓库暂无钉选配方所需缺口原料（或背包已满）。");
+                    "仓库暂无钉选配方所需缺口原料（或背包已满）。", "Ингредиенты отсутствуют на складе или инвентарь полон.");
             }
             ErrorMessage.AddMessage(_statusBanner);
             return totalPulled;
@@ -2752,7 +3537,7 @@ namespace AlfaSubMod.Modules
 
             _modalTitleText = AlfaVanillaUiTheme.CreateTmpText(
                 hdrRt, "Title",
-                AlfaLoc.Pick("PROJECT 705 ALFA-CLASS  //  SMART LOGISTICS NETWORK", "705 工程“阿尔法级”  //  全舰智能物流与 KUKA 机械臂仓储网"),
+                AlfaLoc.Pick("PROJECT 705 ALFA-CLASS  //  SMART LOGISTICS NETWORK", "705 工程“阿尔法级”  //  全舰智能物流与 KUKA 机械臂仓储网", "ПРОЕКТ 705 «АЛЬФА»  //  ГРУЗОВАЯ СЕТЬ"),
                 21f, AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.MidlineLeft, FontStyles.Bold, raycastTarget: false);
             _modalTitleText.rectTransform.anchorMin = new Vector2(0f, 0.54f);
@@ -2824,7 +3609,7 @@ namespace AlfaSubMod.Modules
             _searchInputField = CreateAlterraSearchInputField(tbRt, new Vector2(0f, 0.5f), new Vector2(0f, 0f), new Vector2(296f, 46f));
 
             _btnPullPinned = CreateModalButton(
-                tbRt, "Btn_PullPinned", AlfaLoc.Pick("PULL PINNED", "提取钉选配方"),
+                tbRt, "Btn_PullPinned", AlfaLoc.Pick("PULL PINNED", "提取钉选配方", "ПО ЧЕРТЕЖАМ"),
                 new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
                 new Vector2(-590f, 0f), new Vector2(196f, 46f),
                 new Color(0.28f, 0.18f, 0.03f, 0.94f), AlfaVanillaUiTheme.AccentAmber,
@@ -2835,14 +3620,14 @@ namespace AlfaSubMod.Modules
                 });
 
             _btnStagingBuffer = CreateModalButton(
-                tbRt, "Btn_StagingBufferPda", AlfaLoc.Pick("STAGING BUFFER", "KUKA 投料中转箱"),
+                tbRt, "Btn_StagingBufferPda", AlfaLoc.Pick("STAGING BUFFER", "KUKA 投料中转箱", "ПРИЁМНЫЙ БУФЕР"),
                 new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
                 new Vector2(-366f, 0f), new Vector2(214f, 46f),
                 AlfaVanillaUiTheme.CardActiveFill, AlfaVanillaUiTheme.AccentEmerald,
                 15f, OpenStagingBufferInPda);
 
             _btnDepositAll = CreateModalButton(
-                tbRt, "Btn_DepositAll", AlfaLoc.Pick("DEPOSIT ALL", "一键存入全部"),
+                tbRt, "Btn_DepositAll", AlfaLoc.Pick("DEPOSIT ALL", "一键存入全部", "СДАТЬ ВСЁ"),
                 new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
                 new Vector2(-180f, 0f), new Vector2(176f, 46f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
@@ -2853,7 +3638,7 @@ namespace AlfaSubMod.Modules
                 });
 
             _btnAutoSort = CreateModalButton(
-                tbRt, "Btn_AutoSort", AlfaLoc.Pick("AUTO-SORT", "KUKA 自动归整"),
+                tbRt, "Btn_AutoSort", AlfaLoc.Pick("AUTO-SORT", "KUKA 自动归整", "СОРТИРОВАТЬ"),
                 new Vector2(1f, 0.5f), new Vector2(1f, 0.5f), new Vector2(1f, 0.5f),
                 new Vector2(0f, 0f), new Vector2(170f, 46f),
                 AlfaVanillaUiTheme.CardIdleFill, AlfaVanillaUiTheme.RimCyan,
@@ -3054,7 +3839,7 @@ namespace AlfaSubMod.Modules
 
             _searchPlaceholderText = AlfaVanillaUiTheme.CreateTmpText(
                 areaRt, "Placeholder",
-                AlfaLoc.Pick("Filter stocked items...", "搜索库存物资名称..."),
+                AlfaLoc.Pick("Filter stocked items...", "搜索库存物资名称...", "Поиск по складу…"),
                 17f, AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.MidlineLeft, FontStyles.Italic, raycastTarget: false);
             TextMeshProUGUI placeholderTmp = _searchPlaceholderText;
@@ -3208,7 +3993,7 @@ namespace AlfaSubMod.Modules
 
             // Bottom action strip: [ RETRIEVE 1× (Shift=10×) ]  [ RETRIEVE 5× ]  [ OPEN BAY (PDA) ]
             widget.BtnRetrieve1 = CreateModalButton(
-                rt, "Btn_Retrieve1", AlfaLoc.Pick("RETRIEVE 1×", "提取 1×"),
+                rt, "Btn_Retrieve1", AlfaLoc.Pick("RETRIEVE 1×", "提取 1×", "ВЗЯТЬ 1"),
                 new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(0f, 0f),
                 new Vector2(12f, 9f), new Vector2(148f, 34f),
                 new Color(0.04f, 0.21f, 0.32f, 0.92f), AlfaVanillaUiTheme.RimCyan,
@@ -3221,7 +4006,7 @@ namespace AlfaSubMod.Modules
                 });
 
             widget.BtnRetrieve5 = CreateModalButton(
-                rt, "Btn_Retrieve5", AlfaLoc.Pick("RETRIEVE 5×", "提取 5×"),
+                rt, "Btn_Retrieve5", AlfaLoc.Pick("RETRIEVE 5×", "提取 5×", "ВЗЯТЬ 5"),
                 new Vector2(0f, 0f), new Vector2(0f, 0f), new Vector2(0f, 0f),
                 new Vector2(168f, 9f), new Vector2(148f, 34f),
                 new Color(0.04f, 0.21f, 0.32f, 0.92f), AlfaVanillaUiTheme.RimCyan,
@@ -3233,7 +4018,7 @@ namespace AlfaSubMod.Modules
                 });
 
             widget.BtnOpenBayPda = CreateModalButton(
-                rt, "Btn_OpenBayPda", AlfaLoc.Pick("OPEN BAY (PDA)", "打开所在货柜"),
+                rt, "Btn_OpenBayPda", AlfaLoc.Pick("OPEN BAY (PDA)", "打开所在货柜", "ЯЧЕЙКА (КПК)"),
                 new Vector2(1f, 0f), new Vector2(1f, 0f), new Vector2(1f, 0f),
                 new Vector2(-12f, 9f), new Vector2(190f, 34f),
                 new Color(0.06f, 0.32f, 0.26f, 0.92f), AlfaVanillaUiTheme.AccentEmerald,
@@ -3255,12 +4040,12 @@ namespace AlfaSubMod.Modules
         {
             switch (cat)
             {
-                case LogisticsCategoryFilter.OresMetals: return AlfaLoc.Pick("ORES & METALS", "矿石与金属");
-                case LogisticsCategoryFilter.CraftedMaterials: return AlfaLoc.Pick("CRAFTED MATS", "合成材料");
-                case LogisticsCategoryFilter.PowerAmmo: return AlfaLoc.Pick("POWER & AMMO", "能源与鱼雷");
-                case LogisticsCategoryFilter.ToolsEquipment: return AlfaLoc.Pick("TOOLS & MODS", "装备与模块");
-                case LogisticsCategoryFilter.BioFood: return AlfaLoc.Pick("BIO & SUSTENANCE", "生物与饮食");
-                default: return AlfaLoc.Pick("ALL CARGO", "全部库存");
+                case LogisticsCategoryFilter.OresMetals: return AlfaLoc.Pick("ORES & METALS", "矿石与金属", "РУДЫ И МЕТАЛЛЫ");
+                case LogisticsCategoryFilter.CraftedMaterials: return AlfaLoc.Pick("CRAFTED MATS", "合成材料", "МАТЕРИАЛЫ");
+                case LogisticsCategoryFilter.PowerAmmo: return AlfaLoc.Pick("POWER & AMMO", "能源与鱼雷", "ПИТАНИЕ И БОЕЗАПАС");
+                case LogisticsCategoryFilter.ToolsEquipment: return AlfaLoc.Pick("TOOLS & MODS", "装备与模块", "ИНСТРУМЕНТЫ И МОДУЛИ");
+                case LogisticsCategoryFilter.BioFood: return AlfaLoc.Pick("BIO & SUSTENANCE", "生物与饮食", "ОБРАЗЦЫ И ПРОВИЗИЯ");
+                default: return AlfaLoc.Pick("ALL CARGO", "全部库存", "ВЕСЬ ГРУЗ");
             }
         }
 
@@ -3272,16 +4057,16 @@ namespace AlfaSubMod.Modules
             {
                 _modalTitleText.text = AlfaLoc.Pick(
                     "PROJECT 705 ALFA-CLASS  //  SMART LOGISTICS NETWORK",
-                    "705 工程“阿尔法级”  //  全舰智能物流与 KUKA 机械臂仓储网");
+                    "705 工程“阿尔法级”  //  全舰智能物流与 KUKA 机械臂仓储网", "ПРОЕКТ 705 «АЛЬФА»  //  ГРУЗОВАЯ СЕТЬ");
             }
 
             if (_modalAccessBadgeText != null)
             {
                 _modalAccessBadgeText.text = _uiOpenedFromExterior
-                    ? AlfaLoc.Pick("EXTERIOR HATCH", "艇外补给舱口")
+                    ? AlfaLoc.Pick("EXTERIOR HATCH", "艇外补给舱口", "НАРУЖНЫЙ ЛЮК")
                     : (_uiOpenedNearChute
-                        ? AlfaLoc.Pick("AFT CHUTE", "后部气压传输井")
-                        : AlfaLoc.Pick("FORWARD WAREHOUSE", "前部物流终端"));
+                        ? AlfaLoc.Pick("AFT CHUTE", "后部气压传输井", "КОРМОВОЙ ШЛЮЗ")
+                        : AlfaLoc.Pick("FORWARD WAREHOUSE", "前部物流终端", "НОСОВОЙ СКЛАД"));
             }
 
             int totalItems = GetTotalStoredItemCount();
@@ -3290,7 +4075,7 @@ namespace AlfaSubMod.Modules
             {
                 _modalSubtitleText.text = AlfaLoc.Pick(
                     $"30×3 Modular Bays  •  Stocked: {totalItems}  •  KUKA: {kukaStateStr}  •  [Shift+Click 1× = 10×]",
-                    $"30×3 智能货柜  •  在库总量: {totalItems}  •  KUKA 机械臂: {kukaStateStr}  •  [按住 Shift 点 1× 提取 10×]");
+                    $"30×3 智能货柜  •  在库总量: {totalItems}  •  KUKA 机械臂: {kukaStateStr}  •  [按住 Shift 点 1× 提取 10×]", $"Ячейки: 30×3  •  На складе: {totalItems}  •  KUKA: {kukaStateStr}  •  Shift + щелчок: взять 10");
             }
             if (_modalStatusBannerText != null)
             {
@@ -3298,12 +4083,12 @@ namespace AlfaSubMod.Modules
             }
             if (_searchPlaceholderText != null)
             {
-                _searchPlaceholderText.text = AlfaLoc.Pick("Filter stocked items...", "搜索库存物资名称...");
+                _searchPlaceholderText.text = AlfaLoc.Pick("Filter stocked items...", "搜索库存物资名称...", "Поиск по складу…");
             }
-            if (_btnPullPinned?.LabelText != null) _btnPullPinned.LabelText.text = AlfaLoc.Pick("PULL PINNED", "提取钉选配方");
-            if (_btnStagingBuffer?.LabelText != null) _btnStagingBuffer.LabelText.text = AlfaLoc.Pick("STAGING BUFFER", "KUKA 投料中转箱");
-            if (_btnDepositAll?.LabelText != null) _btnDepositAll.LabelText.text = AlfaLoc.Pick("DEPOSIT ALL", "一键存入全部");
-            if (_btnAutoSort?.LabelText != null) _btnAutoSort.LabelText.text = AlfaLoc.Pick("AUTO-SORT", "KUKA 自动归整");
+            if (_btnPullPinned?.LabelText != null) _btnPullPinned.LabelText.text = AlfaLoc.Pick("PULL PINNED", "提取钉选配方", "ПО ЧЕРТЕЖАМ");
+            if (_btnStagingBuffer?.LabelText != null) _btnStagingBuffer.LabelText.text = AlfaLoc.Pick("STAGING BUFFER", "KUKA 投料中转箱", "ПРИЁМНЫЙ БУФЕР");
+            if (_btnDepositAll?.LabelText != null) _btnDepositAll.LabelText.text = AlfaLoc.Pick("DEPOSIT ALL", "一键存入全部", "СДАТЬ ВСЁ");
+            if (_btnAutoSort?.LabelText != null) _btnAutoSort.LabelText.text = AlfaLoc.Pick("AUTO-SORT", "KUKA 自动归整", "СОРТИРОВАТЬ");
 
             for (int c = 0; c < _categoryPillButtons.Count; c++)
             {
@@ -3344,7 +4129,7 @@ namespace AlfaSubMod.Modules
             {
                 _modalEmptyStateText.text = AlfaLoc.Pick(
                     "No matching items stocked in ship-wide storage.\nUse [STAGING BUFFER], [DEPOSIT ALL], or switch category filter above.",
-                    "当前筛选条件下暂无在库物资。\n可使用上方【KUKA 投料中转箱】、【一键存入全部】或切换分类标签。");
+                    "当前筛选条件下暂无在库物资。\n可使用上方【KUKA 投料中转箱】、【一键存入全部】或切换分类标签。", "На складе нет подходящих предметов.\nСмените фильтр или пополните склад через приёмный буфер.");
                 _modalEmptyStateText.gameObject.SetActive(count == 0);
             }
 
@@ -3369,11 +4154,11 @@ namespace AlfaSubMod.Modules
                     if (card.NameText != null) card.NameText.text = GetFriendlyItemName(tt);
                     if (card.CountPillText != null) card.CountPillText.text = $"×{qty}";
                     if (card.BtnRetrieve1?.LabelText != null)
-                        card.BtnRetrieve1.LabelText.text = shiftHeld ? AlfaLoc.Pick("RETRIEVE 10×", "提取 10×") : AlfaLoc.Pick("RETRIEVE 1×", "提取 1×");
+                        card.BtnRetrieve1.LabelText.text = shiftHeld ? AlfaLoc.Pick("RETRIEVE 10×", "提取 10×", "ВЗЯТЬ 10") : AlfaLoc.Pick("RETRIEVE 1×", "提取 1×", "ВЗЯТЬ 1");
                     if (card.BtnRetrieve5?.LabelText != null)
-                        card.BtnRetrieve5.LabelText.text = AlfaLoc.Pick("RETRIEVE 5×", "提取 5×");
+                        card.BtnRetrieve5.LabelText.text = AlfaLoc.Pick("RETRIEVE 5×", "提取 5×", "ВЗЯТЬ 5");
                     if (card.BtnOpenBayPda?.LabelText != null)
-                        card.BtnOpenBayPda.LabelText.text = AlfaLoc.Pick("OPEN BAY (PDA)", "打开所在货柜");
+                        card.BtnOpenBayPda.LabelText.text = AlfaLoc.Pick("OPEN BAY (PDA)", "打开所在货柜", "ЯЧЕЙКА (КПК)");
                     card.BtnOpenBayPda?.SetInteractable(canOpenBay);
                 }
                 else
@@ -3414,4 +4199,8 @@ namespace AlfaSubMod.Modules
             return $"BuiltInLockers={BuiltInLockers.Count} ({TiersPerLocker} tiers, Drawers={DrawerCount}, BoundDoors={BoundLockerDoorCount}/{TotalCompartments}, Joints={BoundArticulatedJointCount}/12, OpenDoors={ActiveDoorOpenCount}, DoorCycles={CompletedDoorCycles}, ClipViolations={ArmClippingViolations}), TotalStorages={GetAllShipStorages().Count}, StoredItems={GetTotalStoredItemCount()}, KukaState={CurrentArmState}, HoldingCargo={IsHoldingCargoVisual}, ArmTravel={ArmTravelDistanceTotal:F2}m, ChuteState={CurrentChuteState}, ChuteDeliveries={CompletedChuteDeliveries}";
         }
     }
+    // Serialized component presence distinguishes cloned procedural geometry
+    // from a model author's own cargo asset. It owns no materials itself.
+    internal sealed class ProceduralCargoPod : MonoBehaviour { }
 }
+

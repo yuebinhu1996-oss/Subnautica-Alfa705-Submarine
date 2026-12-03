@@ -32,7 +32,7 @@ namespace AlfaSubMod.Assets
         public SkyApplier SkyApplier;
         public PingInstance PingInstance;
         public Collider ExteriorCollider;
-        internal Collider[] ExteriorColliders = Array.Empty<Collider>();
+        [SerializeField] internal Collider[] ExteriorColliders = Array.Empty<Collider>();
         public Collider[] InteriorWalkColliders = Array.Empty<Collider>();
         public Collider InteriorDryTrigger;
         public Transform InteriorBuildRoot;
@@ -54,6 +54,9 @@ namespace AlfaSubMod.Assets
         public Transform PrawnOuterPetalRight;
         public Transform PrawnInnerBlastGate;
         public Transform ReactorTunnelVaultGate;
+        public Transform AirlockC09FwdLeft;
+        public Transform AirlockC09FwdRight;
+        public Transform AirlockC09AftRight;
 
         // Hero Renderers
         public MeshRenderer ARDomeRenderer;
@@ -119,6 +122,19 @@ namespace AlfaSubMod.Assets
         private bool _interiorLightsDesiredOn = true;
         private bool _silentRunningActive;
         private bool _playerIgnoringExterior;
+        private Player _contactPlayer;
+        internal readonly AlfaInteriorWorldContacts InteriorContacts = new AlfaInteriorWorldContacts();
+
+        private void OnDisable()
+        {
+            InteriorContacts.Clear();
+            _contactPlayer = null;
+        }
+
+        internal void InitializePlayerContacts(bool inside)
+        {
+            if (_contactPlayer != Player.main) SetExteriorCollisionWithPlayer(inside, force: true);
+        }
         private Color[] _baseInteriorLightColors;
         private float[] _baseInteriorLightIntensities;
 
@@ -199,16 +215,16 @@ namespace AlfaSubMod.Assets
                 }
             }
 
-            // Switch interior cove LEDs & alert strips cleanly between crisp clinical white-cyan and deep crimson
+            // NEXT-17: Switch interior cove LEDs & alert strips cleanly between cozy warm-gold and deep crimson
             Material coveMat = GetSharedMaterial("MAT_Emissive_Interior_Cove");
             if (coveMat != null)
             {
-                Color coveGlow = enabled ? new Color(0.88f, 0.08f, 0.06f, 1f) : new Color(0.82f, 0.95f, 1.0f, 1f);
-                Color coveBase = enabled ? new Color(0.60f, 0.05f, 0.04f, 1f) : new Color(0.76f, 0.92f, 0.98f, 1f);
+                Color coveGlow = enabled ? new Color(0.88f, 0.08f, 0.06f, 1f) : new Color(1.00f, 0.87f, 0.66f, 1f);
+                Color coveBase = enabled ? new Color(0.60f, 0.05f, 0.04f, 1f) : new Color(1.00f, 0.90f, 0.74f, 1f);
                 if (coveMat.HasProperty(GlowColorId)) coveMat.SetColor(GlowColorId, coveGlow);
                 if (coveMat.HasProperty(ColorId)) coveMat.SetColor(ColorId, coveBase);
-                if (coveMat.HasProperty(GlowStrengthId)) coveMat.SetFloat(GlowStrengthId, enabled ? 1.45f : 0.95f);
-                if (coveMat.HasProperty(GlowStrengthNightId)) coveMat.SetFloat(GlowStrengthNightId, enabled ? 1.65f : 1.05f);
+                if (coveMat.HasProperty(GlowStrengthId)) coveMat.SetFloat(GlowStrengthId, enabled ? 1.45f : 0.80f);
+                if (coveMat.HasProperty(GlowStrengthNightId)) coveMat.SetFloat(GlowStrengthNightId, enabled ? 1.65f : 0.90f);
             }
 
             Material alertMat = GetSharedMaterial("MAT_Emissive_SilentRunning_Red");
@@ -311,7 +327,7 @@ namespace AlfaSubMod.Assets
         public void SetExteriorCollisionWithPlayer(bool ignorePlayer, bool force = false)
         {
             if (Player.main == null) return;
-            if (!force && _playerIgnoringExterior == ignorePlayer) return;
+            if (!force && _contactPlayer == Player.main && _playerIgnoringExterior == ignorePlayer) return;
 
             var playerColSet = new HashSet<Collider>();
             var childCols = Player.main.GetComponentsInChildren<Collider>(true);
@@ -342,7 +358,9 @@ namespace AlfaSubMod.Assets
                     }
                 }
             }
+            InteriorContacts.SetPlayerOutside(this, playerColSet, !ignorePlayer);
             _playerIgnoringExterior = ignorePlayer;
+            _contactPlayer = Player.main;
         }
 
         private static Transform FindChildRecursive(Transform parent, string name)
@@ -388,7 +406,7 @@ namespace AlfaSubMod.Assets
                     dllDir,
                     Path.Combine(dllDir, "Assets"),
                     Path.Combine(dllDir, "assets_ready"),
-                    @"C:\gemini2\AlfaSubMod\unity\assets_ready"
+                    @"C:\gemini2\AlfaSubMod_Next\unity\assets_ready"
                 };
 
                 for (int i = 0; i < candidates.Length; i++)
@@ -709,6 +727,9 @@ namespace AlfaSubMod.Assets
             rig.PrawnOuterPetalRight = rig.FindNode("Pivot_Prawn_Drop_Hatch_Petal_R");
             rig.PrawnInnerBlastGate = rig.FindNode("Pivot_Prawn_Inner_Blast_Gate");
             rig.ReactorTunnelVaultGate = rig.FindNode("Pivot_Reactor_Tunnel_Vault_Gate");
+            rig.AirlockC09FwdLeft = rig.FindNode("Pivot_Airlock_C09_Fwd_L");
+            rig.AirlockC09FwdRight = rig.FindNode("Pivot_Airlock_ReactorPrawn_Fwd");
+            rig.AirlockC09AftRight = rig.FindNode("Pivot_Airlock_C09_Aft_R");
         }
 
         private static Transform FindDescendantEndingWith(Transform root, string suffix)
@@ -825,7 +846,7 @@ namespace AlfaSubMod.Assets
                 CreateMount(mountsRoot, "Ladder_02_MidFwd", new Vector3(+1.85f, -1.20f, 8.20f)),
                 CreateMount(mountsRoot, "Ladder_03_AftWarehouse", new Vector3(-2.37f, -1.20f, -9.50f)),
                 CreateMount(mountsRoot, "Ladder_04_ReactorBulkhead", new Vector3(-1.70f, -1.20f, -12.55f)),
-                CreateMount(mountsRoot, "Ladder_05_PrawnCatwalk", new Vector3(-1.55f, -1.05f, -24.30f)),
+                CreateMount(mountsRoot, "Ladder_05_PrawnCatwalk", new Vector3(0.00f, -1.78f, -24.76f)),
                 CreateMount(mountsRoot, "Ladder_06_ConningTower", new Vector3(-0.52f, 2.00f, 9.70f)),
             };
 
@@ -904,13 +925,11 @@ namespace AlfaSubMod.Assets
                 CreateFloodlightBeamCone(flStbd.transform, "FloodlightBeamCone_Stbd"),
             };
 
-            // 2. Balanced Alterra Interior Lighting (NO duplicate red light objects — prevents pink bloom!)
+            // 2. NEXT-17: Cozy Warm-White / Warm-Gold Alterra Interior Lighting (~3350K across all compartments!)
             //    Silent Running dynamically transitions these exact lights to deep crimson #E61410.
-            // GI2-18: Cool Alterra porcelain-white bridge lighting (replaces warm seabed-bounced tan cast on Bridge ceiling in 13/15/23!)
-            Color alterraWhite = new Color(0.89f, 0.95f, 1.0f);
-            Color bridgeCyan = new Color(0.82f, 0.94f, 1.0f);
-            // VIS5-09: Cool clinical white warehouse aisle light so foreground KUKA arm gleams crisp white!
-            Color warehouseWhite = new Color(0.88f, 0.94f, 1.0f);
+            Color alterraWhite = new Color(1.00f, 0.89f, 0.74f);
+            Color bridgeCyan = new Color(1.00f, 0.91f, 0.78f);
+            Color warehouseWhite = new Color(1.00f, 0.88f, 0.72f);
             Color emeraldKeel = new Color(0.06f, 0.85f, 0.38f);
 
             rig.InteriorLights = new[]
@@ -935,7 +954,7 @@ namespace AlfaSubMod.Assets
             rig.CacheBaseInteriorLighting();
 
             // 3. Dedicated Hero Compartment Accent Lights (Restrained Reactor Cherenkov Cobalt & Prawn Moonpool Caustics)
-            rig.ReactorCherenkovLight = AddPoint("HeroLight_ReactorCherenkov", new Vector3(0f, -0.25f, -16.0f), new Color(0.18f, 0.52f, 0.85f), 0.45f, 4.5f, enabledByDefault: true);
+            rig.ReactorCherenkovLight = AddPoint("HeroLight_ReactorCherenkov", new Vector3(0f, -0.25f, -16.0f), new Color(0.18f, 0.52f, 0.85f), 0.45f, 2.50f, enabledByDefault: true);
             rig.PrawnBayCausticLight = AddPoint("HeroLight_PrawnMoonpoolCaustics", new Vector3(0f, -1.95f, -23.0f), new Color(0.08f, 0.86f, 0.94f), 1.6f, 8.5f, enabledByDefault: true);
         }
 

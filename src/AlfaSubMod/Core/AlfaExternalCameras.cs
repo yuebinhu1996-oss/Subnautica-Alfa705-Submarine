@@ -16,7 +16,18 @@ namespace AlfaSubMod.Core
     /// </summary>
     internal sealed class AlfaExtCamNightVisionDriver : MonoBehaviour
     {
-        public bool NightVisionActive;
+        private bool _nightVisionActive;
+        public bool NightVisionActive
+        {
+            get => _nightVisionActive;
+            set
+            {
+                _nightVisionActive = value;
+                // A disabled image effect avoids allocating/blitting an intermediate
+                // frame for CAM-03 when the reverse feed is using natural light.
+                if (enabled != value) enabled = value;
+            }
+        }
         public Light CameraFillLight;
 
         private Color _savedAmbientLight;
@@ -456,6 +467,17 @@ namespace AlfaSubMod.Core
             {
                 PlaceTacticalReconPing(active.CameraComponent);
             }
+            if (Input.GetKeyDown(KeyCode.G) && _sub != null && _sub.ARDomeController != null)
+            {
+                _sub.ARDomeController.TriggerAesaSonarPulse();
+            }
+
+            // [NEXT-45 + NEXT-46] Keep external camera free of motion blur & synced with vanilla Cyclops SonarScreenFX
+            SuppressMainCameraScreenMotionBlur(true);
+            DisableCameraMotionBlurAndGhosting(active.CameraComponent);
+            bool subSonarActive = _sub != null && _sub.ARDomeController != null && _sub.ARDomeController.IsSonarPulseActive;
+            float subSonarProg = (_sub != null && _sub.ARDomeController != null) ? _sub.ARDomeController.SonarPulseProgress : -1f;
+            SyncCyclopsSonarFxToCamera(active.CameraComponent, subSonarActive, subSonarProg);
 
             // Smooth mouse pan & tilt (cancels recentering if moved manually)
             float mx = Input.GetAxis("Mouse X") * PanSensitivity;
@@ -733,14 +755,14 @@ namespace AlfaSubMod.Core
             _reconPingGo.transform.position = targetPt;
             _reconPingInstance.SetLabel(AlfaLoc.Pick(
                 $"ALFA-705 RECON WAYPOINT ({Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m)",
-                $"阿尔法-705 光学侦察信标 ({Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m)"));
+                $"阿尔法-705 光学侦察信标 ({Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m)", $"РАЗВЕДМАЯК «АЛЬФА-705» ({Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))} м)"));
             _reconPingInstance.visible = true;
             try { PingManager.NotifyRename(_reconPingInstance); } catch { }
 
             AlfaSoundscapeHarvester.PlaySonarPingUi(transform.position);
             ErrorMessage.AddMessage(AlfaLoc.Pick(
                 $"[ALFA-705] Tactical recon beacon placed at {dist:0}m (Depth {Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m).",
-                $"[阿尔法-705] 已在前方 {dist:0}m 处投放战术侦察信标（水深 {Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m）。"));
+                $"[阿尔法-705] 已在前方 {dist:0}m 处投放战术侦察信标（水深 {Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))}m）。", $"[АЛЬФА-705] Разведывательный маяк установлен в {dist:0} м. Глубина: {Mathf.Max(0, Mathf.RoundToInt(-targetPt.y))} м."));
             return true;
         }
 
@@ -785,9 +807,10 @@ namespace AlfaSubMod.Core
                 targetCam.backgroundColor = mainCam.backgroundColor;
                 targetCam.allowHDR = mainCam.allowHDR;
                 targetCam.allowMSAA = mainCam.allowMSAA;
-                if (mainCam.layerCullDistances != null && mainCam.layerCullDistances.Length == 32)
+                float[] distances = mainCam.layerCullDistances;
+                if (distances != null && distances.Length == 32)
                 {
-                    targetCam.layerCullDistances = mainCam.layerCullDistances;
+                    targetCam.layerCullDistances = distances;
                     targetCam.layerCullSpherical = mainCam.layerCullSpherical;
                 }
 
@@ -828,6 +851,177 @@ namespace AlfaSubMod.Core
                     wsc.SetVisible(true);
                     wsc.enabled = true;
                 }
+
+                // [NEXT-45] Ensure all secondary RenderTexture / Surveillance cameras NEVER inherit MotionBlur or TAA ghosting
+                DisableCameraMotionBlurAndGhosting(targetCam);
+            }
+            catch { }
+        }
+
+        private static bool _savedPostFxCaptured;
+        private static bool _postFxCurrentlySuppressed;
+        private static bool _origMotionBlurEnabled;
+        private static bool _origAaEnabled;
+        private static UnityEngine.PostProcessing.AntialiasingModel.Settings _origAaSettings;
+        private static UnityEngine.PostProcessing.PostProcessingProfile _trackedMainProfile;
+
+        /// <summary>
+        /// [NEXT-45] Eliminates Motion Blur, DepthMotionVectors smearing, and TAA history-buffer ghosting
+        /// on any secondary RenderTexture or surveillance camera (AR Dome Portal, Panoramic, External Cameras, Reverse PiP).
+        /// </summary>
+        public static void DisableCameraMotionBlurAndGhosting(Camera targetCam)
+        {
+            if (targetCam == null) return;
+            try
+            {
+                targetCam.allowDynamicResolution = false;
+                targetCam.depthTextureMode &= ~DepthTextureMode.MotionVectors;
+
+                var uwePp = targetCam.GetComponent<UwePostProcessingManager>();
+                if (uwePp != null && uwePp.enabled)
+                {
+                    uwePp.enabled = false;
+                }
+
+                var ppBeh = targetCam.GetComponent<UnityEngine.PostProcessing.PostProcessingBehaviour>();
+                if (ppBeh != null && ppBeh.enabled)
+                {
+                    ppBeh.enabled = false;
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// [NEXT-45] Suppresses shutter Motion Blur &amp; TAA temporal ghosting on MainCamera while the player is inside
+        /// or piloting ALFA-705 so the AR Dome panoramic screen and all cabin WorldSpace displays remain razor-sharp
+        /// during high-speed maneuvers and rapid mouse look, restoring user settings cleanly when exiting outside.
+        /// </summary>
+        public static void SuppressMainCameraScreenMotionBlur(bool suppress)
+        {
+            try
+            {
+                Camera mainCam = MainCamera.camera != null ? MainCamera.camera : Camera.main;
+                if (mainCam == null) return;
+
+                var ppBeh = mainCam.GetComponent<UnityEngine.PostProcessing.PostProcessingBehaviour>();
+                var profile = ppBeh != null ? ppBeh.profile : UwePostProcessingManager.currentProfile;
+                if (profile == null) return;
+
+                if (suppress)
+                {
+                    if (!_savedPostFxCaptured || _trackedMainProfile != profile)
+                    {
+                        _trackedMainProfile = profile;
+                        _origMotionBlurEnabled = profile.motionBlur != null && profile.motionBlur.enabled;
+                        _origAaEnabled = profile.antialiasing != null && profile.antialiasing.enabled;
+                        if (profile.antialiasing != null)
+                        {
+                            _origAaSettings = profile.antialiasing.settings;
+                        }
+                        _savedPostFxCaptured = true;
+                    }
+
+                    if (profile.motionBlur != null && profile.motionBlur.enabled)
+                    {
+                        profile.motionBlur.enabled = false;
+                    }
+
+                    if (profile.antialiasing != null && profile.antialiasing.enabled)
+                    {
+                        var aa = profile.antialiasing.settings;
+                        if (aa.method == UnityEngine.PostProcessing.AntialiasingModel.Method.Taa)
+                        {
+                            aa.method = UnityEngine.PostProcessing.AntialiasingModel.Method.Fxaa;
+                            profile.antialiasing.settings = aa;
+                        }
+                    }
+
+                    mainCam.depthTextureMode &= ~DepthTextureMode.MotionVectors;
+                    _postFxCurrentlySuppressed = true;
+                }
+                else if (_postFxCurrentlySuppressed && _savedPostFxCaptured && _trackedMainProfile == profile)
+                {
+                    if (profile.motionBlur != null)
+                    {
+                        profile.motionBlur.enabled = _origMotionBlurEnabled;
+                    }
+                    if (profile.antialiasing != null)
+                    {
+                        profile.antialiasing.enabled = _origAaEnabled;
+                        profile.antialiasing.settings = _origAaSettings;
+                    }
+                    _postFxCurrentlySuppressed = false;
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>
+        /// [NEXT-46] Synchronizes Subnautica's genuine Cyclops <see cref="SonarScreenFX"/> topographic contour wireframe
+        /// shader &amp; live <c>_SonarPingDistance</c> parameter from <see cref="SNCameraRoot"/>/<see cref="MainCamera"/>
+        /// onto any secondary ocean rendering camera (AR Dome <c>OceanPortalCamera</c>, <c>ARPanoramicCamera</c>, or External Cameras).
+        /// </summary>
+        public static void SyncCyclopsSonarFxToCamera(Camera targetCam, bool sonarActive, float normalizedProgress)
+        {
+            if (targetCam == null) return;
+            try
+            {
+                Camera mainCam = (SNCameraRoot.main != null && SNCameraRoot.main.mainCamera != null)
+                    ? SNCameraRoot.main.mainCamera
+                    : (MainCamera.camera != null ? MainCamera.camera : Camera.main);
+                SonarScreenFX mainFx = mainCam != null ? mainCam.GetComponent<SonarScreenFX>() : null;
+                SonarScreenFX targetFx = targetCam.GetComponent<SonarScreenFX>();
+
+                bool mainPinging = mainFx != null && mainFx.enabled && mainFx.pingDistance <= 1.0f;
+                bool wantActive = (sonarActive && normalizedProgress >= 0f && normalizedProgress <= 1.0f) || mainPinging;
+
+                if (!wantActive)
+                {
+                    if (targetFx != null && targetFx.enabled)
+                    {
+                        targetFx.enabled = false;
+                    }
+                    return;
+                }
+
+                Shader sonarShader = (mainFx != null && mainFx._shader != null)
+                    ? mainFx._shader
+                    : Shader.Find("Hidden/SonarScreenFX");
+                if (sonarShader == null) return;
+
+                if (targetFx == null)
+                {
+                    bool wasGoActive = targetCam.gameObject.activeSelf;
+                    if (wasGoActive) targetCam.gameObject.SetActive(false);
+                    targetFx = targetCam.gameObject.AddComponent<SonarScreenFX>();
+                    targetFx._shader = sonarShader;
+                    targetFx.waveDuration = mainFx != null && mainFx.waveDuration > 0.1f ? mainFx.waveDuration : 5.0f;
+                    targetFx.pingDistanceShaderID = Shader.PropertyToID("_SonarPingDistance");
+                    targetFx.enabled = false;
+                    if (wasGoActive) targetCam.gameObject.SetActive(true);
+                }
+                else
+                {
+                    if (targetFx._shader == null) targetFx._shader = sonarShader;
+                    if (targetFx.pingDistanceShaderID == 0) targetFx.pingDistanceShaderID = Shader.PropertyToID("_SonarPingDistance");
+                }
+
+                targetCam.depthTextureMode |= DepthTextureMode.Depth;
+                if (targetCam.farClipPlane < 450f)
+                {
+                    targetCam.farClipPlane = 450f;
+                }
+
+                float pingDist = mainPinging ? Mathf.Clamp01(mainFx.pingDistance) : Mathf.Clamp01(normalizedProgress);
+                // Enable BEFORE assigning pingDistance because SonarScreenFX.OnEnable() resets pingDistance = 0f!
+                if (!targetFx.enabled)
+                {
+                    targetFx.enabled = true;
+                }
+                targetFx.pingDistance = pingDist;
+                Shader.SetGlobalFloat(targetFx.pingDistanceShaderID, pingDist);
+                WaterscapeVolumeOnCamera.doWaterFogCullingAdjustments = false;
             }
             catch { }
         }
@@ -883,16 +1077,16 @@ namespace AlfaSubMod.Core
             bool spotActuallyOn = spotOn && !silent;
 
             string locCamName = idx == 0
-                ? AlfaLoc.Pick("CAM-01 CONNING TOWER DORSAL", "CAM-01 指挥围壳背脊全景")
+                ? AlfaLoc.Pick("CAM-01 CONNING TOWER DORSAL", "CAM-01 指挥围壳背脊全景", "КАМ-01 • ВЕРХ РУБКИ")
                 : idx == 1
-                    ? AlfaLoc.Pick("CAM-02 VENTRAL KEEL", "CAM-02 舰腹龙骨与补给井")
-                    : AlfaLoc.Pick("CAM-03 STERN 6-PUMP-JET", "CAM-03 舰尾六组矢量泵喷");
+                    ? AlfaLoc.Pick("CAM-02 VENTRAL KEEL", "CAM-02 舰腹龙骨与补给井", "КАМ-02 • ПОД КИЛЕМ")
+                    : AlfaLoc.Pick("CAM-03 STERN 6-PUMP-JET", "CAM-03 舰尾六组矢量泵喷", "КАМ-03 • КОРМОВЫЕ ВОДОМЁТЫ");
 
             string rngStr = HasValidLaserHit
-                ? AlfaLoc.Pick($"RNG {CurrentLaserRangeMeters:0}m", $"测距 {CurrentLaserRangeMeters:0}m")
-                : AlfaLoc.Pick("RNG ---", "测距 ---");
+                ? AlfaLoc.Pick($"RNG {CurrentLaserRangeMeters:0}m", $"测距 {CurrentLaserRangeMeters:0}m", $"ДАЛЬН. {CurrentLaserRangeMeters:0} м")
+                : AlfaLoc.Pick("RNG ---", "测距 ---", "ДАЛЬН. ---");
             string nvgStr = IsNightVisionEnabled
-                ? AlfaLoc.Pick("  •  NVG ON", "  •  微光夜视")
+                ? AlfaLoc.Pick("  •  NVG ON", "  •  微光夜视", "  •  НОЧНОЕ ВИДЕНИЕ")
                 : string.Empty;
 
             if (_worldHudTitleText != null)
@@ -906,14 +1100,14 @@ namespace AlfaSubMod.Core
                 AlfaVanillaUiTheme.ApplyTmpFont(_worldHudMetaText);
                 _worldHudMetaText.text = AlfaLoc.Pick(
                     $"DEPTH {depthM}m  •  HDG {hdgDeg:000}°  •  {rngStr}  •  ZOOM {zoomFactor:0.0}×  •  LIGHT {(spotActuallyOn ? "ON" : "OFF")}",
-                    $"水深 {depthM}m  •  航向 {hdgDeg:000}°  •  {rngStr}  •  变焦 {zoomFactor:0.0}×  •  补光 {(spotActuallyOn ? "开" : "关")}");
+                    $"水深 {depthM}m  •  航向 {hdgDeg:000}°  •  {rngStr}  •  变焦 {zoomFactor:0.0}×  •  补光 {(spotActuallyOn ? "开" : "关")}", $"ГЛУБ. {depthM} м  •  КУРС {hdgDeg:000}°  •  {rngStr}  •  ЗУМ {zoomFactor:0.0}×  •  СВЕТ {(spotActuallyOn ? "ВКЛ." : "ВЫКЛ.")}");
             }
             if (_worldHudFooterText != null)
             {
                 AlfaVanillaUiTheme.ApplyTmpFont(_worldHudFooterText);
                 _worldHudFooterText.text = AlfaLoc.Pick(
                     "[Q/E] Cam  •  [Scroll] Zoom  •  [C] Center  •  [N] Night Vision  •  [M/MMB] Ping  •  [F] Light  •  [ESC] Exit",
-                    "[Q/E] 切机位  •  [滚轮] 阻尼变焦  •  [C] 云台回中  •  [N] 微光夜视  •  [M/中键] 侦察标点  •  [F] 探照灯  •  [ESC] 退出");
+                    "[Q/E] 切机位  •  [滚轮] 阻尼变焦  •  [C] 云台回中  •  [N] 微光夜视  •  [M/中键] 侦察标点  •  [F] 探照灯  •  [ESC] 退出", "[Q/E] Камера  •  [Колесо] Масштаб  •  [C] Центр  •  [N] Ночное зрение  •  [M/СКМ] Метка  •  [F] Свет  •  [Esc] Выход");
             }
 
             // Rotate compass arrow smoothly relative to submarine forward (-(camYaw - subYaw)), matching uGUI_CameraCyclops.SetDirection
@@ -1130,7 +1324,7 @@ namespace AlfaSubMod.Core
             _worldHudTitleText = AlfaVanillaUiTheme.CreateTmpText(
                 titleCap,
                 "TitleText",
-                "CAM-01 CONNING TOWER DORSAL",
+                string.Empty,
                 22f,
                 AlfaVanillaUiTheme.TextBright,
                 TextAlignmentOptions.Left,
@@ -1152,7 +1346,7 @@ namespace AlfaSubMod.Core
             _worldHudMetaText = AlfaVanillaUiTheme.CreateTmpText(
                 metaCap,
                 "MetaText",
-                "DEPTH 0m   •   HDG 000°   •   ZOOM 1.0×   •   FLOODLIGHT ON",
+                string.Empty,
                 19f,
                 AlfaVanillaUiTheme.TextCyan,
                 TextAlignmentOptions.Center,
@@ -1216,7 +1410,7 @@ namespace AlfaSubMod.Core
             _worldHudFooterText = AlfaVanillaUiTheme.CreateTmpText(
                 footerCap,
                 "FooterText",
-                "[Q / E] Switch Camera   •   [Scroll] Zoom   •   [LMB / F] Floodlight   •   [RMB / ESC] Exit",
+                string.Empty,
                 17f,
                 AlfaVanillaUiTheme.TextMuted,
                 TextAlignmentOptions.Center,

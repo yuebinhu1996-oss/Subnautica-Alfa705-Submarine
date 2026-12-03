@@ -1,20 +1,18 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
-using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 using AlfaSubMod.Assets;
 using AlfaSubMod.Core;
 
 namespace AlfaSubMod.Modules
 {
     /// <summary>
-    /// [B2-08 + A2-06] 双载具专用对接舱控制器：
+    /// [B2-08 + A2-06 + NEXT-35] 双载具专用对接舱控制器：
     /// - 腹部中后段独立海蛾号磁吸耐压对接舱（Ventral Seamoth Magnetic Cradle, Z=-6.50m, Y=-4.15m）
     /// - 深渊耐压壳体庇护（Docked Crush-Depth Immunity：锁紧期间禁用海蛾号 CrushDamage，出舱恢复）
     /// - 核电网自动快充（25 E/s，切伦科夫余热联产模块激活时 60 E/s）与自动维修
-    /// - 下层走廊旁 (1.35f, -1.05f, -6.50f) WorldSpace uGUI 小屏 + Interact_SeamothBayLaunch 一键登机平稳脱钩释放
+    /// - NEXT-35：彻底移除下层仓储区储物柜 #26 前方悬空穿插的旧版 `Alfa_SeamothBayWallHUD` / `Interact_SeamothBayLaunch` 悬浮小面板
     /// - 与尾部球形海虾舱（PrawnSphericalBayController）协同同步 DockedPrawn 引用
     /// </summary>
     public class DualDockingBayController : MonoBehaviour
@@ -39,7 +37,6 @@ namespace AlfaSubMod.Modules
         public static readonly Vector3 VentralApproachLocal = new Vector3(0f, -4.55f, -6.50f);
         public static readonly Vector3 VentralCradleLockedLocal = new Vector3(0f, -4.15f, -6.50f);
         public static readonly Vector3 InteriorSafeCorridorSpawnLocal = new Vector3(0f, -1.05f, -5.50f);
-        public static readonly Vector3 LaunchTerminalLocal = new Vector3(1.35f, -1.05f, -6.50f);
 
         [Header("Seamoth Dedicated Bay")]
         public Transform seamothDockPoint;
@@ -60,7 +57,6 @@ namespace AlfaSubMod.Modules
         public int SeamothDockedCountTotal { get; private set; }
         public int SeamothUndockedCountTotal { get; private set; }
 
-        private AlfaSubController _subController;
         private AlfaInteriorController _interiorController;
         private NuclearPowerGridSystem _powerGrid;
         private UpgradeConsoleSystem _upgradeConsole;
@@ -74,31 +70,13 @@ namespace AlfaSubMod.Modules
         private float _captureTimer;
         private float _approachScanTimer;
         private float _undockCooldownTimer;
-        private float _hudRefreshTimer;
         private bool _initialized;
-        private bool _lastSyncedLangZh;
-        private bool _hasSyncedHudOnce;
 
         private readonly List<CrushDamage> _disabledCrushComponents = new List<CrushDamage>(2);
         private readonly RaycastHit[] _seabedCheckHits = new RaycastHit[16];
         private Material _cradleTitaniumMat;
         private Material _cradleDarkMat;
         private Material _cradleCyanGlowMat;
-        private Renderer[] _cradleClampPadRenderers;
-
-        // WorldSpace uGUI Launch Terminal widgets at (1.35f, -1.05f, -6.50f)
-        private Collider _launchTerminalCollider;
-        private TextMeshProUGUI _uiHeaderTitle;
-        private Image _uiStatePillBg;
-        private TextMeshProUGUI _uiStatePillText;
-        private Image _uiSeamothIcon;
-        private Image _uiIconRing;
-        private TextMeshProUGUI _uiHullLabel;
-        private Image _uiHullBarFill;
-        private TextMeshProUGUI _uiPowerLabel;
-        private Image _uiPowerBarFill;
-        private TextMeshProUGUI _uiShieldBadgeText;
-        private TextMeshProUGUI _uiFooterPromptText;
 
         private void Awake()
         {
@@ -110,7 +88,6 @@ namespace AlfaSubMod.Modules
             if (_initialized) return;
             _initialized = true;
 
-            _subController = GetComponent<AlfaSubController>();
             _interiorController = GetComponent<AlfaInteriorController>();
             _powerGrid = GetComponent<NuclearPowerGridSystem>() ?? GetComponentInChildren<NuclearPowerGridSystem>(true);
             _upgradeConsole = GetComponent<UpgradeConsoleSystem>() ?? GetComponentInChildren<UpgradeConsoleSystem>(true);
@@ -118,9 +95,8 @@ namespace AlfaSubMod.Modules
 
             EnsureSeamothBayAnchorsAndTrigger();
             BuildVentralMagneticCradleVisual();
-            BuildInteriorLaunchTerminalAndUgui();
+            CleanupLegacyFloatingSeamothPanel();
             SyncSiblingPrawnReferences();
-            RefreshLaunchTerminalHud(force: true);
         }
 
         private void EnsureSeamothBayAnchorsAndTrigger()
@@ -181,10 +157,9 @@ namespace AlfaSubMod.Modules
             CreateVisualPart(root.transform, "HoloCradle_StbdSaddle", PrimitiveType.Cube,
                 new Vector3(+0.92f, -0.10f, 0f), new Vector3(0f, 0f, -24f), new Vector3(0.22f, 0.12f, 2.20f), _cradleTitaniumMat);
 
-            _cradleClampPadRenderers = new Renderer[2];
-            _cradleClampPadRenderers[0] = CreateVisualPart(root.transform, "HoloCradle_MagRail_Port", PrimitiveType.Cube,
+            CreateVisualPart(root.transform, "HoloCradle_MagRail_Port", PrimitiveType.Cube,
                 new Vector3(-0.84f, -0.17f, 0f), new Vector3(0f, 0f, 24f), new Vector3(0.08f, 0.04f, 1.96f), _cradleCyanGlowMat);
-            _cradleClampPadRenderers[1] = CreateVisualPart(root.transform, "HoloCradle_MagRail_Stbd", PrimitiveType.Cube,
+            CreateVisualPart(root.transform, "HoloCradle_MagRail_Stbd", PrimitiveType.Cube,
                 new Vector3(+0.84f, -0.17f, 0f), new Vector3(0f, 0f, -24f), new Vector3(0.08f, 0.04f, 1.96f), _cradleCyanGlowMat);
 
             AlfaVanillaReuseLibrary.RebindToSubSkyApplier(root, transform);
@@ -216,256 +191,22 @@ namespace AlfaSubMod.Modules
             return r;
         }
 
-        private void BuildInteriorLaunchTerminalAndUgui()
+        /// <summary>
+        /// NEXT-35: Completely removes the floating "Ventral Seamoth Magnetic Bay" WorldSpace uGUI panel
+        /// and interactable box previously spawned at (1.35f, -1.05f, -6.50f) in front of Locker #26.
+        /// </summary>
+        private void CleanupLegacyFloatingSeamothPanel()
         {
-            // 1. LayerID.Useable interactable target at (1.35f, -1.05f, -6.50f) facing center aisle (-X)
-            Transform existingInteract = transform.Find("Interact_SeamothBayLaunch");
-            GameObject interactGo = existingInteract != null ? existingInteract.gameObject : new GameObject("Interact_SeamothBayLaunch");
-            interactGo.transform.SetParent(transform, false);
-            interactGo.transform.localPosition = LaunchTerminalLocal;
-            interactGo.transform.localRotation = Quaternion.Euler(0f, -90f, 0f);
-
-            BoxCollider col = interactGo.GetComponent<BoxCollider>() ?? interactGo.AddComponent<BoxCollider>();
-            col.size = new Vector3(0.56f, 0.42f, 0.14f);
-            NuclearPowerGridSystem.ConfigureInteractableCollider(interactGo, col);
-            _launchTerminalCollider = col;
-
-            var handTarget = interactGo.GetComponent<AlfaActionHandTarget>() ?? interactGo.AddComponent<AlfaActionHandTarget>();
-            handTarget.iconType = HandReticle.IconType.Interact;
-            handTarget.dynamicHoverText = () =>
+            Transform legacyHud = transform.Find("Alfa_SeamothBayWallHUD");
+            if (legacyHud != null)
             {
-                if (DockedSeamoth != null && State == SeamothBayState.DockedShielded)
-                {
-                    return AlfaLoc.Pick("Board & Launch Docked Seamoth", "登机并释放海蛾号");
-                }
-                if (_capturingSeamoth != null || State == SeamothBayState.MagneticCapturing)
-                {
-                    return AlfaLoc.Pick("Ventral Seamoth Cradle: Magnetic Locking...", "腹部海蛾号泊位：正在磁吸锁紧...");
-                }
-                return AlfaLoc.Pick("Ventral Seamoth Magnetic Bay (Empty)", "腹部海蛾号耐压对接舱（空置）");
-            };
-            handTarget.dynamicSubscript = () =>
-            {
-                if (DockedSeamoth != null)
-                {
-                    GetSeamothTelemetry01(DockedSeamoth, out float hp01, out float pwr01);
-                    return AlfaLoc.Pick(
-                        $"HP {Mathf.RoundToInt(hp01 * 100f)}%  •  Power {Mathf.RoundToInt(pwr01 * 100f)}%  •  Crush-Depth Shielding Active",
-                        $"耐久 {Mathf.RoundToInt(hp01 * 100f)}%  •  电量 {Mathf.RoundToInt(pwr01 * 100f)}%  •  深渊耐压庇护已激活");
-                }
-                return AlfaLoc.Pick(
-                    "Pilot Seamoth within 5.2m beneath mid-aft keel to auto-dock",
-                    "驾驶海蛾号靠近艇腹中后段 5.2 米内自动磁吸停靠");
-            };
-            handTarget.onClickAction = OnLaunchTerminalClicked;
-
-            // 2. Compact Alterra WorldSpace uGUI Console Screen (520x360px -> 0.52m x 0.36m)
-            if (transform.Find("Alfa_SeamothBayWallHUD") != null) return;
-
-            var mountGo = new GameObject("Alfa_SeamothBayWallHUD");
-            mountGo.transform.SetParent(transform, false);
-            mountGo.transform.localPosition = LaunchTerminalLocal;
-            mountGo.transform.localRotation = Quaternion.Euler(0f, -90f, 0f);
-
-            var canvasGo = new GameObject("SeamothBay_WorldSpaceCanvas");
-            canvasGo.transform.SetParent(mountGo.transform, false);
-            canvasGo.transform.localPosition = new Vector3(0f, 0f, +0.012f);
-            canvasGo.transform.localRotation = Quaternion.Euler(0f, 180f, 0f);
-            canvasGo.transform.localScale = Vector3.one * 0.001f;
-
-            var canvas = canvasGo.AddComponent<Canvas>();
-            canvas.renderMode = RenderMode.WorldSpace;
-            canvas.overrideSorting = true;
-            canvas.sortingOrder = 5;
-
-            var cg = canvasGo.AddComponent<CanvasGroup>();
-            cg.interactable = false;
-            cg.blocksRaycasts = false;
-            cg.alpha = 1f;
-
-            RectTransform canvasRt = canvasGo.GetComponent<RectTransform>();
-            canvasRt.sizeDelta = new Vector2(520f, 360f);
-
-            Image frameFill = AlfaVanillaUiTheme.CreateAlterraGlassCard(
-                canvasRt, "AlterraScreenFrame",
-                new Color(0.018f, 0.090f, 0.145f, 0.98f), AlfaVanillaUiTheme.RimCyan,
-                out _, raycastTarget: false);
-            RectTransform frameRt = frameFill.rectTransform;
-            frameRt.offsetMin = new Vector2(6f, 6f);
-            frameRt.offsetMax = new Vector2(-6f, -6f);
-
-            // Header bar
-            Image hdrFill = AlfaVanillaUiTheme.CreateAlterraGlassCard(
-                frameRt, "HeaderBar",
-                AlfaVanillaUiTheme.HeaderBarFill, AlfaVanillaUiTheme.RimDim,
-                out _, raycastTarget: false);
-            RectTransform hdrRt = hdrFill.rectTransform;
-            hdrRt.anchorMin = new Vector2(0f, 1f);
-            hdrRt.anchorMax = new Vector2(1f, 1f);
-            hdrRt.pivot = new Vector2(0.5f, 1f);
-            hdrRt.anchoredPosition = new Vector2(0f, -8f);
-            hdrRt.sizeDelta = new Vector2(-16f, 52f);
-
-            _uiHeaderTitle = AlfaVanillaUiTheme.CreateTmpText(
-                hdrRt, "Title", "VENTRAL SEAMOTH BAY",
-                16.5f, AlfaVanillaUiTheme.TextCyan,
-                TextAlignmentOptions.MidlineLeft, FontStyles.Bold, raycastTarget: false);
-            _uiHeaderTitle.rectTransform.offsetMin = new Vector2(14f, 0f);
-            _uiHeaderTitle.rectTransform.offsetMax = new Vector2(-138f, 0f);
-
-            var pillGo = new GameObject("StatePill");
-            pillGo.transform.SetParent(hdrRt, false);
-            RectTransform pillRt = pillGo.AddComponent<RectTransform>();
-            pillRt.anchorMin = new Vector2(1f, 0.5f);
-            pillRt.anchorMax = new Vector2(1f, 0.5f);
-            pillRt.pivot = new Vector2(1f, 0.5f);
-            pillRt.anchoredPosition = new Vector2(-10f, 0f);
-            pillRt.sizeDelta = new Vector2(120f, 34f);
-            _uiStatePillBg = pillGo.AddComponent<Image>();
-            _uiStatePillBg.sprite = AlfaVanillaUiTheme.GetPillSprite();
-            _uiStatePillBg.type = Image.Type.Sliced;
-            _uiStatePillBg.color = AlfaVanillaUiTheme.CardIdleFill;
-            _uiStatePillBg.raycastTarget = false;
-
-            _uiStatePillText = AlfaVanillaUiTheme.CreateTmpText(
-                pillRt, "PillLabel", "STANDBY",
-                14f, AlfaVanillaUiTheme.TextMuted,
-                TextAlignmentOptions.Center, FontStyles.Bold, raycastTarget: false);
-
-            // Left Seamoth Icon Emblem
-            var iconRoot = new GameObject("SeamothEmblem");
-            iconRoot.transform.SetParent(frameRt, false);
-            RectTransform iconRootRt = iconRoot.AddComponent<RectTransform>();
-            iconRootRt.anchorMin = new Vector2(0f, 0.5f);
-            iconRootRt.anchorMax = new Vector2(0f, 0.5f);
-            iconRootRt.pivot = new Vector2(0f, 0.5f);
-            iconRootRt.anchoredPosition = new Vector2(18f, -4f);
-            iconRootRt.sizeDelta = new Vector2(142f, 142f);
-
-            var ringGo = new GameObject("Ring");
-            ringGo.transform.SetParent(iconRootRt, false);
-            RectTransform ringRt = ringGo.AddComponent<RectTransform>();
-            ringRt.anchorMin = Vector2.zero;
-            ringRt.anchorMax = Vector2.one;
-            ringRt.offsetMin = Vector2.zero;
-            ringRt.offsetMax = Vector2.zero;
-            _uiIconRing = ringGo.AddComponent<Image>();
-            _uiIconRing.sprite = AlfaVanillaUiTheme.GetRadialRingSprite();
-            _uiIconRing.color = AlfaVanillaUiTheme.RimDim;
-            _uiIconRing.preserveAspect = true;
-            _uiIconRing.raycastTarget = false;
-
-            var mothGo = new GameObject("SeamothSprite");
-            mothGo.transform.SetParent(iconRootRt, false);
-            RectTransform mothRt = mothGo.AddComponent<RectTransform>();
-            mothRt.anchorMin = new Vector2(0.5f, 0.5f);
-            mothRt.anchorMax = new Vector2(0.5f, 0.5f);
-            mothRt.sizeDelta = new Vector2(96f, 96f);
-            _uiSeamothIcon = mothGo.AddComponent<Image>();
-            _uiSeamothIcon.sprite = AlfaVanillaUiTheme.GetTechSprite(TechType.Seamoth);
-            _uiSeamothIcon.preserveAspect = true;
-            _uiSeamothIcon.raycastTarget = false;
-
-            // Right telemetry bars (Hull + Power + Crush Shielding pill)
-            BuildHorizontalBarRow(frameRt, "HullRow", new Vector2(176f, 38f), out _uiHullLabel, out _uiHullBarFill);
-            BuildHorizontalBarRow(frameRt, "PowerRow", new Vector2(176f, -18f), out _uiPowerLabel, out _uiPowerBarFill);
-
-            _uiShieldBadgeText = AlfaVanillaUiTheme.CreateTmpText(
-                frameRt, "ShieldBadge", "CRUSH SHIELD STANDBY",
-                14.5f, AlfaVanillaUiTheme.TextCyan,
-                TextAlignmentOptions.MidlineLeft, FontStyles.Bold, raycastTarget: false);
-            _uiShieldBadgeText.rectTransform.anchorMin = new Vector2(0f, 0.5f);
-            _uiShieldBadgeText.rectTransform.anchorMax = new Vector2(1f, 0.5f);
-            _uiShieldBadgeText.rectTransform.pivot = new Vector2(0.5f, 0.5f);
-            _uiShieldBadgeText.rectTransform.offsetMin = new Vector2(176f, -86f);
-            _uiShieldBadgeText.rectTransform.offsetMax = new Vector2(-16f, -52f);
-
-            // Footer bar
-            Image ftrFill = AlfaVanillaUiTheme.CreateAlterraGlassCard(
-                frameRt, "FooterBar",
-                AlfaVanillaUiTheme.HeaderBarFill, AlfaVanillaUiTheme.RimDim,
-                out _, raycastTarget: false);
-            RectTransform ftrRt = ftrFill.rectTransform;
-            ftrRt.anchorMin = new Vector2(0f, 0f);
-            ftrRt.anchorMax = new Vector2(1f, 0f);
-            ftrRt.pivot = new Vector2(0.5f, 0f);
-            ftrRt.anchoredPosition = new Vector2(0f, 8f);
-            ftrRt.sizeDelta = new Vector2(-16f, 44f);
-
-            _uiFooterPromptText = AlfaVanillaUiTheme.CreateTmpText(
-                ftrRt, "FooterPrompt", "CLICK TO BOARD & LAUNCH SEAMOTH",
-                15f, AlfaVanillaUiTheme.TextCyan,
-                TextAlignmentOptions.Center, FontStyles.Bold, raycastTarget: false);
-        }
-
-        private static void BuildHorizontalBarRow(
-            RectTransform parent,
-            string name,
-            Vector2 leftOffset,
-            out TextMeshProUGUI labelOut,
-            out Image fillOut)
-        {
-            var holder = new GameObject(name);
-            holder.transform.SetParent(parent, false);
-            RectTransform rt = holder.AddComponent<RectTransform>();
-            rt.anchorMin = new Vector2(0f, 0.5f);
-            rt.anchorMax = new Vector2(1f, 0.5f);
-            rt.pivot = new Vector2(0f, 0.5f);
-            rt.offsetMin = new Vector2(leftOffset.x, leftOffset.y - 22f);
-            rt.offsetMax = new Vector2(-16f, leftOffset.y + 22f);
-
-            labelOut = AlfaVanillaUiTheme.CreateTmpText(
-                rt, "Label", "HULL  --%",
-                14.5f, AlfaVanillaUiTheme.TextBright,
-                TextAlignmentOptions.BottomLeft, FontStyles.Bold, raycastTarget: false);
-            labelOut.rectTransform.anchorMin = new Vector2(0f, 0.48f);
-            labelOut.rectTransform.anchorMax = new Vector2(1f, 1f);
-            labelOut.rectTransform.offsetMin = Vector2.zero;
-            labelOut.rectTransform.offsetMax = Vector2.zero;
-
-            var trackGo = new GameObject("Track");
-            trackGo.transform.SetParent(rt, false);
-            RectTransform trackRt = trackGo.AddComponent<RectTransform>();
-            trackRt.anchorMin = new Vector2(0f, 0f);
-            trackRt.anchorMax = new Vector2(1f, 0.42f);
-            trackRt.offsetMin = Vector2.zero;
-            trackRt.offsetMax = Vector2.zero;
-            Image trackImg = trackGo.AddComponent<Image>();
-            trackImg.sprite = AlfaVanillaUiTheme.GetRoundedPanelSprite();
-            trackImg.type = Image.Type.Sliced;
-            trackImg.color = new Color(0.015f, 0.075f, 0.120f, 0.95f);
-            trackImg.raycastTarget = false;
-
-            var fillGo = new GameObject("Fill");
-            fillGo.transform.SetParent(trackRt, false);
-            RectTransform fillRt = fillGo.AddComponent<RectTransform>();
-            fillRt.anchorMin = Vector2.zero;
-            fillRt.anchorMax = Vector2.one;
-            fillRt.offsetMin = new Vector2(2f, 2f);
-            fillRt.offsetMax = new Vector2(-2f, -2f);
-            fillOut = fillGo.AddComponent<Image>();
-            fillOut.sprite = AlfaVanillaUiTheme.GetSceneProgressBarSprite();
-            fillOut.type = Image.Type.Filled;
-            fillOut.fillMethod = Image.FillMethod.Horizontal;
-            fillOut.fillOrigin = (int)Image.OriginHorizontal.Left;
-            fillOut.fillAmount = 0f;
-            fillOut.color = AlfaVanillaUiTheme.AccentEmerald;
-            fillOut.raycastTarget = false;
-        }
-
-        private void OnLaunchTerminalClicked()
-        {
-            if (DockedSeamoth != null && State == SeamothBayState.DockedShielded)
-            {
-                AlfaSoundscapeHarvester.PlayUiClick(transform.TransformPoint(LaunchTerminalLocal));
-                UndockSeamoth(boardPlayer: true);
+                Destroy(legacyHud.gameObject);
             }
-            else
+
+            Transform legacyInteract = transform.Find("Interact_SeamothBayLaunch");
+            if (legacyInteract != null)
             {
-                AlfaSoundscapeHarvester.PlayUiClick(transform.TransformPoint(LaunchTerminalLocal));
-                AlfaSoundscapeHarvester.PostCustomSubtitle(
-                    AlfaLoc.Pick("Ventral Seamoth Bay: No Seamoth currently docked.", "腹部海蛾号对接舱：当前未停靠海蛾号。"),
-                    1.5f);
+                Destroy(legacyInteract.gameObject);
             }
         }
 
@@ -499,14 +240,6 @@ namespace AlfaSubMod.Modules
             else if (State == SeamothBayState.DockedShielded && DockedSeamoth != null)
             {
                 MaintainDockedSeamoth(dt);
-            }
-
-            _hudRefreshTimer += dt;
-            bool curZh = AlfaLoc.IsChineseLanguage();
-            if (!_hasSyncedHudOnce || curZh != _lastSyncedLangZh || _hudRefreshTimer >= 0.25f)
-            {
-                _hudRefreshTimer = 0f;
-                RefreshLaunchTerminalHud(force: false);
             }
         }
 
@@ -615,7 +348,6 @@ namespace AlfaSubMod.Modules
             State = SeamothBayState.MagneticCapturing;
 
             AlfaSoundscapeHarvester.PlayBulkheadDoorSound(seamoth.transform.position);
-            RefreshLaunchTerminalHud(force: true);
             return true;
         }
 
@@ -624,7 +356,6 @@ namespace AlfaSubMod.Modules
             if (_capturingSeamoth == null)
             {
                 State = SeamothBayState.IdleEmpty;
-                RefreshLaunchTerminalHud(force: true);
                 return;
             }
 
@@ -657,7 +388,6 @@ namespace AlfaSubMod.Modules
 
                 AlfaSoundscapeHarvester.PlayBulkheadDoorSound(seamothDockPoint != null ? seamothDockPoint.position : transform.position);
                 AlfaSoundscapeHarvester.PostCustomSubtitle("Alfa_Sub_SeamothDocked", 2.0f);
-                RefreshLaunchTerminalHud(force: true);
             }
         }
 
@@ -667,7 +397,13 @@ namespace AlfaSubMod.Modules
             {
                 _disabledCrushComponents.Clear();
                 State = SeamothBayState.IdleEmpty;
-                RefreshLaunchTerminalHud(force: true);
+                return;
+            }
+
+            // If an exterior swimmer boards the docked Seamoth directly, release cleanly from the ventral cradle
+            if (Player.main != null && Player.main.GetVehicle() == DockedSeamoth)
+            {
+                UndockSeamoth(boardPlayer: true);
                 return;
             }
 
@@ -790,7 +526,6 @@ namespace AlfaSubMod.Modules
             AlfaSoundscapeHarvester.PlayBulkheadDoorSound(safeDropWorld);
             SeamothUndockedCountTotal++;
             State = SeamothBayState.IdleEmpty;
-            RefreshLaunchTerminalHud(force: true);
             return true;
         }
 
@@ -1005,105 +740,6 @@ namespace AlfaSubMod.Modules
                     if (playerTf != null && vc.transform.IsChildOf(playerTf)) continue;
                     Physics.IgnoreCollision(sc, vc, ignore);
                 }
-            }
-        }
-
-        private static void GetSeamothTelemetry01(Vehicle v, out float hp01, out float pwr01)
-        {
-            hp01 = 0f;
-            pwr01 = 0f;
-            if (v == null) return;
-            hp01 = (v.liveMixin != null && v.liveMixin.maxHealth > 0.1f)
-                ? Mathf.Clamp01(v.liveMixin.health / v.liveMixin.maxHealth)
-                : 1f;
-            if (v.energyInterface != null)
-            {
-                v.energyInterface.GetValues(out float curE, out float maxE);
-                pwr01 = maxE > 0.1f ? Mathf.Clamp01(curE / maxE) : 0f;
-            }
-        }
-
-        private void RefreshLaunchTerminalHud(bool force)
-        {
-            _lastSyncedLangZh = AlfaLoc.IsChineseLanguage();
-            _hasSyncedHudOnce = true;
-
-            bool docked = DockedSeamoth != null && State == SeamothBayState.DockedShielded;
-            bool capturing = _capturingSeamoth != null || State == SeamothBayState.MagneticCapturing;
-            bool cogen = HasCherenkovCogenInstalled();
-
-            if (_uiHeaderTitle != null)
-            {
-                _uiHeaderTitle.text = AlfaLoc.Pick("VENTRAL SEAMOTH BAY", "腹部海蛾号耐压对接舱");
-            }
-
-            if (_uiStatePillBg != null)
-            {
-                _uiStatePillBg.color = docked
-                    ? new Color(0.06f, 0.36f, 0.28f, 0.94f)
-                    : (capturing ? new Color(0.32f, 0.22f, 0.05f, 0.94f) : AlfaVanillaUiTheme.CardIdleFill);
-            }
-            if (_uiStatePillText != null)
-            {
-                _uiStatePillText.text = docked
-                    ? AlfaLoc.Pick("● DOCKED", "● 已锁紧")
-                    : (capturing ? AlfaLoc.Pick("LOCKING", "磁吸中") : AlfaLoc.Pick("STANDBY", "待命空置"));
-                _uiStatePillText.color = docked
-                    ? AlfaVanillaUiTheme.AccentEmerald
-                    : (capturing ? AlfaVanillaUiTheme.AccentAmber : AlfaVanillaUiTheme.TextMuted);
-            }
-
-            Vehicle activeVeh = DockedSeamoth != null ? DockedSeamoth : _capturingSeamoth;
-            GetSeamothTelemetry01(activeVeh, out float hp01, out float pwr01);
-
-            if (_uiIconRing != null)
-            {
-                _uiIconRing.color = docked ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.RimDim;
-            }
-            if (_uiSeamothIcon != null)
-            {
-                _uiSeamothIcon.color = activeVeh != null ? Color.white : new Color(0.55f, 0.78f, 0.88f, 0.42f);
-            }
-
-            if (_uiHullLabel != null)
-            {
-                _uiHullLabel.text = activeVeh != null
-                    ? AlfaLoc.Pick($"HULL INTEGRITY  {Mathf.RoundToInt(hp01 * 100f)}%", $"艇体完整度  {Mathf.RoundToInt(hp01 * 100f)}%")
-                    : AlfaLoc.Pick("HULL INTEGRITY  --%", "艇体完整度  --%");
-            }
-            if (_uiHullBarFill != null)
-            {
-                _uiHullBarFill.fillAmount = activeVeh != null ? hp01 : 0f;
-                _uiHullBarFill.color = hp01 < 0.35f ? AlfaVanillaUiTheme.AccentRed : AlfaVanillaUiTheme.AccentEmerald;
-            }
-
-            if (_uiPowerLabel != null)
-            {
-                float rate = cogen ? CogenRechargeRatePerSecond : BaseRechargeRatePerSecond;
-                _uiPowerLabel.text = activeVeh != null
-                    ? AlfaLoc.Pick($"POWER CELL  {Mathf.RoundToInt(pwr01 * 100f)}% (+{rate:0} E/s)", $"动力电池  {Mathf.RoundToInt(pwr01 * 100f)}% (+{rate:0}电/秒)")
-                    : AlfaLoc.Pick("POWER CELL  --%", "动力电池  --%");
-            }
-            if (_uiPowerBarFill != null)
-            {
-                _uiPowerBarFill.fillAmount = activeVeh != null ? pwr01 : 0f;
-                _uiPowerBarFill.color = AlfaVanillaUiTheme.RimCyan;
-            }
-
-            if (_uiShieldBadgeText != null)
-            {
-                _uiShieldBadgeText.text = docked
-                    ? AlfaLoc.Pick("● CRUSH-DEPTH SHIELD ACTIVE", "● 深渊耐压壳体庇护已激活")
-                    : AlfaLoc.Pick("MAGNETIC CRADLE ARMED (5.2m)", "腹部电磁牵引待命 (5.2m)");
-                _uiShieldBadgeText.color = docked ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan;
-            }
-
-            if (_uiFooterPromptText != null)
-            {
-                _uiFooterPromptText.text = docked
-                    ? AlfaLoc.Pick("CLICK SCREEN TO BOARD & LAUNCH SEAMOTH", "点击屏幕直接登机并向下释放海蛾号")
-                    : AlfaLoc.Pick("APPROACH VENTRAL KEEL IN SEAMOTH TO DOCK", "驾驶海蛾号靠近艇腹中后段自动停靠");
-                _uiFooterPromptText.color = docked ? AlfaVanillaUiTheme.AccentEmerald : AlfaVanillaUiTheme.TextCyan;
             }
         }
 

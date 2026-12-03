@@ -60,6 +60,7 @@ namespace AlfaSubMod.Modules
         private float _lavaLarvaPulseTimer;
         private float _lastFireSuppressionTime = -999f;
         private bool _initialized;
+        private TMPro.TextMeshProUGUI _cabinetReadout;
         private bool _vanillaUpgradeAssetsRequested;
         private readonly Transform[] _chipSlotAnchors = new Transform[MaxUpgradeSlots];
         private readonly Dictionary<TechType, GameObject> _chipPrefabs = new Dictionary<TechType, GameObject>();
@@ -97,6 +98,7 @@ namespace AlfaSubMod.Modules
         {
             var list = new List<TechType>(SupportedCyclopsModules.Length + 3);
             list.AddRange(SupportedCyclopsModules);
+            list.AddRange(AlfaWorkshop.Modules.Values);
             if (AlfaCustomModulesCraftable.MhdOverdriveTechType != TechType.None)
                 list.Add(AlfaCustomModulesCraftable.MhdOverdriveTechType);
             if (AlfaCustomModulesCraftable.AnechoicCoatingTechType != TechType.None)
@@ -128,6 +130,9 @@ namespace AlfaSubMod.Modules
             UpgradeContainer.onAddItem += _ => RecalculateUpgrades();
             UpgradeContainer.onRemoveItem += _ => RecalculateUpgrades();
 
+            _cabinetReadout = AlfaWorldReadout.Create(transform, "UpgradeCabinetReadout",
+                new Vector3(0.465f, -1.069f, -12.639f), Quaternion.Euler(10f, 0f, 0f),
+                new Vector2(0.700f, 0.324f), 44f);
             CreateShieldDomeVisual();
             CreateInteractiveConsoles();
             RecalculateUpgrades();
@@ -279,7 +284,7 @@ namespace AlfaSubMod.Modules
         private void CreateInteractiveConsoles()
         {
             // Proud on the Reactor-side aft face of Bulkhead_X42 (X=42.80m -> Unity Z=-12.80m) clear of bulkhead colliders!
-            Vector3 consolePos = NuclearPowerGridSystem.ShipToUnityLocal(42.80f, -0.75f, 0.10f);
+            Vector3 consolePos = NuclearPowerGridSystem.ShipToUnityLocal(42.84f, -1.42f, 0.60f);
 
             if (transform.Find("Interact_UpgradeConsole8Slot") == null)
             {
@@ -287,12 +292,12 @@ namespace AlfaSubMod.Modules
                 go.transform.SetParent(transform, false);
                 go.transform.localPosition = consolePos;
                 var col = go.AddComponent<BoxCollider>();
-                col.size = new Vector3(2.0f, 1.6f, 1.0f);
+                col.size = new Vector3(0.79f, 0.63f, 0.10f);
                 NuclearPowerGridSystem.ConfigureInteractableCollider(go, col);
                 var target = go.AddComponent<AlfaActionHandTarget>();
                 target.dynamicHoverText = () => AlfaLoc.Pick(
                     $"8-Slot Upgrade Console ({InstalledSlotCount}/{MaxUpgradeSlots} | {CurrentCrushDepth:F0}m)",
-                    $"8 槽潜艇升级模块柜 ({InstalledSlotCount}/{MaxUpgradeSlots} | 极限深度 {CurrentCrushDepth:F0}m)");
+                    $"8 槽潜艇升级模块柜 ({InstalledSlotCount}/{MaxUpgradeSlots} | 极限深度 {CurrentCrushDepth:F0}m)", $"Консоль улучшений ({InstalledSlotCount}/{MaxUpgradeSlots} | глубина {CurrentCrushDepth:F0} м)");
                 target.onClickAction = OpenUpgradeConsoleUI;
             }
 
@@ -314,8 +319,8 @@ namespace AlfaSubMod.Modules
                 NuclearPowerGridSystem.ConfigureInteractableCollider(go, col);
                 var target = go.AddComponent<AlfaActionHandTarget>();
                 target.dynamicHoverText = () => HasFireSuppression
-                    ? AlfaLoc.Pick("Pull Fire Suppression Lever", "拉下全舰气体灭火总闸")
-                    : AlfaLoc.Pick("Fire Suppression (Requires Upgrade Module)", "全舰灭火总闸（需安装灭火模块）");
+                    ? AlfaLoc.Pick("Pull Fire Suppression Lever", "拉下全舰气体灭火总闸", "Включить пожаротушение")
+                    : AlfaLoc.Pick("Fire Suppression (Requires Upgrade Module)", "全舰灭火总闸（需安装灭火模块）", "Пожаротушение (нужен модуль)");
                 target.onClickAction = () => TriggerFireSuppression();
             }
         }
@@ -349,10 +354,81 @@ namespace AlfaSubMod.Modules
             _shieldDomeObj.SetActive(false);
         }
 
+        private float _nextSystemsSample;
+        private float _nextSurveyMessage;
+        internal readonly List<Vector3> ReturnTrail = new List<Vector3>();
+        internal string NavigationReadout { get; private set; } = "";
+        private bool Equipped(int number) => AlfaWorkshop.Modules.TryGetValue(number, out var type) && HasModule(type);
+
+        private void SampleWorkshopSystems()
+        {
+            if (Time.time < _nextSystemsSample) return;
+            _nextSystemsSample = Time.time + 1f;
+            NavigationReadout = "";
+            if (_subController == null || _powerGrid == null || !_powerGrid.IsPowered) return;
+            if (Equipped(8) && _powerGrid.PowerPercent < 0.10f)
+            {
+                if (_subController.FloodlightsOn) _subController.SetFloodlights(false);
+                if (IsShieldActive) SetShieldActive(false);
+            }
+            if (Equipped(22) && _liveMixin != null && _liveMixin.health > 0f && _powerGrid.PowerPercent >= 0.10f)
+            {
+                float missing = Mathf.Min(1f, _liveMixin.maxHealth - _liveMixin.health);
+                if (missing > 0.01f) _liveMixin.AddHealth(Mathf.Min(missing,_powerGrid.ConsumeEnergy(missing)));
+            }
+            if (Equipped(12) && Player.main != null && Player.main.GetVehicle() is Exosuit suit
+                && Vector3.Distance(suit.transform.position,transform.position) <= 200f && Time.time >= _nextSurveyMessage)
+            {
+                var scanner = GetComponent<MobileScannerRoomSystem>();
+                if (scanner != null && scanner.IsScanningActive)
+                {
+                    _nextSurveyMessage = Time.time + 10f;
+                    ErrorMessage.AddMessage(AlfaLoc.Pick("Prawn survey link: ", "海虾勘探数据链：", "Разведданные «КРАБа»: ")
+                        + Language.main.Get(scanner.SelectedScanTarget) + " × " + scanner.LastScanContactCount);
+                }
+            }
+            if (!_subController.IsPiloting) return;
+            if (Equipped(4))
+            {
+                float nearest = float.PositiveInfinity;
+                Vector3 center = transform.TransformPoint(Vector3.zero);
+                foreach (var axis in RangeAxes)
+                {
+                    Vector3 direction = transform.TransformDirection(axis);
+                    if (Physics.Raycast(center,direction,out var hit,120f,1 << LayerID.TerrainCollider,QueryTriggerInteraction.Ignore))
+                    {
+                        float extent = axis.z != 0f ? 30f : 4f;
+                        nearest = Mathf.Min(nearest,Mathf.Max(0f,hit.distance-extent));
+                    }
+                }
+                if (!float.IsInfinity(nearest)) NavigationReadout = AlfaLoc.Pick("Wall ≈ ", "距壁约 ", "До препятствия ≈ ") + nearest.ToString("F0") + " m";
+            }
+            if (!Equipped(11)) return;
+            var point = transform.position;
+            int count = ReturnTrail.Count;
+            if (count >= 2 && (ReturnTrail[count-2] - point).sqrMagnitude < 36f)
+                ReturnTrail.RemoveAt(count-1);
+            else if (count == 0 || (ReturnTrail[count-1] - point).sqrMagnitude >= 144f)
+            {
+                if (count >= 1024) ReturnTrail.RemoveRange(0, count - 1023);
+                ReturnTrail.Add(point);
+            }
+            if (ReturnTrail.Count >= 2)
+            {
+                var previous = transform.InverseTransformPoint(ReturnTrail[ReturnTrail.Count-2]);
+                NavigationReadout += AlfaLoc.Pick("  Return ", "  回程 ", "  Обратно: ") + previous.magnitude.ToString("F0")
+                    + " m / " + (Mathf.Atan2(previous.x,previous.z) * Mathf.Rad2Deg).ToString("F0") + "°";
+            }
+        }
+
+        private static readonly Vector3[] RangeAxes = { Vector3.left, Vector3.right, Vector3.forward,
+            Vector3.back, Vector3.up, Vector3.down };
+
         private void Update()
         {
             if (!_initialized) Initialize();
 
+            SampleWorkshopSystems();
             if (IsShieldActive)
             {
                 if (_powerGrid == null) _powerGrid = GetComponent<NuclearPowerGridSystem>();
@@ -413,11 +489,15 @@ namespace AlfaSubMod.Modules
                 _installedModules.Add(_programmaticModules[i]);
             }
 
+            if (_cabinetReadout != null)
+                _cabinetReadout.text = AlfaLoc.Pick("UPGRADE MODULES", "升级模块", "МОДУЛИ УЛУЧШЕНИЯ") + "\n"
+                    + _installedModules.Count + " / " + MaxUpgradeSlots;
+
             // Compute highest Depth Module (like vanilla Cyclops: non-stacking max tier)
             float depth = BaseCrushDepth;
             bool efficiency = false;
             bool shield = false;
-            bool sonar = false;
+            bool sonar = true;
             bool thermal = false;
             bool fireSupp = false;
             bool repair = false;
@@ -429,6 +509,7 @@ namespace AlfaSubMod.Modules
             for (int i = 0; i < _installedModules.Count; i++)
             {
                 TechType mod = _installedModules[i];
+                if (AlfaWorkshop.Effect.TryGetValue(mod, out var effect)) mod = effect;
                 if (AlfaCustomModulesCraftable.MhdOverdriveTechType != TechType.None && mod == AlfaCustomModulesCraftable.MhdOverdriveTechType)
                 {
                     mhdOverdrive = true;
@@ -597,7 +678,7 @@ namespace AlfaSubMod.Modules
             if (active)
             {
                 RepelNearbyLavaLarvae();
-                ErrorMessage.AddMessage("Alfa Shield Generator: ONLINE (Hull Invulnerable)");
+                ErrorMessage.AddMessage(AlfaLoc.IsRussianLanguage() ? "Генератор щита включён. Корпус защищён." : "Alfa Shield Generator: ONLINE (Hull Invulnerable)");
             }
 
             OnShieldStateChanged?.Invoke(active);
@@ -633,11 +714,27 @@ namespace AlfaSubMod.Modules
             return repelled;
         }
 
+        internal void SuppressCompartment(int firstNode, int lastNode)
+        {
+            if (!HasFireSuppression || _damageFire == null ||
+                Time.time - _lastFireSuppressionTime < FireSuppressionCooldown) return;
+            int doused = 0;
+            for (int i = firstNode; i <= lastNode && i < _damageFire.FireNodes.Count; i++)
+            {
+                var node = _damageFire.FireNodes[i];
+                if (node != null && node.IsBurning && node.Douse(10000f)) doused++;
+            }
+            if (doused == 0) return;
+            _lastFireSuppressionTime = Time.time;
+            LastFireSuppressionDousedCount = doused;
+            ErrorMessage.AddMessage(AlfaLoc.Pick("Compartment fire suppressed.", "所选舱段已灭火。", "Пожар в выбранном отсеке потушен."));
+        }
+
         public bool TriggerFireSuppression(bool ignoreCooldown = false)
         {
             if (!HasFireSuppression)
             {
-                ErrorMessage.AddMessage("Fire Suppression Module not installed.");
+                ErrorMessage.AddMessage(AlfaLoc.IsRussianLanguage() ? "Модуль пожаротушения не установлен." : "Fire Suppression Module not installed.");
                 return false;
             }
 
@@ -680,7 +777,7 @@ namespace AlfaSubMod.Modules
             }
 
             LastFireSuppressionDousedCount = doused;
-            ErrorMessage.AddMessage($"Alfa Fire Suppression System activated (doused {doused} fires).");
+            ErrorMessage.AddMessage(AlfaLoc.IsRussianLanguage() ? $"Пожаротушение включено. Очагов потушено: {doused}." : $"Alfa Fire Suppression System activated (doused {doused} fires).");
             return true;
         }
 
@@ -696,7 +793,7 @@ namespace AlfaSubMod.Modules
         {
             var names = new List<string>(_installedModules.Count);
             for (int i = 0; i < _installedModules.Count; i++)
-                names.Add(_installedModules[i].ToString());
+                names.Add(AlfaWorkshop.StableId(_installedModules[i]));
             return names;
         }
 
@@ -743,6 +840,7 @@ namespace AlfaSubMod.Modules
         public static bool IsSupportedModule(TechType tt)
         {
             if (tt == TechType.None) return false;
+            if (AlfaWorkshop.Effect.ContainsKey(tt)) return true;
             for (int i = 0; i < SupportedCyclopsModules.Length; i++)
             {
                 if (SupportedCyclopsModules[i] == tt) return true;
