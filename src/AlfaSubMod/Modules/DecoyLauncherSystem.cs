@@ -53,8 +53,13 @@ namespace AlfaSubMod.Modules
             rootObj.transform.SetParent(transform, false);
             _storageRoot = rootObj.transform;
 
-            DecoyTubeContainer = new ItemsContainer(Mathf.Max(1, maxCapacity), 1, _storageRoot, "Creature Decoy Loading Tube", null);
+            var itemSize = TechData.GetItemSize(TechType.CyclopsDecoy);
+            DecoyTubeContainer = new ItemsContainer(Mathf.Max(1, maxCapacity) * itemSize.x, itemSize.y, _storageRoot, "Creature Decoy Loading Tube", null);
             DecoyTubeContainer.SetAllowedTechTypes(new[] { TechType.CyclopsDecoy });
+
+            DecoyTubeContainer.isAllowedToAdd = (_, __) => LoadedDecoyCount < maxCapacity;
+            DecoyTubeContainer.onAddItem += _ => SyncTubeDecoyVisuals();
+            DecoyTubeContainer.onRemoveItem += _ => SyncTubeDecoyVisuals();
 
             var rig = GetComponent<AlfaSubRig>();
             if (launchDropPoint == null)
@@ -214,7 +219,9 @@ namespace AlfaSubMod.Modules
             maxCapacity = Mathf.Clamp(newCapacity, 1, 5);
             if (DecoyTubeContainer != null)
             {
-                DecoyTubeContainer.Resize(maxCapacity, 1);
+                var size = TechData.GetItemSize(TechType.CyclopsDecoy);
+                int occupied = DecoyTubeContainer.GetCount(TechType.CyclopsDecoy);
+                DecoyTubeContainer.Resize(Mathf.Max(maxCapacity, occupied) * size.x, size.y);
             }
             if (_programmaticDecoys > maxCapacity)
             {
@@ -320,15 +327,15 @@ namespace AlfaSubMod.Modules
 
         private IEnumerator SpawnVanillaDecoyRoutine()
         {
-            Vector3 spawnPos = launchDropPoint != null
-                ? launchDropPoint.position
-                : transform.TransformPoint(NuclearPowerGridSystem.ShipToUnityLocal(13.6f, -4.6f, 0f));
-            Quaternion spawnRot = transform.rotation;
-
             CoroutineTask<GameObject> task = CraftData.GetPrefabForTechTypeAsync(TechType.CyclopsDecoy, false);
             yield return task;
             GameObject prefab = task != null ? task.GetResult() : null;
 
+            // Resolve the moving outlet after the asynchronous prefab lookup.
+            Vector3 outlet = launchDropPoint != null ? launchDropPoint.position :
+                transform.TransformPoint(NuclearPowerGridSystem.ShipToUnityLocal(13.6f, -4.6f, 0f));
+            Vector3 spawnPos = outlet - transform.up * 1.5f;
+            Quaternion spawnRot = transform.rotation;
             GameObject decoyObj;
             if (prefab != null)
             {
@@ -352,14 +359,13 @@ namespace AlfaSubMod.Modules
                 decoyObj.AddComponent<CyclopsDecoy>();
             }
 
-            // Ignore submarine colliders so the decoy drops smoothly out of the ventral bay
-            IgnoreSubmarineCollisions(decoyObj);
-
             var decoy = decoyObj.GetComponent<CyclopsDecoy>();
             if (decoy != null)
             {
-                decoy.launch = true;
-                decoy.launchSpeed = 6f;
+                // The vanilla launch animation translates upward in world space each render frame.
+                // This ventral outlet uses rigidbody motion; native acoustic targeting remains active.
+                decoy.launch = false;
+                decoy.launchSpeed = 0f;
                 decoy.noiseScalar = 2.0f;
             }
 
@@ -367,27 +373,13 @@ namespace AlfaSubMod.Modules
             if (rb != null)
             {
                 rb.isKinematic = false;
-                rb.velocity = -transform.up * 5.5f - transform.forward * 2.5f;
+                var hull = GetComponent<Rigidbody>();
+                var inherited = hull ? hull.GetPointVelocity(spawnPos) : Vector3.zero;
+                rb.velocity = inherited - transform.up * 5.5f - transform.forward * 2.5f;
             }
 
             LastLaunchedDecoy = decoyObj;
             OnDecoyLaunched?.Invoke(decoyObj);
-        }
-
-        private void IgnoreSubmarineCollisions(GameObject projectile)
-        {
-            if (projectile == null) return;
-            var subColliders = GetComponentsInChildren<Collider>(true);
-            var projColliders = projectile.GetComponentsInChildren<Collider>(true);
-            for (int i = 0; i < subColliders.Length; i++)
-            {
-                if (subColliders[i] == null) continue;
-                for (int j = 0; j < projColliders.Length; j++)
-                {
-                    if (projColliders[j] == null) continue;
-                    Physics.IgnoreCollision(subColliders[i], projColliders[j], true);
-                }
-            }
         }
 
         public void OpenLoadingTubeUI()

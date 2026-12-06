@@ -134,6 +134,7 @@ namespace AlfaSubMod.Assets
         internal void InitializePlayerContacts(bool inside)
         {
             if (_contactPlayer != Player.main) SetExteriorCollisionWithPlayer(inside, force: true);
+            else if (inside) InteriorContacts.RestorePlayerContacts();
         }
         private Color[] _baseInteriorLightColors;
         private float[] _baseInteriorLightIntensities;
@@ -236,19 +237,6 @@ namespace AlfaSubMod.Assets
                 if (alertMat.HasProperty(GlowStrengthNightId)) alertMat.SetFloat(GlowStrengthNightId, enabled ? 2.2f : 0.0f);
             }
 
-            // Switch standby AR dome texture when in Silent Running if not overwritten by live RT
-            Material arMat = GetSharedMaterial("MAT_Emissive_AR_Dome");
-            if (arMat != null && arMat.mainTexture is Texture2D)
-            {
-                string texDir = Path.Combine(AlfaPrefabBuilder.AssetRootDirectory, "textures_marmoset");
-                string targetTexName = enabled ? "ui_ar_dome_standby_red.png" : "ui_ar_dome_standby_cyan.png";
-                var tex = AlfaMaterialApplier.LoadTextureCached(Path.Combine(texDir, targetTexName));
-                if (tex != null)
-                {
-                    arMat.mainTexture = tex;
-                    if (arMat.HasProperty("_Illum")) arMat.SetTexture("_Illum", tex);
-                }
-            }
         }
 
         public void SetFloodlightsEnabled(bool enabled)
@@ -595,12 +583,15 @@ namespace AlfaSubMod.Assets
             impactDmg.damageBases = false;
             impactDmg.allowDamageToPlayer = false;
             impactDmg.speedMinimumForDamage = 5f;
-            impactDmg.speedMinimumForSelfDamage = 8f;
+            impactDmg.mirroredSelfDamage = false; // AlfaHullContact owns incoming hull impacts.
             impactDmg.minimumMassForDamage = 500f;
 
             var centerOfMassTf = CreateMount(root.transform, "CenterOfMass", new Vector3(0f, -0.45f, 0f));
             var subAxisTf = CreateMount(root.transform, "SubAxis", Vector3.zero);
             var modulesRootTf = CreateMount(root.transform, "InteriorBuildRoot", Vector3.zero);
+            // The game serializes the immediate parent's identifier for built furniture.
+            // Its loader resolves direct ChildObjectIdentifier children by class, per ship.
+            modulesRootTf.gameObject.AddComponent<ChildObjectIdentifier>().ClassId = "AlfaInteriorBuildRoot";
             var insideSoundsGo = new GameObject("InsideSoundsRoot");
             insideSoundsGo.transform.SetParent(root.transform, false);
             var outsideSoundsGo = new GameObject("OutsideSoundsRoot");
@@ -614,6 +605,9 @@ namespace AlfaSubMod.Assets
 
             var subRoot = root.AddComponent<SubRoot>();
             subRoot.isCyclops = true;
+            var hullContact = root.AddComponent<AlfaSubMod.Core.AlfaHullContact>();
+            hullContact.subRoot = subRoot;
+            subRoot.noiseManager = hullContact;
             subRoot.isBase = false;
             subRoot.rb = rb;
             subRoot.rigidbody = rb;

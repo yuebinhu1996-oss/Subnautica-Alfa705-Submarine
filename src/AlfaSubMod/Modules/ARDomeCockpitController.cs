@@ -180,6 +180,9 @@ namespace AlfaSubMod.Modules
         public bool IsARDomeActive { get; private set; }
         public bool Is2xSphericalProjectionActive { get; private set; }
         public bool HasValidDepthSonarData { get; private set; }
+        internal int PanoramaRevision { get; private set; }
+        internal bool LastPanoramaUsedSonar { get; private set; }
+        private bool _captureDepthFound, _lastFaceSonar;
         public float LastFullColorPixelRatio { get; private set; }
         public float LastGradientPixelRatio { get; private set; }
         public float LastMonochromeSonarPixelRatio { get; private set; }
@@ -308,6 +311,53 @@ namespace AlfaSubMod.Modules
             return true;
         }
 
+        private Camera _scheduledEye;
+        private bool _scheduledPassOpen, _manualPortalCapture, _portalPriorFog, _portalPriorWaterFog;
+        private WaterscapeVolume _portalWater;
+        private bool _wantPortalContour;
+        internal int ScheduledOceanFrames { get; private set; }
+
+        private void StopScheduledPass()
+        {
+            if (ReferenceEquals(_scheduledEye, null)) return;
+            FinishScheduledPass(OceanPortalCamera);
+            if (OceanPortalCamera)
+            {
+                OceanPortalCamera.enabled = false;
+                OceanPortalCamera.targetTexture = null;
+            }
+            Camera.onPreCull -= BeginScheduledPass;
+            Camera.onPostRender -= FinishScheduledPass;
+            _scheduledEye = null;
+        }
+
+        private void BeginScheduledPass(Camera camera)
+        {
+            // If a scheduled ocean render was interrupted, restore UI layers before
+            // the player camera culls the world. Its next frame must not inherit them.
+            if (_scheduledPassOpen && camera == _scheduledEye)
+            {
+                FinishScheduledPass(OceanPortalCamera);
+                return;
+            }
+            if (camera != OceanPortalCamera || !_scheduledEye || _scheduledPassOpen) return;
+            _scheduledPassOpen = true;
+            try { BeginPortalScene(); }
+            catch
+            {
+                FinishScheduledPass(camera);
+                throw;
+            }
+        }
+
+        private void FinishScheduledPass(Camera camera)
+        {
+            if (camera != OceanPortalCamera || !_scheduledPassOpen) return;
+            EndPortalScene(_scheduledEye);
+            _scheduledPassOpen = false;
+            ScheduledOceanFrames++;
+        }
+
         private AlfaPortalVisibility _portalVisibility;
         private bool _portalVisibilityChecked;
         private OceanPortalTintEffect _portalTintEffect;
@@ -316,6 +366,7 @@ namespace AlfaSubMod.Modules
         private bool _lastCompositePowered = true;
         private bool _lastCompositeSilent;
         private bool _hasRenderedARComposite;
+        private Coroutine _initialPanorama;
         private float _nextRendererCacheRefreshTime;
         private int _lastCachedConstructableCount = -1;
         private WaterscapeVolume _cachedWaterscapeVol;
@@ -498,7 +549,7 @@ namespace AlfaSubMod.Modules
             SetupARPanoramicPipeline();
             SetupPilotChairInteraction();
             EnsurePilotHelmUgui();
-            RenderARFrameNow();
+            if (_pipelineInitialized && ARPanoramicCamera) _initialPanorama = StartCoroutine(CaptureInitialPanorama());
         }
 
         private void ReleasePortalVisibility()
@@ -508,7 +559,16 @@ namespace AlfaSubMod.Modules
             _portalVisibilityChecked = false;
         }
 
-        private void OnDisable() => ReleasePortalVisibility();
+        private void OnApplicationFocus(bool focused)
+        {
+            if (!focused) StopScheduledPass();
+        }
+
+        private void OnDisable()
+        {
+            StopScheduledPass();
+            ReleasePortalVisibility();
+        }
 
         private void OnDestroy()
         {
@@ -1386,12 +1446,6 @@ namespace AlfaSubMod.Modules
                 tint = new Color(0.03f, 0.06f, 0.10f, 1f);
                 glow = 0.05f;
             }
-            else if (_silentRunningTint)
-            {
-                // Moody crimson-slate tint preserving near full-color / far crimson-sonar contrast
-                tint = new Color(0.76f, 0.22f, 0.24f, 1f);
-                glow = IsPlayerSeated ? 0.85f : 0.76f;
-            }
             else
             {
                 tint = Color.white;
@@ -1400,7 +1454,7 @@ namespace AlfaSubMod.Modules
 
             if (_portalTintEffect != null)
             {
-                _portalTintEffect.TintColor = (!powered || _silentRunningTint) ? tint : Color.white;
+                _portalTintEffect.TintColor = tint;
                 _portalTintEffect.EdgeVignetteAlpha = powered ? 0.24f : 0.45f;
                 _portalTintEffect.SilentMode = _silentRunningTint;
                 _portalTintEffect.enabled = true;
@@ -1569,7 +1623,9 @@ namespace AlfaSubMod.Modules
                 {
                     // [NEXT-41] [E] is strictly Lateral Right Strafe while piloting — NEVER bind E or RightHand to seat exit!
                     bool eHeldOrPressed = Input.GetKey(KeyCode.E) || Input.GetKeyDown(KeyCode.E);
-                    bool exitPressed = Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1);
+                    KeyCode leaveKey = Plugin.LeaveHelmKey?.Value ?? KeyCode.B;
+                    bool exitPressed = (leaveKey != KeyCode.None && Input.GetKeyDown(leaveKey))
+                        || Input.GetKeyDown(KeyCode.Escape) || Input.GetMouseButtonDown(1);
                     try
                     {
                         if (!eHeldOrPressed)
@@ -1598,31 +1654,35 @@ namespace AlfaSubMod.Modules
 
         private void LateUpdate()
         {
+            using var perf = AlfaSubMod.Testing.WalkFrameProfile.Measure("ARDomeCockpitController.LateUpdate");
             UpdatePilotHelmUgui();
 
             bool playerInside = _sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside;
             bool viewingExtCam = _sub != null && _sub.ExternalCameras != null && _sub.ExternalCameras.IsViewingCamera;
             AlfaExternalCameras.SuppressMainCameraScreenMotionBlur(IsPlayerSeated || playerInside || viewingExtCam);
-            if (_portalVisibilityChecked && (viewingExtCam || (!IsPlayerSeated &&
-                (!playerInside || _sub.InteriorController.PlayerLocalPosition.z <= 6.0f))))
+            if (_scheduledEye && (!playerInside || viewingExtCam || !Application.isFocused)) StopScheduledPass();
+            if (_portalVisibilityChecked && !IsPlayerSeated && !playerInside)
                 ReleasePortalVisibility();
 
             if (IsPlayerSeated)
             {
                 KeepPlayerLockedInPilotSeat();
-                if (_pipelineInitialized && !viewingExtCam && CanSeeDome(false))
+                if (Application.isFocused && _pipelineInitialized && !viewingExtCam && CanSeeDome(false))
                 {
-                    RenderLiveOceanPortalFrame();
+                    PrepareOceanPortalFrame(true);
                 }
+                else StopScheduledPass();
                 return;
             }
 
             if (!_pipelineInitialized) return;
-            if (!playerInside) return;
-            if (_sub.InteriorController.PlayerLocalPosition.z <= 6.0f) return;
-            if (viewingExtCam || !CanSeeDome(true)) return;
-
-            RenderLiveOceanPortalFrame();
+            if (!playerInside || _sub.InteriorController.PlayerLocalPosition.z <= 6f ||
+                !Application.isFocused || viewingExtCam || !CanSeeDome(true))
+            {
+                StopScheduledPass();
+                return;
+            }
+            PrepareOceanPortalFrame(true);
         }
 
         /// <summary>
@@ -2104,7 +2164,7 @@ namespace AlfaSubMod.Modules
             catch { }
         }
 
-        private static void ApplyWalkingFirstPersonWorldYawAndPitch(Player p, float worldYawDeg, float pitchDeg)
+        internal static void ApplyWalkingFirstPersonWorldYawAndPitch(Player p, float worldYawDeg, float pitchDeg)
         {
             if (p == null) return;
             try
@@ -2252,25 +2312,31 @@ namespace AlfaSubMod.Modules
         /// USER-FIX-91 + NEXT-45 + NEXT-46: Renders full-resolution (Screen.width x Screen.height, 4x MSAA, zero motion blur)
         /// live ocean imagery + authentic Cyclops SonarScreenFX terrain grid directly to GPU RenderTexture every frame.
         /// </summary>
-        public void RenderLiveOceanPortalFrame()
+        public void RenderLiveOceanPortalFrame() => PrepareOceanPortalFrame(false);
+
+        private void PrepareOceanPortalFrame(bool scheduled)
         {
+            if (_scheduledPassOpen || _manualPortalCapture) return;
+            bool walking = scheduled && !IsPlayerSeated;
+            if (!scheduled) StopScheduledPass();
+            using var perf = AlfaSubMod.Testing.WalkFrameProfile.Measure("RenderLiveOceanPortalFrame");
             if (ARDomeMeshRenderer == null || _domeMesh == null || _baseDomeVerts == null || _viewportDomeUVs == null || _arDomeRuntimeMaterial == null)
             {
                 return;
             }
 
             Camera activeCam = MainCamera.camera != null ? MainCamera.camera : Camera.main;
-            if (activeCam == null) return;
+            if (activeCam == null || Screen.width <= 1 || Screen.height <= 1) return;
 
-            int targetW = Mathf.Max(1, Screen.width);
-            int targetH = Mathf.Max(1, Screen.height);
+            int targetW = Mathf.Max(1, walking ? Screen.width / 2 : Screen.width);
+            int targetH = Mathf.Max(1, walking ? Screen.height / 2 : Screen.height);
             if (_oceanPortalRT == null || _oceanPortalRT.width != targetW || _oceanPortalRT.height != targetH)
             {
                 ReleaseRT(ref _oceanPortalRT);
                 _oceanPortalRT = new RenderTexture(targetW, targetH, 24, RenderTextureFormat.ARGB32, RenderTextureReadWrite.sRGB)
                 {
                     name = "Alfa705_OceanPortal_RT",
-                    antiAliasing = 4,
+                    antiAliasing = walking ? 1 : 4,
                     wrapMode = TextureWrapMode.Clamp,
                     filterMode = FilterMode.Bilinear
                 };
@@ -2318,62 +2384,53 @@ namespace AlfaSubMod.Modules
             try { if (DayNightCycle.main != null) sunScalar = DayNightCycle.main.GetLightScalar(); } catch { }
             bool deepOrDark = depthM > 180f || sunScalar < 0.28f;
 
-            if (powered && deepOrDark && _portalAbyssContourLight != null)
+            _wantPortalContour = powered && deepOrDark;
+            if (_wantPortalContour && _portalAbyssContourLight != null)
             {
                 float darkFactor = Mathf.Max(
                     Mathf.InverseLerp(180f, 420f, depthM),
                     Mathf.InverseLerp(0.32f, 0.08f, sunScalar) * 0.75f);
                 _portalAbyssContourLight.transform.localPosition = new Vector3(0f, 1.8f, 29.0f);
                 _portalAbyssContourLight.transform.localRotation = Quaternion.identity;
-                _portalAbyssContourLight.color = _silentRunningTint
-                    ? new Color(0.64f, 0.16f, 0.18f)
-                    : new Color(0.16f, 0.68f, 0.88f);
+                _portalAbyssContourLight.color = new Color(0.16f, 0.68f, 0.88f);
                 _portalAbyssContourLight.intensity = Mathf.Lerp(0.38f, 0.85f, darkFactor);
                 _portalAbyssContourLight.cullingMask = OceanPortalCamera.cullingMask;
-                _portalAbyssContourLight.enabled = true;
             }
-
-            WaterscapeVolume wsVol = GetWaterscapeVolume();
-            bool prevWsFog = wsVol != null && wsVol.fogEnabled;
             RefreshSubRendererCache();
-            if (!_portalVisibilityChecked)
+            // Finding an unused render layer inspects every loaded Transform. A
+            // person walking through a doorway can use the ordinary capture path.
+            if (!_portalVisibilityChecked && IsPlayerSeated)
             {
                 _portalVisibilityChecked = true;
                 _portalVisibility = AlfaPortalVisibility.TryCreate(OceanPortalCamera, _cachedSubRenderers);
             }
             if (_portalVisibility != null) OceanPortalCamera.cullingMask &= ~_portalVisibility.CullingBit;
-            HideSubRenderersForPortalCapture();
-            HidePlayerRenderersForPortalCapture();
-            bool prevFog = RenderSettings.fog;
-            if (wsVol != null) wsVol.fogEnabled = true;
-            RenderSettings.fog = true;
-            try
+            if (scheduled)
             {
-                OceanPortalCamera.Render();
-            }
-            catch
-            {
-                // Safe guard during camera transitions
-            }
-            finally
-            {
-                try { Shader.SetGlobalFloat("_SonarPingDistance", 0f); } catch { }
-                // Ensure indoor MainCamera does not render SonarScreenFX onto cabin bulkheads while player is inside dry interior
-                if (_sub != null && _sub.InteriorController != null && _sub.InteriorController.IsPlayerInside)
+                if (ReferenceEquals(_scheduledEye, null))
                 {
-                    try
-                    {
-                        SonarScreenFX mainSonar = activeCam.GetComponent<SonarScreenFX>();
-                        if (mainSonar != null && mainSonar.enabled) mainSonar.enabled = false;
-                    }
-                    catch { }
+                    Camera.onPreCull += BeginScheduledPass;
+                    Camera.onPostRender += FinishScheduledPass;
                 }
-                if (_portalAbyssContourLight != null) _portalAbyssContourLight.enabled = false;
-                if (wsVol != null) wsVol.fogEnabled = prevWsFog;
-                RenderSettings.fog = prevFog;
-                RestorePlayerRenderersAfterPortalCapture();
-                RestoreSubRenderersAfterCapture();
-                OceanPortalCamera.targetTexture = null;
+                _scheduledEye = activeCam;
+                OceanPortalCamera.depth = activeCam.depth - 1;
+                OceanPortalCamera.enabled = true;
+            }
+            else
+            {
+                _manualPortalCapture = true;
+                try
+                {
+                    BeginPortalScene();
+                    using var renderTime = AlfaSubMod.Testing.WalkFrameProfile.Measure("OceanPortalCamera.Render");
+                    OceanPortalCamera.Render();
+                }
+                finally
+                {
+                    EndPortalScene(activeCam);
+                    _manualPortalCapture = false;
+                    OceanPortalCamera.targetTexture = null;
+                }
             }
 
             UpdatePortalProjection(activeCam);
@@ -2386,6 +2443,33 @@ namespace AlfaSubMod.Modules
             ARRenderTexture = _oceanPortalRT;
             IsARDomeActive = true;
             _isShowingLivePortalFeed = true;
+        }
+
+        private void BeginPortalScene()
+        {
+            _portalWater = GetWaterscapeVolume();
+            _portalPriorFog = RenderSettings.fog;
+            _portalPriorWaterFog = _portalWater && _portalWater.fogEnabled;
+            HideSubRenderersForPortalCapture();
+            HidePlayerRenderersForPortalCapture();
+            if (_portalWater) _portalWater.fogEnabled = true;
+            RenderSettings.fog = true;
+            if (_portalAbyssContourLight) _portalAbyssContourLight.enabled = _wantPortalContour;
+        }
+
+        private void EndPortalScene(Camera eye)
+        {
+            Shader.SetGlobalFloat("_SonarPingDistance", 0f);
+            if (eye && _sub && _sub.InteriorController && _sub.InteriorController.IsPlayerInside)
+            {
+                var mainSonar = eye.GetComponent<SonarScreenFX>();
+                if (mainSonar && mainSonar.enabled) mainSonar.enabled = false;
+            }
+            if (_portalAbyssContourLight) _portalAbyssContourLight.enabled = false;
+            if (_portalWater) _portalWater.fogEnabled = _portalPriorWaterFog;
+            RenderSettings.fog = _portalPriorFog;
+            RestorePlayerRenderersAfterPortalCapture();
+            RestoreSubRenderersAfterCapture();
         }
 
         // The image remains live every frame. UVs depend only on the lens and relative
@@ -2505,21 +2589,70 @@ namespace AlfaSubMod.Modules
             }
         }
 
-        /// <summary>
-        /// Synchronously captures ALL 6 cubemap faces (color + depth + bathymetry raycasts) and composites
-        /// the 2x wide-angle Full-Color -> Monochrome Sonar panorama onto AR_Dome_Screen immediately.
-        /// </summary>
+        private IEnumerator CaptureInitialPanorama()
+        {
+            yield return null;
+            yield return CapturePanoramaOverFrames(true);
+            _initialPanorama = null;
+        }
+
+        internal IEnumerator CaptureDiagnosticPanorama()
+        {
+            if (_initialPanorama != null)
+            {
+                StopCoroutine(_initialPanorama);
+                _initialPanorama = null;
+            }
+            yield return CapturePanoramaOverFrames(false);
+        }
+
+        private void BeginPanoramaReadback()
+        {
+            _lastGpuMinDist = _lastRawGpuMinDist = _lastRayMinDist = MaxSonarRangeMeters;
+            _gpuDepthGammaCorrected = false;
+            _captureDepthFound = false;
+        }
+
+        private IEnumerator CapturePanoramaOverFrames(bool background)
+        {
+            if (!_pipelineInitialized) SetupARPanoramicPipeline();
+            if (!ARPanoramicCamera) yield break;
+            BeginPanoramaReadback();
+            for (int face = 0; face < FaceCount; face++)
+            {
+                if (background && _isShowingLivePortalFeed) yield break;
+                RefreshSubRendererCache();
+                HideSubRenderersForCapture();
+                try { CaptureSingleFaceInternal(face); }
+                finally { RestoreSubRenderersAfterCapture(); }
+                yield return null;
+            }
+            var stats = new PanoramaStats { Min = MaxSonarRangeMeters };
+            for (int row = 0; row < CompositeSize; row += 32)
+            {
+                if (background && _isShowingLivePortalFeed) yield break;
+                int end = Mathf.Min(row + 32, CompositeSize);
+                Composite2xColorToSonarRange(row, end, end == CompositeSize, ref stats);
+                if (end != CompositeSize) yield return null;
+            }
+            PresentPanorama();
+        }
+
         public void RenderARFrameNow()
         {
+            if (_scheduledPassOpen || _manualPortalCapture) return;
+            if (_initialPanorama != null)
+            {
+                StopCoroutine(_initialPanorama);
+                _initialPanorama = null;
+            }
+            StopScheduledPass();
             if (!_pipelineInitialized) SetupARPanoramicPipeline();
             if (ARPanoramicCamera == null) return;
 
             try
             {
-                _lastGpuMinDist = MaxSonarRangeMeters;
-                _lastRawGpuMinDist = MaxSonarRangeMeters;
-                _lastRayMinDist = MaxSonarRangeMeters;
-                _gpuDepthGammaCorrected = false;
+                BeginPanoramaReadback();
                 RefreshSubRendererCache(force: true);
                 HideSubRenderersForCapture();
                 try
@@ -2535,20 +2668,7 @@ namespace AlfaSubMod.Modules
                 }
 
                 Composite2xColorToSonarTexture();
-                if (_domeMesh != null && _azimuthalDomeUVs != null)
-                {
-                    _domeMesh.uv = _azimuthalDomeUVs;
-                    _portalPerspectiveUvsValid = false;
-                }
-                if (_arDomeRuntimeMaterial != null && _arCompositeTexture != null)
-                {
-                    _arDomeRuntimeMaterial.mainTexture = _arCompositeTexture;
-                    if (_arDomeRuntimeMaterial.HasProperty("_MainTex")) _arDomeRuntimeMaterial.SetTexture("_MainTex", _arCompositeTexture);
-                }
-                ARRenderTexture = _faceColorRT;
-                _isShowingLivePortalFeed = false;
-                IsARDomeActive = true;
-                UpdateARDomeShaderTint();
+                PresentPanorama();
                 string gpuMode = _gpuDepthGammaCorrected ? "GammaCorrected" : "Linear";
                 Debug.Log($"[AlfaAR2X] Full 768x768 6-face render (FOV={FovMultiplier:F1}x, MaxRange={MaxSonarRangeMeters:F0}m, GpuMode={gpuMode}): RawGpuMin={_lastRawGpuMinDist:F1}m, GpuMin={_lastGpuMinDist:F1}m, RayMin={_lastRayMinDist:F1}m | MinDist={LastMinDistanceMeters:F1}m, MedDist={LastMedianDistanceMeters:F1}m, MaxDist={LastMaxDistanceMeters:F1}m | Color={LastFullColorPixelRatio * 100f:F1}%, Grad={LastGradientPixelRatio * 100f:F1}%, MonoSonar={LastMonochromeSonarPixelRatio * 100f:F1}%");
             }
@@ -2556,6 +2676,27 @@ namespace AlfaSubMod.Modules
             {
                 // Safe guard if called before rendering pipeline is ready
             }
+        }
+
+        private void PresentPanorama()
+        {
+            if (_domeMesh != null && _azimuthalDomeUVs != null)
+            {
+                _domeMesh.uv = _azimuthalDomeUVs;
+                _portalPerspectiveUvsValid = false;
+            }
+            if (_arDomeRuntimeMaterial != null && _arCompositeTexture != null)
+            {
+                _arDomeRuntimeMaterial.mainTexture = _arCompositeTexture;
+                if (_arDomeRuntimeMaterial.HasProperty("_MainTex")) _arDomeRuntimeMaterial.SetTexture("_MainTex", _arCompositeTexture);
+            }
+            ARRenderTexture = _faceColorRT;
+            _isShowingLivePortalFeed = false;
+            IsARDomeActive = true;
+            UpdateARDomeShaderTint();
+            HasValidDepthSonarData = _captureDepthFound;
+            LastPanoramaUsedSonar = _lastFaceSonar;
+            PanoramaRevision++;
         }
 
         private void RefreshSubRendererCache(bool force = false)
@@ -2778,6 +2919,7 @@ namespace AlfaSubMod.Modules
             SampleLiveBiomeSwimmerWaterFog(out Color midFog, out _, out _, out _, out _);
 
             bool sonarFxActive = (_sub == null || _sub.HasPower) && IsSonarPulseActive && !_silentRunningTint;
+            _lastFaceSonar = sonarFxActive;
             AlfaExternalCameras.SyncNativeWaterComponentsToCamera(ARPanoramicCamera);
             AlfaExternalCameras.SyncCyclopsSonarFxToCamera(ARPanoramicCamera, sonarFxActive, SonarPulseProgress);
             WaterscapeVolumeOnCamera wvc = ARPanoramicCamera.GetComponent<WaterscapeVolumeOnCamera>();
@@ -2997,7 +3139,7 @@ namespace AlfaSubMod.Modules
 
             if (gpuValid || hitCount > 0)
             {
-                HasValidDepthSonarData = true;
+                _captureDepthFound = true;
             }
         }
 
@@ -3009,10 +3151,17 @@ namespace AlfaSubMod.Modules
         /// </summary>
         private void Composite2xColorToSonarTexture()
         {
-            Composite2xColorToSonarRange(0, CompositeSize, uploadTexture: true);
+            var stats = new PanoramaStats { Min = MaxSonarRangeMeters };
+            Composite2xColorToSonarRange(0, CompositeSize, true, ref stats);
         }
 
-        private void Composite2xColorToSonarRange(int startRow, int endRow, bool uploadTexture)
+        private struct PanoramaStats
+        {
+            internal int Disk, Near, Gradient, Far, Samples;
+            internal float Min, Max, Sum;
+        }
+
+        private void Composite2xColorToSonarRange(int startRow, int endRow, bool uploadTexture, ref PanoramaStats stats)
         {
             if (_domeLut == null || _compositePixels == null || _arCompositeTexture == null) return;
 
@@ -3031,19 +3180,9 @@ namespace AlfaSubMod.Modules
             bool silent = _silentRunningTint;
 
             // Active AESA Sonar Ping ring tint (ONLY visible when user explicitly triggers Sonar Pulse!)
-            float monoR = silent ? 0.92f : 0.08f;
-            float monoG = silent ? 0.18f : 0.86f;
-            float monoB = silent ? 0.20f : 1.00f;
-
-            bool fullPass = (startRow == 0 && endRow == CompositeSize);
-            int totalDisk = 0;
-            int fullColorCount = 0;
-            int gradientCount = 0;
-            int monoSonarCount = 0;
-            float minDistSeen = MaxSonarRangeMeters;
-            float maxDistSeen = 0f;
-            float distSum = 0f;
-            int validDistSamples = 0;
+            const float monoR = 0.08f;
+            const float monoG = 0.86f;
+            const float monoB = 1.00f;
 
             bool hasNativeGpuWater = ARPanoramicCamera != null && ARPanoramicCamera.GetComponent<WaterscapeVolumeOnCamera>() != null;
 
@@ -3059,7 +3198,7 @@ namespace AlfaSubMod.Modules
                     continue;
                 }
 
-                totalDisk++;
+                stats.Disk++;
                 int f = e.FaceIndex;
                 Color32[] colBuf = _faceColorBuffers[f];
 
@@ -3184,12 +3323,12 @@ namespace AlfaSubMod.Modules
                     ndotv = 1f;
                 }
 
-                if (fullPass && dist < farThreshold)
+                if (dist < farThreshold)
                 {
-                    if (dist < minDistSeen) minDistSeen = dist;
-                    if (dist > maxDistSeen) maxDistSeen = dist;
-                    distSum += dist;
-                    validDistSamples++;
+                    if (dist < stats.Min) stats.Min = dist;
+                    if (dist > stats.Max) stats.Max = dist;
+                    stats.Sum += dist;
+                    stats.Samples++;
                 }
 
                 // USER-FIX-69: 100% REAL LIVE NATURAL SWIMMER-VIEW OCEAN CAMERA WITH FINITE UNDERWATER WATER FOG!
@@ -3226,9 +3365,9 @@ namespace AlfaSubMod.Modules
                     outR = cr;
                     outG = cg;
                     outB = cb;
-                    if (dist < colorEnd) fullColorCount++;
-                    else if (dist < maxVisDist) gradientCount++;
-                    else monoSonarCount++;
+                    if (dist < colorEnd) stats.Near++;
+                    else if (dist < maxVisDist) stats.Gradient++;
+                    else stats.Far++;
                 }
                 else if (dist < maxVisDist)
                 {
@@ -3248,9 +3387,9 @@ namespace AlfaSubMod.Modules
                     outB = Mathf.Lerp(fogB, natB, trans);
 
                     // #520 AR2X-01: Count clearly visible natural underwater terrain/creature pixels toward FullColor/Grad cleanly
-                    if (trans > 0.22f) fullColorCount++;
-                    else if (trans > 0.04f) gradientCount++;
-                    else monoSonarCount++;
+                    if (trans > 0.22f) stats.Near++;
+                    else if (trans > 0.04f) stats.Gradient++;
+                    else stats.Far++;
                 }
                 else
                 {
@@ -3259,8 +3398,8 @@ namespace AlfaSubMod.Modules
                     outR = Mathf.Lerp(fogR, natR, skyPreserve);
                     outG = Mathf.Lerp(fogG, natG, skyPreserve);
                     outB = Mathf.Lerp(fogB, natB, skyPreserve);
-                    if (skyPreserve > 0.20f) fullColorCount++;
-                    else monoSonarCount++;
+                    if (skyPreserve > 0.20f) stats.Near++;
+                    else stats.Far++;
                 }
 
                 // [B2-01 + B1-06] Deep-abyss (>180m) & active AESA Sonar Pulse true normal-grazing terrain contour relief + rim vignette
@@ -3299,19 +3438,12 @@ namespace AlfaSubMod.Modules
                     outB *= vig;
                 }
 
-                // Unpowered dimming or Silent Running tactical crimson tint directly in composite texture (Unlit/Texture has no _Color)
+                // Unpowered dimming directly in composite texture (Unlit/Texture has no _Color)
                 if (!powered)
                 {
                     outR *= 0.03f;
                     outG *= 0.06f;
                     outB *= 0.10f;
-                }
-                else if (silent)
-                {
-                    float l = outR * 0.30f + outG * 0.59f + outB * 0.11f;
-                    outR = Mathf.Lerp(outR, Mathf.Clamp01(l * 1.15f + 0.12f), 0.38f);
-                    outG = Mathf.Lerp(outG, l * 0.24f, 0.48f);
-                    outB = Mathf.Lerp(outB, l * 0.26f, 0.48f);
                 }
 
                 _compositePixels[i] = new Color32(
@@ -3321,15 +3453,15 @@ namespace AlfaSubMod.Modules
                     255);
             }
 
-            if (fullPass && totalDisk > 0)
+            if (uploadTexture && stats.Disk > 0)
             {
-                float inv = 1f / totalDisk;
-                LastFullColorPixelRatio = fullColorCount * inv;
-                LastGradientPixelRatio = gradientCount * inv;
-                LastMonochromeSonarPixelRatio = monoSonarCount * inv;
-                LastMinDistanceMeters = validDistSamples > 0 ? minDistSeen : MaxSonarRangeMeters;
-                LastMedianDistanceMeters = validDistSamples > 0 ? (distSum / validDistSamples) : MaxSonarRangeMeters;
-                LastMaxDistanceMeters = validDistSamples > 0 ? maxDistSeen : MaxSonarRangeMeters;
+                float inv = 1f / stats.Disk;
+                LastFullColorPixelRatio = stats.Near * inv;
+                LastGradientPixelRatio = stats.Gradient * inv;
+                LastMonochromeSonarPixelRatio = stats.Far * inv;
+                LastMinDistanceMeters = stats.Samples > 0 ? stats.Min : MaxSonarRangeMeters;
+                LastMedianDistanceMeters = stats.Samples > 0 ? (stats.Sum / stats.Samples) : MaxSonarRangeMeters;
+                LastMaxDistanceMeters = stats.Samples > 0 ? stats.Max : MaxSonarRangeMeters;
             }
 
             if (uploadTexture)
@@ -3820,10 +3952,9 @@ namespace AlfaSubMod.Modules
 
                 // Release player walking control in-place with upright Quaternion.identity root + exact camera yaw!
                 float finalWorldYaw = transform.eulerAngles.y + standYaw;
-                PlacePlayerOnExitDeck(p, standLocal);
                 HolsterAndSuppressPlayerTools(false);
                 ReleasePlayerPilotLock(p, finalWorldYaw);
-                _rig?.SetExteriorCollisionWithPlayer(true, force: true);
+                PlacePlayerOnExitDeck(p, standLocal);
 
                 _seatToggleCooldownUntil = Time.unscaledTime + 0.30f;
                 _suppressToolInteractUntil = Time.unscaledTime + 0.15f;
@@ -3934,15 +4065,10 @@ namespace AlfaSubMod.Modules
             float exitYaw = toUpper ? 180f : 0f;
             float finalWorldYaw = transform.eulerAngles.y + exitYaw;
             Player p = Player.main;
-            if (p != null && _sub != null && _sub.InteriorController != null)
-            {
-                Vector3 safeLocal = GetExitDeckLanding(p, returnDeck);
-                PlacePlayerOnExitDeck(p, safeLocal);
-            }
-
             HolsterAndSuppressPlayerTools(false);
             ReleasePlayerPilotLock(p, finalWorldYaw);
-            if (p != null) _rig?.SetExteriorCollisionWithPlayer(true, force: true);
+            if (p != null && _sub != null && _sub.InteriorController != null)
+                PlacePlayerOnExitDeck(p, GetExitDeckLanding(p, returnDeck));
 
             SetChairUseableCollidersEnabled(true);
             ClearHandReticleSafe();
@@ -4076,32 +4202,21 @@ namespace AlfaSubMod.Modules
                 float dist = Vector3.Distance(bowOrigin, colTf.position);
                 if (dist < 8f) continue;
 
-                AggressiveWhenSeeTarget agg = col.GetComponentInParent<AggressiveWhenSeeTarget>();
-                if (agg != null)
-                {
-                    if (!_sonarVisitedEntities.Add(agg.transform)) continue;
-                    _sonarContacts.Add(new AesaSonarContact
-                    {
-                        WorldPosition = colTf.position,
-                        DistanceMeters = dist,
-                        Category = SonarContactCategory.HostileLeviathan,
-                        HighlightColor = new Color(1.0f, 0.15f, 0.25f),
-                        Label = AlfaLoc.Pick($"HOSTILE ({dist:0}m)", $"敌对目标 ({dist:0}m)", $"УГРОЗА ({dist:0} м)")
-                    });
-                    continue;
-                }
-
                 Creature creature = col.GetComponentInParent<Creature>();
-                if (creature != null)
+                if (creature)
                 {
                     if (!_sonarVisitedEntities.Add(creature.transform)) continue;
+                    if (creature.liveMixin && !creature.liveMixin.IsAlive()) continue;
+                    bool attacking = ShipDiagnosticsController.IsLeviathanAttackingShip(creature.GetComponent<AttackCyclops>(), _sub);
                     _sonarContacts.Add(new AesaSonarContact
                     {
                         WorldPosition = colTf.position,
                         DistanceMeters = dist,
-                        Category = SonarContactCategory.PassiveCreature,
-                        HighlightColor = new Color(0.15f, 1.0f, 0.55f),
-                        Label = AlfaLoc.Pick($"FAUNA ({dist:0}m)", $"海洋生物 ({dist:0}m)", $"ФАУНА ({dist:0} м)")
+                        Category = attacking ? SonarContactCategory.HostileLeviathan : SonarContactCategory.PassiveCreature,
+                        HighlightColor = attacking ? new Color(1.0f, 0.15f, 0.25f) : new Color(0.15f, 1.0f, 0.55f),
+                        Label = attacking
+                            ? AlfaLoc.Pick($"HOSTILE ({dist:0}m)", $"敌对目标 ({dist:0}m)", $"УГРОЗА ({dist:0} м)")
+                            : AlfaLoc.Pick($"FAUNA ({dist:0}m)", $"海洋生物 ({dist:0}m)", $"ФАУНА ({dist:0} м)")
                     });
                     continue;
                 }
@@ -4434,7 +4549,7 @@ namespace AlfaSubMod.Modules
 
                 AggressiveWhenSeeTarget agg = col.GetComponentInParent<AggressiveWhenSeeTarget>();
                 Creature cr = agg != null ? (agg.creature != null ? agg.creature : agg.GetComponent<Creature>()) : col.GetComponentInParent<Creature>();
-                if (agg == null && cr == null) continue;
+                if ((agg == null && cr == null) || cr is Reefback) continue;
 
                 Transform candTf = agg != null ? agg.transform : cr.transform;
                 string nm = candTf.name;
@@ -5722,6 +5837,9 @@ namespace AlfaSubMod.Modules
                 if (c.transform.IsChildOf(transform)) continue;
                 if (p != null && c.transform.IsChildOf(p.transform)) continue;
                 if (pv != null && c.transform.IsChildOf(pv.transform)) continue;
+                // Small fish crossing the clearance ray are not grounding hazards.
+                var body = c.attachedRigidbody;
+                if (body && body.mass < AlfaHullContact.MinImpactMass && body.GetComponentInParent<Creature>()) continue;
                 if (_rayHitBuffer[i].distance < nearest)
                 {
                     nearest = _rayHitBuffer[i].distance;
@@ -6425,6 +6543,14 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        internal string VisibleLeaveSeatKey
+        {
+            get
+            {
+                var text = _rightControlCells[9]?.KeyText;
+                return text && text.isActiveAndEnabled ? text.text : null;
+            }
+        }
         private void UpdateRightHelmControlsGrid(bool flightMode)
         {
             if (_rightControlsSubheaderText != null)
@@ -6470,7 +6596,9 @@ namespace AlfaSubMod.Modules
             SetCtrl(6, "T", AlfaLoc.Pick("Fire Torpedo", "发射左轮鱼雷", "Пуск торпеды"));
             SetCtrl(7, "J", AlfaLoc.Pick("Drop Decoy", "投放声学诱饵", "Выпуск приманки"));
             SetCtrl(8, "V / H", AlfaLoc.Pick("Cam / Horn", "外摄 / 汽笛", "Камера / гудок"));
-            SetCtrl(9, "Esc/RMB", AlfaLoc.Pick("Lower & Exit", "连贯降座离席", "Опустить и выйти"));
+            var leaveKey = Plugin.LeaveHelmKey?.Value ?? KeyCode.B;
+            SetCtrl(9, leaveKey == KeyCode.None ? "Esc" : leaveKey.ToString(),
+                AlfaLoc.Pick("Leave pilot seat", "离开驾驶座", "Покинуть кресло"), true);
         }
 
         private void UpdateBowReference()

@@ -182,7 +182,6 @@ namespace AlfaSubMod.Core
         public float MinFov = 21.6667f; // 65 / 3.0 = exact 3.0x optical zoom
         public float MaxFov = 85f;
         public float DefaultFov = 65f;
-        public float PanSensitivity = 2.2f;
         public float ZoomSpeed = 25f;
 
         // [B3-07] Tactical Night Vision, Laser Rangefinder & Recon Beacon Telemetry
@@ -480,8 +479,11 @@ namespace AlfaSubMod.Core
             SyncCyclopsSonarFxToCamera(active.CameraComponent, subSonarActive, subSonarProg);
 
             // Smooth mouse pan & tilt (cancels recentering if moved manually)
-            float mx = Input.GetAxis("Mouse X") * PanSensitivity;
-            float my = Input.GetAxis("Mouse Y") * PanSensitivity;
+            float zoomScale = Mathf.Tan(active.CurrentFov * Mathf.Deg2Rad * 0.5f) / Mathf.Tan(DefaultFov * Mathf.Deg2Rad * 0.5f);
+            Vector2 look = GameInput.GetLookDelta() * Mathf.Min(1f, zoomScale);
+            if (Player.main != null) look *= Player.main.mesmerizedSpeedMultiplier;
+            float mx = look.x;
+            float my = look.y;
             if (Mathf.Abs(mx) > 0.001f || Mathf.Abs(my) > 0.001f)
             {
                 active.IsRecentering = false;

@@ -7,7 +7,17 @@ namespace AlfaSubMod.Modules
     // Query the same exterior compound shapes that PhysX uses on the ship.
     internal sealed class AlfaTerrainGuard
     {
+        internal System.Action<Collider, float, Vector3> OnImpact;
+        private Collider deepestObstacle;
+        private Vector3 deepestHullCenter;
         private Collider[] nearby = new Collider[256];
+        // Use the same neighborhood query for cabin contact filtering and for terrain prediction.
+        // Moving objects are included only in the former; they retain their native PhysX motion.
+        private Collider[] world = new Collider[256];
+        private Bounds[] worldBounds = new Bounds[256];
+        private int worldCount;
+        private int queryMask;
+        private AlfaSubMod.Core.AlfaInteriorController interior;
         private readonly int mask = (1 << LayerID.TerrainCollider) | (1 << LayerID.Default) | (1 << LayerID.NotUseable);
         private readonly Pose[] safe = new Pose[12];
         private int nextSafe, safeCount;
@@ -38,6 +48,12 @@ namespace AlfaSubMod.Modules
             if (hull != null && hull.Length > 0) return true;
             if (rig == null || rig.ExteriorCollider == null) return false;
             body = rigidbody;
+            queryMask = mask;
+            // Fish have additional project-specific physics layers. Use Unity's collision
+            // matrix for walkable cabin walls (Default) rather than enumerating creature layers.
+            for (int layer = 0; layer < 32; layer++)
+                if (!Physics.GetIgnoreLayerCollision(LayerID.Default, layer)) queryMask |= 1 << layer;
+            interior = rig.GetComponent<AlfaSubMod.Core.AlfaInteriorController>();
             if (rig.ExteriorColliders != null && rig.ExteriorColliders.Length > 0
                 && rig.ExteriorColliders[0] && rig.ExteriorColliders[0].attachedRigidbody == body)
             {
@@ -61,26 +77,50 @@ namespace AlfaSubMod.Modules
             float reach = 34f + margin;
             Vector3 extent = new Vector3(reach, reach, reach);
             int count;
-            while ((count = Physics.OverlapBoxNonAlloc(origin, extent, nearby, Quaternion.identity, mask,
+
+            while ((count = Physics.OverlapBoxNonAlloc(origin, extent, nearby, Quaternion.identity, queryMask,
                 QueryTriggerInteraction.Ignore)) == nearby.Length)
                 System.Array.Resize(ref nearby, nearby.Length * 2);
-            obstacleCount = 0;
-            for (int i = 0; i < count; i++)
-                if (IsObstacle(nearby[i])) nearby[obstacleCount++] = nearby[i];
-            if (nearbyBounds.Length < obstacleCount)
+            if (nearbyBounds.Length < count)
             {
                 nearbyBounds = new Bounds[nearby.Length];
                 groupCandidates = new int[3 * nearby.Length];
             }
-            for (int i = 0; i < obstacleCount; i++) nearbyBounds[i] = nearby[i].bounds;
-        }
+            if (world.Length < count)
+            {
+                world = new Collider[nearby.Length];
+                worldBounds = new Bounds[nearby.Length];
+            }
+            obstacleCount = worldCount = 0;
+            for (int i = 0; i < count; i++)
+            {
+                Collider part = nearby[i];
+                if (!part || part.isTrigger || part.transform.IsChildOf(body.transform) || part is CharacterController ||
+                    (Player.main && part.transform.IsChildOf(Player.main.transform))) continue;
+                Rigidbody other = part.attachedRigidbody;
+                bool terrain = (!other || other.isKinematic) && ((1 << part.gameObject.layer) & mask) != 0;
+                if (!terrain && !other) continue;
+                Bounds actual = part.bounds;
+                if (terrain)
+                {
+                    nearby[obstacleCount] = part;
+                    nearbyBounds[obstacleCount++] = actual;
+                }
+                // Loose cargo inside a cabin still needs its floors and walls. Exterior bodies
+                // (including fish and other vehicles) should contact only the visible outer hull.
+                if (other && interior && interior.IsLocalPointInsideHull(body.transform.InverseTransformPoint(other.worldCenterOfMass), -0.10f)
+                    && !other.GetComponentInParent<Creature>()) continue;
+                world[worldCount] = part;
+                Bounds swept = actual;
+                if (other && !other.isKinematic)
+                {
+                    Vector3 endpoint = swept.center + other.velocity * 0.25f;
+                    swept.Encapsulate(new Bounds(endpoint, swept.size));
+                    swept.Expand(6f); // Include bodies that start moving between parked scans.
+                }
+                worldBounds[worldCount++] = swept;
+            }
 
-        private bool IsObstacle(Collider c)
-        {
-            return c && !c.isTrigger && !c.transform.IsChildOf(body.transform)
-                && (c.attachedRigidbody == null || c.attachedRigidbody.isKinematic)
-                && !(c is CharacterController)
-                && (!Player.main || !c.transform.IsChildOf(Player.main.transform));
         }
 
         // Refresh on every physics call so moving doors, pump jets and changing enabled states are included.
@@ -161,6 +201,8 @@ namespace AlfaSubMod.Modules
                     {
                         deepest = depth;
                         push = direction;
+                        deepestObstacle = other;
+                        deepestHullCenter = projectedHull[j].center;
                     }
                 }
             }
@@ -253,7 +295,7 @@ namespace AlfaSubMod.Modules
             if (!Bind(rigidbody, rig)) return;
             Pose pose = new Pose(body.position, body.rotation);
             QueryNeighborhood(pose.position, Mathf.Max(2f, body.velocity.magnitude * dt + 0.1f));
-            rig.InteriorContacts.FilterTerrain(rig, nearby, nearbyBounds, obstacleCount);
+            rig.InteriorContacts.FilterTerrain(rig, world, worldBounds, worldCount);
             if (obstacleCount == 0) { Remember(pose); return; }
             SnapshotHull();
             float depth = Depth(pose, out Vector3 normal);
@@ -266,6 +308,8 @@ namespace AlfaSubMod.Modules
             Vector3 velocity = body.velocity, angular = body.angularVelocity;
             if (velocity.sqrMagnitude + angular.sqrMagnitude < 1e-10f) return;
             if (PathClear(pose, velocity, angular, dt, out normal)) return;
+            float approachSpeed = -Vector3.Dot(velocity + Vector3.Cross(angular, deepestHullCenter - pose.position), normal);
+            if (approachSpeed > 0f) OnImpact?.Invoke(deepestObstacle, approachSpeed, deepestHullCenter);
             // Keep free translations and tangential sliding even if a yaw sweeps the stern into terrain.
             if (!PathClear(pose, Vector3.zero, angular, dt, out _)) angular = Vector3.zero;
             for (int i = 0; i < 4; i++)
@@ -285,7 +329,7 @@ namespace AlfaSubMod.Modules
         {
             if (!Bind(rigidbody, rig)) return;
             QueryNeighborhood(body.position, 2f);
-            rig.InteriorContacts.FilterTerrain(rig, nearby, nearbyBounds, obstacleCount);
+            rig.InteriorContacts.FilterTerrain(rig, world, worldBounds, worldCount);
         }
     }
 }

@@ -39,12 +39,36 @@ namespace AlfaSubMod.Assets
 
         public void SetPlayerOutside(AlfaSubRig rig, IEnumerable<Collider> playerParts, bool outside)
         {
-            if (!outside) { ClearPairs(outsidePlayer); return; }
+            if (!outside) { RestorePlayerContacts(); return; }
             foreach (var part in Shapes(rig))
                 if (part && part.enabled)
                     foreach (var playerPart in playerParts)
                         if (playerPart && playerPart != part && playerPart.enabled && !Physics.GetIgnoreCollision(part, playerPart))
                             IgnorePair(outsidePlayer, part, playerPart);
+        }
+
+        // Boarding opens the deck and can disable the swimming/standing capsule before
+        // a stored outside pair is released. Keep ownership until both shapes are live.
+        public void RestorePlayerContacts()
+        {
+            if (outsidePlayer.Count == 0) return;
+            expired.Clear();
+            foreach (var pair in outsidePlayer)
+            {
+                var actor = pair.Key;
+                if (!actor) { expired.Add(actor); continue; }
+                if (!actor.enabled || !actor.gameObject.activeInHierarchy) continue;
+                var parts = pair.Value;
+                for (int i = parts.Count - 1; i >= 0; i--)
+                {
+                    var part = parts[i];
+                    if (part && (!part.enabled || !part.gameObject.activeInHierarchy)) continue;
+                    if (part) Physics.IgnoreCollision(part, actor, false);
+                    parts.RemoveAt(i);
+                }
+                if (parts.Count == 0) expired.Add(actor);
+            }
+            foreach (var actor in expired) outsidePlayer.Remove(actor);
         }
 
         public void FilterTerrain(AlfaSubRig rig, Collider[] obstacles, Bounds[] obstacleBounds, int count)

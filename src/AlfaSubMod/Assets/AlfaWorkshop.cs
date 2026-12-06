@@ -15,13 +15,13 @@ namespace AlfaSubMod.Assets
         internal static CraftTree.Type Tree;
         internal static readonly Dictionary<int, TechType> Modules = new Dictionary<int, TechType>();
         internal static readonly Dictionary<TechType, TechType> Effect = new Dictionary<TechType, TechType>();
-        internal static readonly TechType[] Rounds = new TechType[4];
+        internal static readonly TechType[] Rounds = new TechType[5];
         internal static string StableId(TechType type)
         {
             if (type == TechType.None) return "None";
             foreach (var pair in Modules) if (pair.Value == type) return "Alfa705M" + pair.Key.ToString("00");
             int index = System.Array.IndexOf(Rounds,type);
-            return index >= 0 ? "Alfa705T0" + (1 + index) : type.ToString();
+            return index == 4 ? "Alfa705T09" : index >= 0 ? "Alfa705T0" + (1 + index) : type.ToString();
         }
 
         internal static bool TryRead(string id, out TechType type)
@@ -30,7 +30,8 @@ namespace AlfaSubMod.Assets
             if (string.IsNullOrEmpty(id) || id.Length != 10 || !id.StartsWith("Alfa705", System.StringComparison.Ordinal)
                 || !int.TryParse(id.Substring(8),out int index)) return false;
             if (id[7] == 'M') return Modules.TryGetValue(index,out type);
-            if (id[7] != 'T' || index < 1 || index > Rounds.Length) return false;
+            if (id[7] != 'T' || (index != 9 && (index < 1 || index > 4))) return false;
+            if (index == 9) index = 5;
             type = Rounds[index-1];
             return type != TechType.None;
         }
@@ -79,7 +80,7 @@ namespace AlfaSubMod.Assets
                 }
                 else
                 {
-                    Rounds[number - 1] = info.TechType;
+                    Rounds[number == 9 ? 4 : number - 1] = info.TechType;
                     ammo.AddCraftingNode(info.TechType);
                 }
             }
@@ -107,6 +108,33 @@ namespace AlfaSubMod.Assets
             T(2,"Large gas torpedo","大型毒云鱼雷",TechType.GasTorpedo);
             T(3,"Large decoy torpedo","大型拟饵鱼雷",TechType.CyclopsDecoy);
             T(4,"Large vortex torpedo","大型涡流鱼雷",TechType.WhirlpoolTorpedo);
+            T(9,"Flechette burst torpedo","箭形破片近炸鱼雷",TechType.WhirlpoolTorpedo);
+        }
+
+        internal static void RestoreFixturePhysics(Transform ship)
+        {
+            Transform desk = ship.Find("Alfa705Workshop");
+            if (desk == null) return;
+            // Older saves serialized this generated fixture as a second vanilla Fabricator.
+            // Only remove a direct child with the original class and matching authored mount pose.
+            for (int i = ship.childCount - 1; i >= 0; --i)
+            {
+                var child = ship.GetChild(i);
+                if (child == desk || child.name != "Fabricator(Clone)" ||
+                    (child.localPosition - desk.localPosition).sqrMagnitude > 0.0625f ||
+                    Quaternion.Angle(child.localRotation, desk.localRotation) > 1f) continue;
+                var prefab = child.GetComponent<PrefabIdentifier>();
+                if (prefab == null || prefab.ClassId != "9f16d82b-11f4-4eeb-aedf-f2fa2bfca8e3" ||
+                    child.GetComponentInChildren<Fabricator>(true) == null) continue;
+                Debug.Log($"[AlfaWorkshop] Removing serialized duplicate fixed workshop at {child.localPosition:F3}");
+                child.gameObject.SetActive(false);
+                Object.Destroy(child.gameObject);
+            }
+            foreach (var body in desk.GetComponentsInChildren<Rigidbody>(true))
+            {
+                body.isKinematic = true;
+                body.useGravity = false;
+            }
         }
 
         internal static IEnumerator Mount(Transform ship, Vector3 position)
@@ -118,8 +146,6 @@ namespace AlfaSubMod.Assets
             var desk = Object.Instantiate(template, ship, false);
             desk.name = "Alfa705Workshop";
             desk.transform.localPosition = position;
-            foreach (var renderer in desk.GetComponentsInChildren<Renderer>(true)) renderer.enabled = false;
-            foreach (var collider in desk.GetComponentsInChildren<Collider>(true)) collider.enabled = false;
             var fab = desk.GetComponentInChildren<Fabricator>(true);
             if (fab == null)
             {
@@ -127,7 +153,16 @@ namespace AlfaSubMod.Assets
                 yield break;
             }
             var construction = desk.GetComponent<Constructable>();
-            if (construction != null) construction.SetState(true);
+            if (construction != null)
+            {
+                construction.SetState(true);
+                construction.deconstructionAllowed = false;
+                // Only the native crafting interaction belongs to this permanent fitting.
+                // A Constructable would be adopted and reparented as player furniture.
+                Object.Destroy(construction);
+            }
+            foreach (var renderer in desk.GetComponentsInChildren<Renderer>(true)) renderer.enabled = false;
+            foreach (var collider in desk.GetComponentsInChildren<Collider>(true)) collider.enabled = false;
             fab.enabled = true;
             fab.craftTree = Tree;
             fab.handOverText = "Alfa705UseWorkshop";
@@ -137,7 +172,18 @@ namespace AlfaSubMod.Assets
             var hit = fab.gameObject.AddComponent<BoxCollider>();
             hit.size = new Vector3(0.7f,0.26f,0.72f);
             AlfaSubMod.Modules.NuclearPowerGridSystem.ConfigureInteractableCollider(fab.gameObject, hit);
+            // The workshop is reconstructed from the ship model on every load.
+            foreach (var id in desk.GetComponentsInChildren<UniqueIdentifier>(true))
+                Object.Destroy(id);
+            RestoreFixturePhysics(ship);
             desk.SetActive(true);
+            // The interactable remains a solid raycast target, but fixed fittings must not
+            // transmit impulses to their own moving hull through a nested kinematic body.
+            var hullBody = ship.GetComponent<Rigidbody>();
+            if (hit.attachedRigidbody != hullBody)
+                foreach (var other in ship.GetComponentsInChildren<Collider>(true))
+                    if (other.enabled && !other.isTrigger && other.attachedRigidbody == hullBody)
+                        Physics.IgnoreCollision(hit, other, true);
         }
     }
 }

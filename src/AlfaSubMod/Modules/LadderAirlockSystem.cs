@@ -723,6 +723,10 @@ namespace AlfaSubMod.Modules
             if (sculptedPivot != null)
             {
                 sculptedClosedRot = sculptedPivot.localRotation;
+                // The stationary seal handles blocking; the dedicated leaf trigger
+                // handles clicks. Decorative moving meshes need no solid shape.
+                foreach (var mesh in sculptedPivot.GetComponentsInChildren<MeshCollider>(true))
+                    if (!mesh.isTrigger) mesh.enabled = false;
             }
             else
             {
@@ -1503,7 +1507,12 @@ namespace AlfaSubMod.Modules
                 _isClimbing = false;
             }
 
-            if (Player.main != null) CompleteLadderClimb(ladderIndex, climbUp);
+            if (Player.main != null)
+            {
+                var interior = GetComponent<AlfaInteriorController>();
+                if (interior) interior.EnterSubmarine(Player.main, climbUp ? def.upperLandingLocal : def.lowerLandingLocal);
+                CompleteLadderClimb(ladderIndex, climbUp);
+            }
         }
 
         private void CompleteLadderClimb(int ladderIndex, bool climbUp)
@@ -1944,18 +1953,6 @@ namespace AlfaSubMod.Modules
 
             BindPersonnelHatchLidPivots();
 
-            // IT11-02 (#260): Ensure EVERY LayerID.Useable interactable collider on this submarine ignores EVERY
-            // Player Collider (including dry-walking CharacterController!) so crew never vault onto interaction boxes.
-            var allCols = GetComponentsInChildren<Collider>(true);
-            for (int i = 0; i < allCols.Length; i++)
-            {
-                var c = allCols[i];
-                if (c != null && c.gameObject.layer == LayerID.Useable)
-                {
-                    NuclearPowerGridSystem.IgnorePlayerAllColliders(c);
-                }
-            }
-
             StartCoroutine(AnimatedPersonnelHatchTransitRoutine(useConningHatch, entering: true));
             return true;
         }
@@ -2010,12 +2007,18 @@ namespace AlfaSubMod.Modules
             // transientPassCols so finally NEVER re-enables collision with Alfa_ExteriorHull_Collider while the player
             // is inside the submarine (which catapulted the player onto the roof Y=+4.82m on BOTH hatches!).
             var playerCols = CollectAllPlayerColliders();
-            var transientPassCols = new List<Collider>(64);
+            var transientPassCols = new List<Collider>(16);
+            var transitBounds = new Bounds(transform.TransformPoint(startLocal), Vector3.zero);
+            foreach (Vector3 waypoint in new[] { trunkStartLocal, trunkMidLocal, trunkEndLocal, destLocal })
+                transitBounds.Encapsulate(transform.TransformPoint(waypoint));
+            // Bound the whole player capsule over the three linear glide segments.
+            // Only hatch/deck shapes along this particular passage need temporary pair filtering.
+            transitBounds.Expand(4f);
             var allSubCols = GetComponentsInChildren<Collider>(true);
             for (int i = 0; i < allSubCols.Length; i++)
             {
                 var c = allSubCols[i];
-                if (c == null || !c.enabled || c.isTrigger) continue;
+                if (c == null || !c.enabled || c.isTrigger || !transitBounds.Intersects(c.bounds)) continue;
                 if (c.gameObject.layer == LayerID.Useable) continue;
                 string cn = c.gameObject.name.ToLowerInvariant();
                 if (cn.Contains("exterior") || cn.Contains("hullcollider") || cn.Contains("outerhull") || cn.Contains("subhull"))
@@ -2175,23 +2178,6 @@ namespace AlfaSubMod.Modules
                     Physics.SyncTransforms();
                 }
                 SetDeckPassThrough(playerCols, transientPassCols, false);
-                // #530 + P0-10 (#543): Force-re-assert exterior hull & LayerID.Useable collision state AFTER restoring transient deck pass-through!
-                if (rig != null)
-                {
-                    rig.SetExteriorCollisionWithPlayer(entering, force: true);
-                }
-                if (entering)
-                {
-                    var useCols = GetComponentsInChildren<Collider>(true);
-                    for (int i = 0; i < useCols.Length; i++)
-                    {
-                        var uc = useCols[i];
-                        if (uc != null && uc.gameObject.layer == LayerID.Useable)
-                        {
-                            NuclearPowerGridSystem.IgnorePlayerAllColliders(uc);
-                        }
-                    }
-                }
                 if (prb != null)
                 {
                     prb.detectCollisions = true;
@@ -2224,6 +2210,10 @@ namespace AlfaSubMod.Modules
                     }
                     catch { }
                 }
+                // The final switch between swimming and walking can re-enable the
+                // destination capsule. Apply persistent filters after that switch.
+                if (pNow && rig) rig.SetExteriorCollisionWithPlayer(entering, force: true);
+                if (pNow && entering && interior) interior.IgnoreAllUseableCollidersWithPlayer(pNow, force: true);
                 ApplyHatchLidAngles(useConningHatch, 0f);
                 _isAirlockTransiting = false;
             }

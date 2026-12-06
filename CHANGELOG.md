@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.2.0-hotfix.20261206
+
+- Preserve player-built interior objects' completed or partial construction progress across saves. Medical cabinets identify the first-aid kit production timer in English, Chinese and Russian.
+- Restore the docked Prawn Suit and its cargo by their original object IDs. Saves already missing an object and its contents cannot reconstruct them from an ID alone.
+- Improve clearance under the stowed logistics arm. The helm HUD now labels the configurable Leave Helm key (default B).
+- Release creature decoys below the ventral outlet, keeping them outside the hull.
+- Includes the intervening shipboard, UI, collision and creature-interaction fixes.
+
 ## Changes in 1.2.0
 
 - Reduced shipboard frame-time spikes by cutting repeated work on the bridge, storage cabinets and interior displays.

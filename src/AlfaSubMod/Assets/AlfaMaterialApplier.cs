@@ -98,7 +98,7 @@ namespace AlfaSubMod.Assets
                 if (kv.Value == null) continue;
                 for (int i = 0; i < kv.Value.Length; i++)
                 {
-                    uniqueNames.Add(kv.Value[i]);
+                    uniqueNames.Add(ExteriorArrayMaterial(kv.Key.name, kv.Value[i]));
                 }
             }
 
@@ -126,8 +126,7 @@ namespace AlfaSubMod.Assets
                 var mats = new Material[names.Length];
                 for (int i = 0; i < names.Length; i++)
                 {
-                    string materialName = r.name == "Bow_Sonar_Optical_Lenses" && names[i] == "MAT_Emissive_Cyan_Accent"
-                        ? "MAT_AESA_Sonar_Ceramic" : names[i];
+                    string materialName = ExteriorArrayMaterial(r.name, names[i]);
                     mats[i] = sharedMaterials.TryGetValue(materialName, out var m) ? m : sharedMaterials["MAT_Alterra_Hull_White"];
                 }
                 r.sharedMaterials = mats;
@@ -160,6 +159,23 @@ namespace AlfaSubMod.Assets
             };
         }
 
+        private static string ExteriorArrayMaterial(string part, string imported)
+        {
+            if (part.StartsWith("Bow_Glass_", StringComparison.OrdinalIgnoreCase))
+                return "MAT_AESA_Sonar_Bezel";
+            if (part.StartsWith("Bow_Sonar_Optical_Lenses", StringComparison.OrdinalIgnoreCase)
+                || part.StartsWith("Bow_Sonar_Hex_Array_Tiles", StringComparison.OrdinalIgnoreCase))
+                return "MAT_AESA_Sonar_Ceramic";
+            if (part.StartsWith("Bow_Sonar_Hex_Array_Emitters", StringComparison.OrdinalIgnoreCase)
+                || part.StartsWith("Bow_Sonar_Lidar_Bezels", StringComparison.OrdinalIgnoreCase))
+                return "MAT_AESA_Sonar_Transducer";
+            if (part.StartsWith("Bow_Sonar_Hex_Array_Bezels", StringComparison.OrdinalIgnoreCase)
+                || part.StartsWith("Bow_Sonar_Optical_Bezel", StringComparison.OrdinalIgnoreCase)
+                || part.StartsWith("Bow_Sonar_Core_Sphere", StringComparison.OrdinalIgnoreCase))
+                return "MAT_AESA_Sonar_Bezel";
+            return imported;
+        }
+
         private static Material CreateMaterial(
             string matName,
             ManifestMatInfo info,
@@ -169,9 +185,32 @@ namespace AlfaSubMod.Assets
             ref int marmosetCount,
             ref int missingTexCount)
         {
+            if (matName == "MAT_Glass_Bow_Dome")
+            {
+                // The stock Cyclops glass reflection clips across this tightly curved convex shell.
+                // A lit, alpha-blended dielectric keeps the array visible without a grazing emission band.
+                var glassShader = Shader.Find("Legacy Shaders/Transparent/Diffuse") ?? Shader.Find("Transparent/Diffuse")
+                    ?? Shader.Find("Standard");
+                var cover = new Material(glassShader) { name = "Alfa_Bow_ExteriorGlass", enableInstancing = true };
+                cover.color = new Color(.31f,.43f,.46f,.11f);
+                if (glassShader.name == "Standard")
+                {
+                    cover.SetFloat("_Mode",2f);
+                    cover.SetInt("_SrcBlend",(int)UnityEngine.Rendering.BlendMode.SrcAlpha);
+                    cover.SetInt("_DstBlend",(int)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+                    cover.SetInt("_ZWrite",0);
+                    cover.EnableKeyword("_ALPHABLEND_ON");
+                    cover.DisableKeyword("_ALPHAPREMULTIPLY_ON");
+                    cover.SetFloat("_Glossiness",0f);
+                    cover.SetFloat("_GlossyReflections",0f);
+                    cover.SetFloat("_SpecularHighlights",0f);
+                    cover.renderQueue=(int)UnityEngine.Rendering.RenderQueue.Transparent;
+                }
+                return cover;
+            }
             // 1. Direct vanilla Cyclops/Base glass swaps (GI1-13: keep pure unmodified vanilla ExteriorGlassMaterial —
             //    manual _Color/_Fresnel overrides break MarmosetUBER glass curve & cause solid cyan over-bloom!)
-            if (matName == "MAT_Glass_Bow_Dome" || (info != null && info.VanillaGlassSwap == "MaterialUtils.ExteriorGlassMaterial"))
+            if (info != null && info.VanillaGlassSwap == "MaterialUtils.ExteriorGlassMaterial")
             {
                 if (MaterialUtils.ExteriorGlassMaterial != null)
                 {
@@ -302,7 +341,7 @@ namespace AlfaSubMod.Assets
             {
                 illumTex = Texture2D.whiteTexture;
             }
-            else
+            else if (ov?.DisableEmission != true)
             {
                 if (ov != null && !string.IsNullOrEmpty(ov.OverrideIllumTex))
                 {
@@ -389,6 +428,10 @@ namespace AlfaSubMod.Assets
             {
                 mat.DisableKeyword("MARMO_EMISSION");
                 mat.DisableKeyword("_EMISSION");
+                if (mat.HasProperty(GlowColorId)) mat.SetColor(GlowColorId, Color.black);
+                if (mat.HasProperty("_EmissionColor")) mat.SetColor("_EmissionColor", Color.black);
+                if (mat.HasProperty(IllumId)) mat.SetTexture(IllumId, null);
+                mat.globalIlluminationFlags = MaterialGlobalIlluminationFlags.EmissiveIsBlack;
                 if (mat.HasProperty(EnableGlowId)) mat.SetFloat(EnableGlowId, 0f);
                 if (mat.HasProperty(GlowStrengthId)) mat.SetFloat(GlowStrengthId, 0f);
                 if (mat.HasProperty(GlowStrengthNightId)) mat.SetFloat(GlowStrengthNightId, 0f);
@@ -564,10 +607,10 @@ namespace AlfaSubMod.Assets
                 // #174-1: Ultra-fine 0.1x faintly visible translucent hairline seams on hemispherical AR Dome
                 ["MAT_AR_Dome_Hairline_Seam"] = new VisualOverride { BaseColor = new Color(0.08f, 0.18f, 0.26f, 0.32f), UseSolidWhiteTexture = true, IsTransparentHologram = true, ShininessOverride = 2.0f, SpecIntOverride = 0.25f },
 
-                // AESA Bow Sonar Array (GI1-13: crisp dark gunmetal ceramic hexes + subtle 0.22 glow so ALL 410 hexes & center pupil stay razor-sharp!)
+                // Passive exterior surfaces pick up environmental light in both sonar states.
                 ["MAT_AESA_Sonar_Ceramic"] = new VisualOverride { BaseColor = new Color(0.14f, 0.18f, 0.24f, 1f), Tiling = new Vector2(1.6f, 1.6f), DisableEmission = true, GlowStrength = 0f, SpecIntOverride = 0.32f, FresnelOverride = 0.14f },
-                ["MAT_AESA_Sonar_Bezel"] = new VisualOverride { BaseColor = new Color(0.12f, 0.15f, 0.20f, 1f), Tiling = new Vector2(1.2f, 1.2f) },
-                ["MAT_AESA_Sonar_Transducer"] = new VisualOverride { BaseColor = new Color(0.72f, 0.78f, 0.86f, 1f), Tiling = new Vector2(1.6f, 1.6f) },
+                ["MAT_AESA_Sonar_Bezel"] = new VisualOverride { DisableEmission = true, GlowStrength = 0f, SpecIntOverride = .24f, FresnelOverride = .10f, BaseColor = new Color(0.12f, 0.15f, 0.20f, 1f), Tiling = new Vector2(1.2f, 1.2f) },
+                ["MAT_AESA_Sonar_Transducer"] = new VisualOverride { DisableEmission = true, GlowStrength = 0f, SpecIntOverride = .26f, FresnelOverride = .12f, BaseColor = new Color(.34f, .39f, .43f, 1f), Tiling = new Vector2(1.6f, 1.6f) },
 
                 // 1,113 Tesla-4680 Subnautica Batteries (#174-2: glow halved from 1.65 -> 0.80 for refined deep-emerald look!)
                 ["MAT_Battery_4680_Barrel"] = new VisualOverride { BaseColor = new Color(0.14f, 0.24f, 0.44f, 1f), OverrideMainTex = "battery_4680_barrel_navy_albedo.png", Tiling = new Vector2(1.4f, 1.4f) },

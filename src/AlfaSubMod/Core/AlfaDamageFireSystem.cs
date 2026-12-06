@@ -636,6 +636,12 @@ namespace AlfaSubMod.Core
             if (_initialized) TryStartVanillaDamageAndFireVfx();
         }
 
+        private void OnDisable()
+        {
+            if (!gameObject.activeInHierarchy && (VanillaFireVfxLoadedCount < FireNodes.Count || VanillaCrackVfxLoadedCount < BreachPoints.Count))
+                _vanillaVfxRequested = false;
+        }
+
         private void TryStartVanillaDamageAndFireVfx()
         {
             if (!_vanillaVfxRequested && gameObject.activeInHierarchy)
@@ -1099,9 +1105,11 @@ namespace AlfaSubMod.Core
                     SpawnInteriorFire(nearestFire);
                 }
 
-                bool fromCreature = damageInfo.dealer != null &&
-                                    (damageInfo.dealer.GetComponentInParent<Creature>() != null ||
-                                     damageInfo.dealer.GetComponentInParent<AggressiveWhenSeeTarget>() != null);
+                var attacker = damageInfo.dealer ? damageInfo.dealer.GetComponentInParent<Creature>() : null;
+                bool fromCreature = attacker && !(attacker is Reefback) &&
+                    damageInfo.damage >= AlfaHullContact.MinAttackDamage &&
+                    (damageInfo.type == DamageType.Normal || damageInfo.type == DamageType.Puncture) &&
+                    attacker.GetComponent<MeleeAttack>();
 
                 if (Time.time - _lastDamageAlertTime > 3.5f)
                 {

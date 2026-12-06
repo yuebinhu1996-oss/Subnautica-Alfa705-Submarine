@@ -14,6 +14,8 @@ namespace AlfaSubMod.Modules
         private float _expires;
         private bool _spent;
         private bool _shockOnly;
+        internal Material BubbleMaterial;
+        internal Material VapourMaterial;
 
         public void Initialize(Transform owner, float lifetime, bool shockOnly = false)
         {
@@ -70,28 +72,9 @@ namespace AlfaSubMod.Modules
             foreach (var pair in distances)
                 pair.Key.TakeDamage(MaximumDamage * Mathf.Clamp01(1f - pair.Value / BlastRadius), point, DamageType.Explosive, gameObject);
 
-            var flash = new GameObject("Alfa_UnderwaterBlast");
-            flash.transform.position = point;
-            var light = flash.AddComponent<Light>();
-            light.color = new Color(1f, 0.61f, 0.23f);
-            light.range = BlastRadius * 1.5f;
-            light.intensity = 5f;
-            Destroy(light, 0.16f);
-            var burst = flash.AddComponent<ParticleSystem>();
-            burst.Stop(true, ParticleSystemStopBehavior.StopEmittingAndClear);
-            var main = burst.main;
-            main.loop = false;
-            main.startLifetime = new ParticleSystem.MinMaxCurve(0.35f, 0.85f);
-            main.startSpeed = new ParticleSystem.MinMaxCurve(8f, 19f);
-            main.startSize = new ParticleSystem.MinMaxCurve(0.2f, 0.7f);
-            main.startColor = new Color(0.8f, 0.94f, 1f, 0.8f);
-            var emission = burst.emission;
-            emission.rateOverTime = 0f;
-            var shape = burst.shape;
-            shape.shapeType = ParticleSystemShapeType.Sphere;
-            burst.Play();
-            burst.Emit(100);
-            Destroy(flash, 1.1f);
+            var passEffect = GetComponentInChildren<AlfaCreaturePassEffect>();
+            if (passEffect) passEffect.ShowArrows(point, BubbleMaterial);
+            AlfaUnderwaterEffects.Impact(point, _shockOnly, BubbleMaterial, VapourMaterial);
             Destroy(gameObject);
         }
     }

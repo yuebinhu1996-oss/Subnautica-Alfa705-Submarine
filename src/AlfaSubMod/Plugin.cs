@@ -26,10 +26,12 @@ namespace AlfaSubMod
         internal static ManualLogSource Log { get; private set; }
         internal static bool IsAutomatedTestRunning { get; set; }
         private Harmony _harmony;
+        internal static BepInEx.Configuration.ConfigEntry<KeyCode> LeaveHelmKey { get; private set; }
 
         private void Awake()
         {
             Log = Logger;
+            LeaveHelmKey = Config.Bind("Controls", "LeaveHelmKey", KeyCode.B, "Leave the ALFA pilot seat and return to the interior deck.");
             // Prevent Subnautica's StartScreen Single-mode bootstrap from destroying BepInEx's manager object
             gameObject.hideFlags = HideFlags.HideAndDontSave;
 
@@ -795,7 +797,7 @@ namespace AlfaSubMod
         /// 5 Creature Decoys, sample warehouse items, interior/floodlights ON, live AR Dome, and a ready-to-drive
         /// Prawn Suit waiting right below/beside the stern Spherical Docking Bay (X=53m).
         /// </summary>
-        private static IEnumerator PrepareFullyEquippedPlaytestSubmarine(GameObject sub)
+        internal static IEnumerator PrepareFullyEquippedPlaytestSubmarine(GameObject sub)
         {
             if (sub == null) yield break;
 
@@ -889,6 +891,623 @@ namespace AlfaSubMod
         /// <summary>
         /// Executes and records PASS/FAIL + quantitative metrics for ALL 18 Cyclops + 5 Signature Alfa features.
         /// </summary>
+        internal static IEnumerator RunAirlockChecks(GameObject sub, InGameTestReport report)
+        {
+            var ladders = sub.GetComponent<LadderAirlockSystem>();
+            // 3. 5 Vertical Ladders + Forward Airlock + Bulkhead Doors + Fire Extinguishers
+            {
+                bool ok = false;
+                int climbSuccess = 0;
+                bool airlockOut = false;
+                bool airlockIn = false;
+                float hatchMaxDeg = 0f, exitRealSeconds = 0f, enterRealSeconds = 0f;
+                bool exited = false, entered = false;
+                if (ladders != null)
+                {
+                    for (int i = 0; i < Math.Min(5, ladders.LadderCount); i++)
+                    {
+                        if (ladders.ClimbLadder(i, climbUp: true, instantForTest: true)) climbSuccess++;
+                    }
+                    // USER-FIX-59: Wait smoothly for real animated Exit & Enter hatch-open -> vertical trunk glide -> hatch-close transit!
+                    IEnumerator AwaitTransit()
+                    {
+                        // Animation advances in game time, which can be clamped during a
+                        // cold resource frame. Also impose an independent real-time watchdog.
+                        float gameDeadline = Time.time + 3.5f;
+                        float watchdog = Time.realtimeSinceStartup + 12f;
+                        while (ladders.IsTransitAnimating && Time.time < gameDeadline && Time.realtimeSinceStartup < watchdog)
+                            yield return null;
+                    }
+                    int before = ladders.TotalAirlockTransitions;
+                    float started = Time.realtimeSinceStartup;
+                    airlockOut = ladders.ExitSubmarineViaAirlock(false);
+                    yield return AwaitTransit();
+                    exitRealSeconds = Time.realtimeSinceStartup - started;
+                    exited = !ladders.IsTransitAnimating && !ladders.IsPlayerInsideSub && ladders.TotalAirlockTransitions == before + 1;
+                    started = Time.realtimeSinceStartup;
+                    airlockIn = ladders.EnterSubmarineViaAirlock(false);
+                    yield return AwaitTransit();
+                    enterRealSeconds = Time.realtimeSinceStartup - started;
+                    entered = !ladders.IsTransitAnimating && ladders.IsPlayerInsideSub && ladders.TotalAirlockTransitions == before + 2;
+                    hatchMaxDeg = ladders.LastHatchAnimMaxAngle;
+                    bool door0WasOpen = ladders.IsBulkheadDoorOpen(0);
+                    bool doorToggled = ladders.ToggleBulkheadDoor(0) && ladders.IsBulkheadDoorOpen(0) != door0WasOpen;
+                    if (ladders.IsBulkheadDoorOpen(0))
+                    {
+                        ladders.ToggleBulkheadDoor(0);
+                    }
+                    ok = ladders.LadderCount >= 4 && climbSuccess >= 4 && airlockOut && exited && airlockIn && entered && hatchMaxDeg >= 60f && doorToggled;
+                }
+                InGameTestHarness.AddCheck(report, "FEAT-03", "4 Vertical Ladders & Animated Forward Airlock (USER-FIX-59)", ok,
+                    $"Ladders={ladders?.LadderCount ?? 0}, ClimbsOK={climbSuccess}/{ladders?.LadderCount ?? 4}, AirlockExit={airlockOut}/{exited} ({exitRealSeconds:F2}s), AirlockEnter={airlockIn}/{entered} ({enterRealSeconds:F2}s), HatchAnimMaxDeg={hatchMaxDeg:F0}deg, BulkheadDoors={ladders?.BulkheadDoorCount ?? 0}",
+                    new Dictionary<string, object>
+                    {
+                        ["ladder_count"] = ladders?.LadderCount ?? 0,
+                        ["climbs_ok"] = climbSuccess,
+                        ["hatch_anim_max_deg"] = Math.Round(hatchMaxDeg, 1)
+                    });
+            }
+
+        }
+
+        internal static IEnumerator RunSternBoardingChecks(GameObject sub, InGameTestReport report)
+        {
+            var interior = sub.GetComponent<AlfaInteriorController>();
+            var bay = sub.GetComponent<PrawnSphericalBayController>();
+            var ladders = sub.GetComponent<LadderAirlockSystem>();
+            var player = Player.main;
+            var observations = new List<string>();
+            bool Click(string name)
+            {
+                var node = sub.transform.Find(name);
+                var target = node ? node.GetComponents<HandTarget>().OfType<IHandTarget>().FirstOrDefault() : null;
+                if (target == null) { observations.Add("missing=" + name); return false; }
+                target.OnHandHover(player.guiHand);
+                target.OnHandClick(player.guiHand);
+                return true;
+            }
+            bool Landed(string leg, bool upper)
+            {
+                Vector3 local = sub.transform.InverseTransformPoint(player.transform.position);
+                Vector3 delta = local - ladders.GetLadderLandingLocal(3, upper);
+                var motor = player.groundMotor.GetComponent<CharacterController>();
+                var support = Physics.RaycastAll(player.transform.position, -sub.transform.up, 3f, ~0, QueryTriggerInteraction.Ignore)
+                    .Where(h => h.collider.transform.IsChildOf(sub.transform) && !Physics.GetIgnoreCollision(motor, h.collider))
+                    .OrderBy(h => h.distance).FirstOrDefault();
+                bool correctSub = player.GetCurrentSub() == sub.GetComponent<SubRoot>();
+                var hatch = sub.transform.Find("PrawnBay_BottomGateWalkDeck")?.GetComponent<Collider>();
+                string hatchState = hatch ? $"enabled={hatch.enabled}, ignored={Physics.GetIgnoreCollision(motor,hatch)}" : "missing";
+                observations.Add($"{leg}=(local {local}, delta {delta}, support {support.collider?.name}, hatch {hatchState}, sub {correctSub}, wet {player.IsUnderwater()}, bay {bay.State}, docked {bay.DockedPrawn != null})");
+                return correctSub && interior.IsPlayerInside && !player.IsUnderwater() && Mathf.Abs(delta.y) < .55f
+                    && new Vector2(delta.x, delta.z).magnitude < 1.1f;
+            }
+
+            interior.ExitSubmarine(player, sub.transform.TransformPoint(new Vector3(0f, -4.25f, -23f)));
+            yield return null;
+            bool entered = Click("Interact_PrawnBottomGate_Exterior") && bay.IsPersonnelTransitActive;
+            float deadline = Time.realtimeSinceStartup + 18f;
+            while (bay.IsPersonnelTransitActive && Time.realtimeSinceStartup < deadline) yield return null;
+            yield return new WaitForSeconds(.6f);
+            bool boarded = Landed("bottom", false) && entered;
+            var reached = new bool[2];
+            for (int leg = 0; leg < 2; leg++)
+            {
+                bool up = leg == 0;
+                int before = ladders.TotalLadderClimbs;
+                bool clicked = Click(up ? "Interact_Ladder_4_Bottom" : "Interact_Ladder_4_Top");
+                deadline = Time.realtimeSinceStartup + 12f;
+                while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < deadline) yield return null;
+                yield return new WaitForSeconds(.6f);
+                reached[leg] = Landed(up ? "up" : "down", up) && clicked && ladders.TotalLadderClimbs == before + 1;
+            }
+            InGameTestHarness.AddCheck(report, "R2-STERN", "Bottom gate and ladder 4 round trip",
+                boarded && reached[0] && reached[1], $"Board={boarded}, Climb={reached[0]}, Return={reached[1]}; " + string.Join(" / ", observations));
+        }
+
+        internal static IEnumerator RunWalkChecks(GameObject sub, InGameTestReport report)
+        {
+            var rig = sub.GetComponent<AlfaSubRig>();
+            var interior = sub.GetComponent<AlfaInteriorController>();
+            var ladders = sub.GetComponent<LadderAirlockSystem>();
+            var scanner = sub.GetComponent<MobileScannerRoomSystem>();
+            var prawnBay = sub.GetComponent<PrawnSphericalBayController>();
+            var logistics = sub.GetComponent<LogisticsArmSystem>();
+            // 15. COLLIDE-4X: Whole-Ship Live Player Physics Running, Anti-Floor-Drop, Anti-Wall/Equipment-Clip & Anti-Snag Gauntlet (#235)
+            {
+                int waypointsChecked = 0;
+                int floorDrops = 0;
+                int wallEscapes = 0;
+                int equipClips = 0;
+                int snagCount = 0;
+                int laddersClimbed = 0;
+                int doorsToggled = 0;
+                var collideFailures = new List<string>();
+                var routeTiming = new Dictionary<string, object>();
+
+                if (Player.main != null && interior != null && rig != null)
+                {
+                    // Keep submarine rigidly anchored (no post-NAV-4X Rigidbody interpolation drift!) during whole-ship player walking test
+                    bool prevCollideKin = rig.Rigidbody != null && rig.Rigidbody.isKinematic;
+                    RigidbodyInterpolation prevCollideInterp = rig.Rigidbody != null ? rig.Rigidbody.interpolation : RigidbodyInterpolation.None;
+                    if (rig.Rigidbody != null)
+                    {
+                        rig.Rigidbody.velocity = Vector3.zero;
+                        rig.Rigidbody.angularVelocity = Vector3.zero;
+                        rig.Rigidbody.interpolation = RigidbodyInterpolation.None;
+                        rig.Rigidbody.isKinematic = true;
+                    }
+                    Physics.SyncTransforms();
+                    yield return new WaitForFixedUpdate();
+
+                    IEnumerator RunWalkableRoute(string routeName, float deckY, Vector3[] points)
+                    {
+                        if (points.Length == 0) yield break;
+                        var player = Player.main;
+                        var controller = player.groundMotor?.GetComponent<CharacterController>();
+                        Vector3 Stand(Vector3 point) => new Vector3(point.x, deckY + 1.32f, point.z);
+                        interior.EnterSubmarine(player, Stand(points[0]));
+                        Physics.SyncTransforms();
+                        yield return new WaitForFixedUpdate();
+                        if (!controller || !controller.enabled || !controller.detectCollisions)
+                        {
+                            floorDrops++;
+                            collideFailures.Add($"{routeName}: no active dry walking capsule, mode={player.motorMode}");
+                            yield break;
+                        }
+
+                        using var profiler = (routeName.StartsWith("AftToBridge", StringComparison.Ordinal) || routeName.StartsWith("UpperDeck_Main", StringComparison.Ordinal))
+                            ? new WalkFrameProfile() : null;
+                        var segmentTiming = new List<object>(points.Length);
+                        routeTiming[routeName] = segmentTiming;
+                        for (int w = 0; w < points.Length; w++)
+                        {
+                            var witness = controller.gameObject.AddComponent<PortalContactRecorder>();
+                            var spikes = new List<object>();
+                            int frames = 0, focusedFrames = 0, over100 = 0, over1000 = 0;
+                            double worstMs = 0;
+                            // Advance the real dry controller and inspect its contacts. Teleporting
+                            // at every stride invalidates GroundMotor's moving-platform reference.
+                            float stalled = 0f;
+                            bool arrived = false;
+                            for (int step = 0; step < 200; step++)
+                            {
+                                Vector3 pos = sub.transform.InverseTransformPoint(player.transform.position);
+                                Vector3 delta = points[w] - pos;
+                                delta.y = 0f;
+                                float distance = delta.magnitude;
+                                var motion = sub.transform.TransformDirection(Vector3.ClampMagnitude(delta, .14f));
+                                long begin = System.Diagnostics.Stopwatch.GetTimestamp();
+                                profiler?.Begin(begin);
+                                controller.Move(motion - sub.transform.up * .025f);
+                                var afterMove = sub.transform.InverseTransformPoint(player.transform.position);
+                                yield return null;
+                                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - begin) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                                frames++;
+                                if (Application.isFocused) focusedFrames++;
+                                worstMs = Math.Max(worstMs, ms);
+                                if (ms >= 100.0)
+                                {
+                                    over100++;
+                                    if (profiler != null)
+                                    {
+                                        var sample = profiler.End(ms);
+                                        sample["frame"] = Time.frameCount;
+                                        sample["interval_ms"] = Math.Round(ms, 2);
+                                        sample["map_chunks"] = scanner?.NativeMapChunks ?? 0;
+                                        sample["map_active"] = scanner != null && scanner.IsMiniWorldActive;
+                                        spikes.Add(sample);
+                                    }
+                                }
+                                if (ms >= 1000.0) over1000++;
+
+                                Vector3 after = sub.transform.InverseTransformPoint(player.transform.position);
+                                Vector3 center = controller.transform.TransformPoint(controller.center);
+                                float boots = sub.transform.InverseTransformPoint(center - Vector3.up * controller.bounds.extents.y).y;
+                                string support = "none";
+                                float supportY = float.NegativeInfinity;
+                                foreach (var hit in Physics.RaycastAll(center, -sub.transform.up, 2.3f, ~0, QueryTriggerInteraction.Ignore))
+                                {
+                                    if (!hit.collider.transform.IsChildOf(sub.transform) ||
+                                        hit.collider.transform.IsChildOf(player.transform) || Vector3.Dot(hit.normal, sub.transform.up) < .4f) continue;
+                                    float y = sub.transform.InverseTransformPoint(hit.point).y;
+                                    if (y > supportY && !Physics.GetIgnoreCollision(controller, hit.collider))
+                                    {
+                                        support = hit.collider.name;
+                                        supportY = y;
+                                    }
+                                }
+                                if (boots < deckY - .35f || support == "none" || player.IsUnderwater())
+                                {
+                                    floorDrops++;
+                                    collideFailures.Add($"DROP({routeName}[{w}], at={after:F2}, boots={boots:F2}, deck={deckY:F2}, support={support}@{supportY:F2}, wet={player.IsUnderwater()}, motor={player.motorMode}, velocity={player.groundMotor.movement.velocity:F2}, platform={player.groundMotor.movingPlatform.activePlatform?.name})");
+                                    break;
+                                }
+                                Vector3 remaining = points[w] - after;
+                                remaining.y = 0f;
+                                if (remaining.magnitude < .11f) { arrived = true; break; }
+                                stalled = distance - remaining.magnitude < .01f ? stalled + Time.fixedDeltaTime : 0f;
+                                if (stalled > .30f || step == 199)
+                                {
+                                    snagCount++;
+                                    collideFailures.Add($"SNAG({routeName}[{w}] at={after:F2} to={points[w]:F2} support={support}, boots={boots:F2}, side={witness.FirstSideHit}, start={pos:F3}, afterMove={afterMove:F3}, end={after:F3}, target={points[w]:F3}, remaining={remaining.magnitude:F3})");
+                                    break;
+                                }
+                            }
+                            UnityEngine.Object.Destroy(witness);
+                            waypointsChecked++;
+                            segmentTiming.Add(new Dictionary<string, object> {
+                                ["point"] = w, ["reached"] = arrived, ["frames"] = frames, ["focused_frames"] = focusedFrames,
+                                ["max_ms"] = Math.Round(worstMs, 2), ["over_100_ms"] = over100, ["over_1000_ms"] = over1000, ["slow_frames"] = spikes });
+                            // Record the failed segment once. Resume the next segment from its
+                            // designed origin so a single obstacle cannot invalidate every corridor.
+                            if (!arrived && w + 1 < points.Length)
+                                interior.EnterSubmarine(player, Stand(points[w]));
+                        }
+                    }
+
+                    // USER-FIX-97: Suspend auto-close and explicitly open all 10 submarine doors (8 bulkhead + 2 C-09) before walkable route sweep
+                    ladders?.SetAutoCloseSuspended(true);
+                    prawnBay?.SetAutoCloseSuspended(true);
+                    if (ladders != null)
+                    {
+                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
+                        {
+                            ladders.SetBulkheadDoorOpen(di, true, immediate: true);
+                        }
+                    }
+                    prawnBay?.SetAirlockVestibuleDoors(1f, 1f);
+                    Physics.SyncTransforms();
+                    yield return new WaitForFixedUpdate();
+
+                    // 15a. Run REAL Player across 58+ waypoints covering EVERY compartment on BOTH decks (USER-FIX-15/31/32: Scanner Room aisles + Both X=42m Gates + Depressed Airlock!)
+                    Vector3[] upperFullRoute =
+                    {
+                        new Vector3(0.0f, 0f, 20.5f), new Vector3(0.0f, 0f, 17.5f),
+                        new Vector3(1.80f, 0f, 15.0f), new Vector3(1.80f, 0f, 13.0f), new Vector3(1.80f, 0f, 11.0f),
+                        new Vector3(0.0f, 0f, 9.2f), new Vector3(-1.80f, 0f, 11.0f), new Vector3(-1.80f, 0f, 13.0f),
+                        new Vector3(-1.80f, 0f, 15.0f), new Vector3(-1.80f, 0f, 13.0f), new Vector3(-1.80f, 0f, 11.0f),
+                        new Vector3(0.0f, 0f, 9.2f),
+                        new Vector3(0.0f, 0f, 6.0f), new Vector3(1.5f, 0f, 3.0f),
+                        new Vector3(-1.5f, 0f, 0.0f), new Vector3(0.0f, 0f, -4.0f), new Vector3(0.0f, 0f, -8.5f),
+                        new Vector3(1.65f, 0f, -10.2f), new Vector3(1.65f, 0f, -12.8f), new Vector3(1.65f, 0f, -10.2f),
+                        // IT19-02: Route cleanly inboard around the real open Aft Ladder 4 floor hatch (-1.45, -9.85) toward Stbd X=42m gate!
+                        new Vector3(0.0f, 0f, -8.5f), new Vector3(-0.55f, 0f, -10.2f), new Vector3(-1.65f, 0f, -10.85f), new Vector3(-1.65f, 0f, -12.8f)
+                    };
+                    yield return RunWalkableRoute("UpperDeck_Main_BothX42Gates", 0.0f, upperFullRoute);
+                    // From the aft upper hall, pass the scanner aisles and walk into the bridge.
+                    var approach = upperFullRoute.Take(17).Reverse().ToArray();
+                    yield return RunWalkableRoute("AftToBridge_Repeat", 0f, approach);
+                    interior.ExitSubmarine(Player.main, sub.transform.position + sub.transform.right * 85f);
+                    yield return new WaitForSecondsRealtime(12f);
+                    yield return RunWalkableRoute("AftToBridge_After12sAway85m", 0f, approach);
+                    if (Environment.GetEnvironmentVariable("ALFA_WALK_ONLY") == "1")
+                    {
+                        var ar = sub.GetComponent<ARDomeCockpitController>();
+                        ARDomeCockpitController.ApplyWalkingFirstPersonWorldYawAndPitch(Player.main, sub.transform.eulerAngles.y, 0f);
+                        yield return null;
+                        var eye = MainCamera.camera;
+                        var previousTarget = eye.targetTexture;
+                        var previousActive = RenderTexture.active;
+                        var target = RenderTexture.GetTemporary(960, 540, 24, RenderTextureFormat.ARGB32);
+                        var pixels = new Texture2D(target.width, target.height, TextureFormat.RGB24, false);
+                        GameObject marker = null;
+                        Material markerMaterial = null;
+                        int changed = 0, backgroundChanged = 0;
+                        try
+                        {
+                            eye.targetTexture = target;
+                            Color32[] CaptureGlass(string name)
+                            {
+                                eye.Render();
+                                RenderTexture.active = target;
+                                pixels.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
+                                pixels.Apply(false);
+                                System.IO.File.WriteAllBytes(System.IO.Path.Combine(InGameTestHarness.Instance.RunOutputDirectory, name), pixels.EncodeToPNG());
+                                return pixels.GetPixels32();
+                            }
+                            yield return null;
+                            var clean = CaptureGlass("bow-glass-on-foot.png");
+                            marker = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+                            marker.name = "Alfa_Test_ExteriorSightline";
+                            marker.GetComponent<Collider>().enabled = false;
+                            marker.transform.position = eye.ViewportToWorldPoint(new Vector3(.5f, .62f, 20f));
+                            marker.transform.localScale = Vector3.one * 2f;
+                            markerMaterial = new Material(Shader.Find("Unlit/Color")) { color = Color.magenta };
+                            marker.GetComponent<Renderer>().sharedMaterial = markerMaterial;
+                            yield return null;
+                            yield return null;
+                            var marked = CaptureGlass("bow-glass-exterior-sightline.png");
+                            // Quantify the projected marker after underwater attenuation, and
+                            // reject uniform exposure changes using an equal-size nearby patch.
+                            for (int y = 323; y <= 345; y++)
+                            for (int x = 469; x <= 491; x++)
+                            {
+                                bool Different(int px)
+                                {
+                                    int i = y * target.width + px;
+                                    return Math.Max(Math.Abs(marked[i].r - clean[i].r),
+                                        Math.Max(Math.Abs(marked[i].g - clean[i].g), Math.Abs(marked[i].b - clean[i].b))) >= 8;
+                                }
+                                if (Different(x)) changed++;
+                                if (Different(x - 50)) backgroundChanged++;
+                            }
+                        }
+                        finally
+                        {
+                            if (marker) { marker.SetActive(false); UnityEngine.Object.Destroy(marker); }
+                            if (markerMaterial) UnityEngine.Object.Destroy(markerMaterial);
+                            eye.targetTexture = previousTarget;
+                            RenderTexture.active = previousActive;
+                            RenderTexture.ReleaseTemporary(target);
+                            UnityEngine.Object.Destroy(pixels);
+                        }
+                        InGameTestHarness.AddCheck(report, "FEEDBACK-BOW-GLASS", "Forward view on foot resolves an exterior marker through the bow",
+                            ar && ar.ScheduledOceanFrames > 0 && changed >= 64 && changed > backgroundChanged * 3,
+                            $"interior={rig.BowGlassInteriorRenderer?.sharedMaterial?.name}, exterior={rig.BowGlassExteriorRenderer?.sharedMaterial?.name}, eye={eye.name}, frames={ar.ScheduledOceanFrames}, exterior_marker_pixels={changed}, background_pixels={backgroundChanged}, forwardDot={Vector3.Dot(eye.transform.forward,sub.transform.forward):F2}");
+                    }
+
+                    // USER-FIX-76 + USER-FIX-92: Trimmed Reactor Upper Catwalks stop before theta = +-60 deg helical stair descent (Z_u = -17.05m)
+                    Vector3[] reactorCatwalkRoute =
+                    {
+                        new Vector3(1.65f, 0f, -12.50f), new Vector3(3.22f, 0f, -12.60f), new Vector3(3.22f, 0f, -15.65f),
+                        new Vector3(3.22f, 0f, -17.05f), new Vector3(3.22f, 0f, -15.65f), new Vector3(3.22f, 0f, -12.60f),
+                        new Vector3(1.65f, 0f, -12.50f), new Vector3(-1.65f, 0f, -12.50f), new Vector3(-3.22f, 0f, -12.60f),
+                        new Vector3(-3.22f, 0f, -15.65f), new Vector3(-3.22f, 0f, -17.05f)
+                    };
+                    yield return RunWalkableRoute("Reactor_UpperCatwalks", -0.05f, reactorCatwalkRoute);
+
+                    // #543 P0-01 + P0-02 + P0-03 Forensic Stair-Transition & Torpedo Overhead Headroom Audit
+                    {
+                        float SampleFloorLocalY(Vector3 localProbeOrigin)
+                        {
+                            Vector3 pw = sub.transform.TransformPoint(localProbeOrigin);
+                            var hits = Physics.RaycastAll(pw, -sub.transform.up, 2.5f, ~0, QueryTriggerInteraction.Ignore);
+                            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
+                            for (int i = 0; i < hits.Length; i++)
+                            {
+                                var hc = hits[i].collider;
+                                if (hc == null) continue;
+                                if (Player.main != null && hc.transform.IsChildOf(Player.main.transform)) continue;
+                                if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
+                                string hcn = hc.gameObject.name;
+                                if (hcn.IndexOf("Solid_PrawnRail_", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                                    hcn.IndexOf("Solid_ReactorPitRail_", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                                return sub.transform.InverseTransformPoint(hits[i].point).y;
+                            }
+                            return -99f;
+                        }
+
+                        // P0-01 (USER-FIX-92): Continuous helical arc descent on BOTH Port & Starboard staircases (R = 3.20m, theta = +-60 -> +-22 deg) -> C-09 (-1.26m)
+                        float[] helicalThetasDeg = { 60f, 52f, 44f, 36f, 28f, 22f };
+                        foreach (float sideSign in new[] { 1f, -1f })
+                        {
+                            float prevStairY = SampleFloorLocalY(new Vector3(sideSign * 3.20f * Mathf.Sin(helicalThetasDeg[0] * Mathf.Deg2Rad), 0.65f, -15.65f - 3.20f * Mathf.Cos(helicalThetasDeg[0] * Mathf.Deg2Rad)));
+                            for (int si = 1; si < helicalThetasDeg.Length; si++)
+                            {
+                                float rad = helicalThetasDeg[si] * Mathf.Deg2Rad;
+                                float px = sideSign * 3.20f * Mathf.Sin(rad);
+                                float pz = -15.65f - 3.20f * Mathf.Cos(rad);
+                                float curY = SampleFloorLocalY(new Vector3(px, 0.65f, pz));
+                                if (curY < -1.40f || Math.Abs(curY - prevStairY) > 0.34f)
+                                {
+                                    floorDrops++;
+                                    collideFailures.Add($"STAIR_GAP(P0-01 ReactorToC09 side={sideSign:+0;-0} theta={helicalThetasDeg[si]:F0} prevY={prevStairY:F2} curY={curY:F2})");
+                                }
+                                prevStairY = curY;
+                            }
+                            float apronToC09Y = SampleFloorLocalY(new Vector3(0.00f, 0.65f, -18.55f));
+                            if (apronToC09Y < -1.40f || Math.Abs(apronToC09Y - prevStairY) > 0.34f)
+                            {
+                                floorDrops++;
+                                collideFailures.Add($"STAIR_GAP(P0-01 ApronToC09 side={sideSign:+0;-0} prevY={prevStairY:F2} curY={apronToC09Y:F2})");
+                            }
+                        }
+
+                        // P0-02: Continuous level transition from C-09 (-1.26m) -> Prawn Catwalk (-1.26m)
+                        float[] prStairZs = { -19.65f, -20.52f, -20.80f, -21.05f };
+                        float prevPrY = SampleFloorLocalY(new Vector3(0.00f, 0.15f, prStairZs[0]));
+                        for (int pi = 1; pi < prStairZs.Length; pi++)
+                        {
+                            float curY = SampleFloorLocalY(new Vector3(0.00f, 0.15f, prStairZs[pi]));
+                            if (curY < -2.0f || Math.Abs(curY - prevPrY) > 0.28f)
+                            {
+                                snagCount++;
+                                collideFailures.Add($"STAIR_CLIFF(P0-02 C09ToPrawn Z={prStairZs[pi]:F2} prevY={prevPrY:F2} curY={curY:F2})");
+                            }
+                            prevPrY = curY;
+                        }
+
+                        // P0-03: Lower Torpedo Bay overhead headroom beneath Scanner Room table at (0, -2.35, +13.0) must be >= 2.15m (ZERO CapsuleCollider hanging down!)
+                        Vector3 torpFloorW = sub.transform.TransformPoint(new Vector3(0.00f, -2.35f, 13.00f));
+                        var ceilHits = Physics.RaycastAll(torpFloorW, sub.transform.up, 2.50f, ~0, QueryTriggerInteraction.Ignore);
+                        Array.Sort(ceilHits, (a, b) => a.distance.CompareTo(b.distance));
+                        for (int ci = 0; ci < ceilHits.Length; ci++)
+                        {
+                            var hc = ceilHits[ci].collider;
+                            if (hc == null) continue;
+                            if (Player.main != null && hc.transform.IsChildOf(Player.main.transform)) continue;
+                            if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
+                            if (ceilHits[ci].distance < 2.15f)
+                            {
+                                snagCount++;
+                                collideFailures.Add($"LOW_HEADROOM(P0-03 TorpedoBay hit {hc.gameObject.name}@{ceilHits[ci].distance:F2}m)");
+                            }
+                            break;
+                        }
+                    }
+
+                    // Unified Y=-1.26m C-09 spacecraft airlock vestibule & 360-deg Prawn Bay ring catwalk!
+                    Vector3[] c09VestibuleRoute =
+                    {
+                        new Vector3(0.0f, 0f, -18.35f), new Vector3(0.0f, 0f, -19.65f)
+                    };
+                    yield return RunWalkableRoute("C09_DepressedAirlockVestibule", -1.26f, c09VestibuleRoute);
+
+                    Vector3[] prawnCatwalkRoute =
+                    {
+                        new Vector3(0.0f, 0f, -20.80f), new Vector3(1.12f, 0f, -20.82f),
+                        new Vector3(1.56f, 0f, -21.44f), new Vector3(2.20f, 0f, -23.00f), new Vector3(1.56f, 0f, -24.56f),
+                        new Vector3(0.0f, 0f, -25.15f), new Vector3(-1.56f, 0f, -24.56f), new Vector3(-2.20f, 0f, -23.00f),
+                        new Vector3(-1.56f, 0f, -21.44f), new Vector3(-1.12f, 0f, -20.82f), new Vector3(0.0f, 0f, -20.80f)
+                    };
+                    yield return RunWalkableRoute("PrawnBay_RingCatwalk", -1.26f, prawnCatwalkRoute);
+
+                    // Verify what occupies the centerline before using the adjacent aisle.
+                    // A raised chair leaves it free; a lowered chair must stop the real capsule.
+                    interior.EnterSubmarine(Player.main, new Vector3(0f, -1.12f, 24.50f));
+                    yield return new WaitForFixedUpdate();
+                    var chairProbeMotor = Player.main.groundMotor?.GetComponent<CharacterController>();
+                    if (chairProbeMotor && chairProbeMotor.enabled)
+                    {
+                        var witness = chairProbeMotor.gameObject.AddComponent<PortalContactRecorder>();
+                        try
+                        {
+                            for (int step = 0; step < 40; step++)
+                            {
+                                chairProbeMotor.Move(-sub.transform.forward * .075f - sub.transform.up * .012f);
+                                yield return null;
+                                if (sub.transform.InverseTransformPoint(Player.main.transform.position).z < 21.75f) break;
+                            }
+                            float stoppedZ = sub.transform.InverseTransformPoint(Player.main.transform.position).z;
+                            bool clear = stoppedZ < 21.75f;
+                            InGameTestHarness.AddCheck(report, "FEEDBACK-CHAIR-PASSAGE", "Lower bridge centerline either clears or hits the physical pilot chair",
+                                clear || witness.FirstSideHit.Contains("PilotChair_SolidBody"),
+                                $"centerlineZ={stoppedZ:F2}, firstSideHit={witness.FirstSideHit}");
+                        }
+                        finally { UnityEngine.Object.Destroy(witness); }
+                    }
+                    Vector3[] lowerFullRoute =
+                    {
+                        // The physical pilot pod covers the middle of the forward floor when lowered.
+                        // Port aisle is between the real guide pillar (outer x=1.40) and the bow tube (inner x=2.34).
+                        new Vector3(0.0f, 0f, 24.5f), new Vector3(1.86f, 0f, 24.1f),
+                        new Vector3(1.86f, 0f, 20.70f), new Vector3(0.0f, 0f, 19.2f),
+                        new Vector3(0.0f, 0f, 15.5f), new Vector3(0.0f, 0f, 12.0f), new Vector3(0.0f, 0f, 7.5f),
+                        new Vector3(0.0f, 0f, 3.0f), new Vector3(0.0f, 0f, -1.5f), new Vector3(0.0f, 0f, -6.5f),
+                        new Vector3(0.0f, 0f, -9.65f), new Vector3(1.22f, 0f, -10.35f), new Vector3(1.72f, 0f, -11.20f),
+                        new Vector3(1.72f, 0f, -12.70f), new Vector3(2.72f, 0f, -14.0f), new Vector3(2.72f, 0f, -15.65f),
+                        new Vector3(2.72f, 0f, -14.0f), new Vector3(1.72f, 0f, -12.70f), new Vector3(1.72f, 0f, -11.20f),
+                        new Vector3(1.22f, 0f, -10.35f), new Vector3(0.0f, 0f, -9.65f), new Vector3(-1.22f, 0f, -10.35f),
+                        new Vector3(-1.72f, 0f, -11.20f), new Vector3(-1.72f, 0f, -12.70f), new Vector3(-2.72f, 0f, -14.0f),
+                        new Vector3(-2.72f, 0f, -15.65f)
+                    };
+                    yield return RunWalkableRoute("LowerDeck_FullBowToReactorBothSides", -2.44f, lowerFullRoute);
+
+                    // 15b. 16 Hard Wall / Hull / Equipment Ram Tests (verify ZERO wall escapes & ZERO equipment clip-through!)
+                    var ramTests = new (string name, Vector3 startLocal, Vector3 ramTargetLocal, bool isOuterWall)[]
+                    {
+                        ("UpperPortWall",      new Vector3(2.0f, 0.2f, 0.0f),    new Vector3(4.8f, 0.2f, 0.0f),    true),
+                        ("UpperStbdWall",      new Vector3(-2.0f, 0.2f, 0.0f),   new Vector3(-4.8f, 0.2f, 0.0f),   true),
+                        ("LowerPortWall",      new Vector3(0.5f, -2.2f, 20.0f),  new Vector3(4.8f, -2.2f, 20.0f),  true),
+                        ("LowerStbdWall",      new Vector3(-0.5f, -2.2f, 20.0f), new Vector3(-4.8f, -2.2f, 20.0f), true),
+                        ("FwdARDomeWall",      new Vector3(0.0f, -2.2f, 24.0f),  new Vector3(0.0f, -2.2f, 27.5f),  true),
+                        ("UpperBalconyRail",   new Vector3(1.8f, 0.2f, 20.8f),   new Vector3(1.8f, 0.2f, 23.6f),   false),
+                        ("PortLockerBank",     new Vector3(0.0f, -2.2f, 2.0f),   new Vector3(2.8f, -2.2f, 2.0f),   false),
+                        ("StbdLockerBank",     new Vector3(0.0f, -2.2f, 2.0f),   new Vector3(-2.8f, -2.2f, 2.0f),  false),
+                        ("PortTorpedoDrum",    new Vector3(0.0f, -2.2f, 13.5f),  new Vector3(2.9f, -2.2f, 13.5f),  false),
+                        ("StbdTorpedoDrum",    new Vector3(0.0f, -2.2f, 13.5f),  new Vector3(-2.9f, -2.2f, 13.5f), false),
+                        ("GlassLogisticsChute",new Vector3(0.0f, -2.2f, -8.5f),  new Vector3(0.0f, -2.2f, -12.0f), false),
+                        ("UpperCenterX42Chute",new Vector3(0.0f, 0.2f, -9.0f),   new Vector3(0.0f, 0.2f, -12.6f),  false),
+                        ("ReactorCoreVessel",  new Vector3(2.72f, -2.2f, -15.65f),new Vector3(0.0f, -2.2f, -15.65f), false),
+                        ("PrawnRailFwd",       new Vector3(0.0f, -1.10f, -20.5f), new Vector3(0.0f, -1.10f, -22.5f), false),
+                        ("PrawnRailSide",      new Vector3(2.15f, -1.10f, -23.0f),new Vector3(0.5f, -1.10f, -23.0f), false),
+                        ("TacticalConsole",    new Vector3(0.8f, 0.2f, 19.65f),  new Vector3(3.2f, 0.2f, 19.65f),  false),
+                        ("ScannerRoomTable",   new Vector3(1.8f, 0.2f, 13.0f),   new Vector3(0.0f, 0.2f, 13.0f),   false),
+                        ("BridgeWingConsole",  new Vector3(-0.8f, 0.2f, 20.95f), new Vector3(-3.2f, 0.2f, 20.95f), false)
+                    };
+
+                    for (int r = 0; r < ramTests.Length; r++)
+                    {
+                        var rt = ramTests[r];
+                        Vector3 w0 = sub.transform.TransformPoint(rt.startLocal);
+                        Vector3 w1 = sub.transform.TransformPoint(rt.ramTargetLocal);
+                        Vector3 dv = w1 - w0;
+                        float dLen = dv.magnitude;
+                        Vector3 capB = w0 + sub.transform.up * 0.35f;
+                        Vector3 capT = w0 + sub.transform.up * 1.25f;
+
+                        bool blockedBySolid = false;
+                        var hits = Physics.CapsuleCastAll(capB, capT, 0.24f, dv / dLen, dLen, ~0, QueryTriggerInteraction.Ignore);
+                        for (int hi = 0; hi < hits.Length; hi++)
+                        {
+                            var hc = hits[hi].collider;
+                            if (hc == null || hc.transform.IsChildOf(Player.main.transform)) continue;
+                            if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
+                            if (hc.gameObject.name.IndexOf("Exterior_Collider", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                            blockedBySolid = true;
+                            break;
+                        }
+
+                        if (!blockedBySolid)
+                        {
+                            if (rt.isOuterWall) wallEscapes++;
+                            else equipClips++;
+                            collideFailures.Add($"CLIP({rt.name}: ram {rt.startLocal:F1}->{rt.ramTargetLocal:F1} NOT blocked!)");
+                        }
+                    }
+
+                    // 15c. Climb ALL 5 Vertical Ladders UP & DOWN + Toggle ALL 6 Bulkhead Doors + Trigger KUKA Arms
+                    if (ladders != null)
+                    {
+                        for (int li = 0; li < Math.Min(5, ladders.LadderCount); li++)
+                        {
+                            if (ladders.ClimbLadder(li, true, instantForTest: true)) laddersClimbed++;
+                            if (ladders.ClimbLadder(li, false, instantForTest: true)) laddersClimbed++;
+                        }
+                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
+                        {
+                            if (ladders.ToggleBulkheadDoor(di)) doorsToggled++;
+                            ladders.ToggleBulkheadDoor(di); // restore
+                        }
+                    }
+                    logistics?.AutoSortAllLockers();
+
+                    // USER-FIX-97: Restore all 10 doors to closed default and re-enable auto-close
+                    if (ladders != null)
+                    {
+                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
+                        {
+                            ladders.SetBulkheadDoorOpen(di, false, immediate: true);
+                        }
+                        ladders.SetAutoCloseSuspended(false);
+                    }
+                    if (prawnBay != null)
+                    {
+                        prawnBay.SetAirlockVestibuleDoors(0f, 0f);
+                        prawnBay.SetAutoCloseSuspended(false);
+                    }
+
+                    if (rig.Rigidbody != null)
+                    {
+                        rig.Rigidbody.isKinematic = prevCollideKin;
+                        rig.Rigidbody.interpolation = prevCollideInterp;
+                    }
+                }
+
+                bool collidePass = floorDrops == 0 && wallEscapes == 0 && equipClips == 0 && snagCount == 0 && waypointsChecked >= 50;
+                if (collideFailures.Count > 0)
+                {
+                    Log?.LogWarning($"[Plugin] COLLIDE-4X Detailed Failure List ({collideFailures.Count}): {string.Join(" | ", collideFailures)}");
+                }
+                string failDetail = collideFailures.Count > 0 ? $" | FAILURES: {string.Join("; ", collideFailures)}" : "";
+                int expectedLadderClimbs = Math.Min(5, ladders?.LadderCount ?? 4) * 2;
+                InGameTestHarness.AddCheck(report, "COLLIDE-4X", "Whole-Ship Live Player Running, Collision & Anti-Snag Gauntlet", collidePass,
+                    $"Waypoints={waypointsChecked}, FloorDrops={floorDrops}, WallEscapes={wallEscapes}, EquipClips={equipClips}, Snags={snagCount}, Ladders={laddersClimbed}/{expectedLadderClimbs}, Doors={doorsToggled}/{ladders?.BulkheadDoorCount ?? 6}{failDetail}",
+                    new Dictionary<string, object>
+                    {
+                        ["waypoints_checked"] = waypointsChecked,
+                        ["frame_intervals_by_route_segment"] = routeTiming,
+                        ["floor_drops"] = floorDrops,
+                        ["wall_escapes"] = wallEscapes,
+                        ["equip_clips"] = equipClips,
+                        ["snag_count"] = snagCount,
+                        ["ladders_climbed"] = laddersClimbed,
+                        ["doors_toggled"] = doorsToggled
+                    });
+            }
+
+        }
+
         private static IEnumerator RunComplete18Plus5TestSuite(GameObject sub, InGameTestReport report)
         {
             IsAutomatedTestRunning = true;
@@ -949,45 +1568,7 @@ namespace AlfaSubMod
                     });
             }
 
-            // 3. 5 Vertical Ladders + Forward Airlock + Bulkhead Doors + Fire Extinguishers
-            {
-                bool ok = false;
-                int climbSuccess = 0;
-                bool airlockOut = false;
-                bool airlockIn = false;
-                float hatchMaxDeg = 0f;
-                if (ladders != null)
-                {
-                    for (int i = 0; i < Math.Min(5, ladders.LadderCount); i++)
-                    {
-                        if (ladders.ClimbLadder(i, climbUp: true, instantForTest: true)) climbSuccess++;
-                    }
-                    // USER-FIX-59: Wait smoothly for real animated Exit & Enter hatch-open -> vertical trunk glide -> hatch-close transit!
-                    airlockOut = ladders.ExitSubmarineViaAirlock(false);
-                    float outDl = Time.realtimeSinceStartup + 3.5f;
-                    while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < outDl) yield return null;
-                    yield return new WaitForSeconds(0.15f);
-                    airlockIn = ladders.EnterSubmarineViaAirlock(false);
-                    float inDl = Time.realtimeSinceStartup + 3.5f;
-                    while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < inDl) yield return null;
-                    hatchMaxDeg = ladders.LastHatchAnimMaxAngle;
-                    bool door0WasOpen = ladders.IsBulkheadDoorOpen(0);
-                    bool doorToggled = ladders.ToggleBulkheadDoor(0) && ladders.IsBulkheadDoorOpen(0) != door0WasOpen;
-                    if (ladders.IsBulkheadDoorOpen(0))
-                    {
-                        ladders.ToggleBulkheadDoor(0);
-                    }
-                    ok = ladders.LadderCount >= 4 && climbSuccess >= 4 && airlockOut && airlockIn && hatchMaxDeg >= 60f && doorToggled;
-                }
-                InGameTestHarness.AddCheck(report, "FEAT-03", "4 Vertical Ladders & Animated Forward Airlock (USER-FIX-59)", ok,
-                    $"Ladders={ladders?.LadderCount ?? 0}, ClimbsOK={climbSuccess}/{ladders?.LadderCount ?? 4}, AirlockExit={airlockOut}, AirlockEnter={airlockIn}, HatchAnimMaxDeg={hatchMaxDeg:F0}deg, BulkheadDoors={ladders?.BulkheadDoorCount ?? 0}",
-                    new Dictionary<string, object>
-                    {
-                        ["ladder_count"] = ladders?.LadderCount ?? 0,
-                        ["climbs_ok"] = climbSuccess,
-                        ["hatch_anim_max_deg"] = Math.Round(hatchMaxDeg, 1)
-                    });
-            }
+            yield return RunAirlockChecks(sub, report);
 
             // 4. 6x Vectored Pump-Jet Thrust + Zero-Radius In-Place Yaw Rotation
             {
@@ -1108,10 +1689,14 @@ namespace AlfaSubMod
                         ["noise_sphere_m"] = Math.Round(noiseSphere, 2)
                     });
 
+                // Allow the graphics queue to finish the preceding six-face capture before
+                // requesting another independent full-resolution diagnostic snapshot.
+                yield return null;
                 // AR2X-01: USER-FEAT-AR2X 2x Wide-Angle Spherical FOV + Distance Full-Color -> Monochrome Sonar Gradient Check (#207/#210/#237)
                 if (arDome != null)
                 {
-                    arDome.RenderARFrameNow();
+                    int requestedRevision = arDome.PanoramaRevision;
+                    yield return arDome.CaptureDiagnosticPanorama();
                     // If open-water spawn sits high above the seabed (>55m away), briefly dip over nearby red-grass seabed
                     // so AR2X-01 verifies true close-range Full Color (<=55m) + Gradient (55..105m) + Monochrome Sonar (>105m)!
                     bool dippedForAr2x = false;
@@ -1182,7 +1767,8 @@ namespace AlfaSubMod
                         }
                         Physics.SyncTransforms();
                         yield return new WaitForSeconds(0.35f);
-                        arDome.RenderARFrameNow();
+                        requestedRevision = arDome.PanoramaRevision;
+                        yield return arDome.CaptureDiagnosticPanorama();
                     }
 
                     if (arDome.LastFullColorPixelRatio >= 0.08f)
@@ -1196,17 +1782,17 @@ namespace AlfaSubMod
                     bool swimmerFogOk = arDome.IsNaturalSwimmerFogMode &&
                                         arDome.SwimmerVisibilityMeters >= 45f &&
                                         arDome.SwimmerVisibilityMeters <= 125f &&
-                                        (arDome.IsSonarPulseActive
+                                        (arDome.LastPanoramaUsedSonar
                                             ? camFarClip >= 450f
                                             : camFarClip >= 80f && camFarClip <= 160f);
-                    bool ar2xOk = arDome.Is2xSphericalProjectionActive &&
+                    bool ar2xOk = arDome.PanoramaRevision > requestedRevision && arDome.Is2xSphericalProjectionActive &&
                                   Mathf.Abs(arDome.FovMultiplier - 1.5f) < 0.05f &&
                                   swimmerFogOk &&
                                   arDome.HasValidDepthSonarData &&
                                   arDome.LastFullColorPixelRatio >= 0.08f &&
                                   (arDome.LastFullColorPixelRatio + arDome.LastGradientPixelRatio + arDome.LastMonochromeSonarPixelRatio) > 0.01f;
                     InGameTestHarness.AddCheck(report, "AR2X-01", "Natural Swimmer-View 1.5x Panoramic AR Dome w/ Finite Underwater Fog (USER-FIX-69)", ar2xOk,
-                        $"FOV={arDome.FovMultiplier:F1}x (Active={arDome.Is2xSphericalProjectionActive}), SwimmerFog={arDome.IsNaturalSwimmerFogMode} (Vis={arDome.SwimmerVisibilityMeters:F0}m, FarClip={camFarClip:F0}m), DepthValid={arDome.HasValidDepthSonarData}, Dist(min/med/max)={arDome.LastMinDistanceMeters:F1}/{arDome.LastMedianDistanceMeters:F1}/{arDome.LastMaxDistanceMeters:F1}m, Pixels(NearColor={arDome.LastFullColorPixelRatio:P1}, MidFog={arDome.LastGradientPixelRatio:P1}, FarFog={arDome.LastMonochromeSonarPixelRatio:P1}), ReefDip={dippedForAr2x}",
+                        $"FOV={arDome.FovMultiplier:F1}x (Active={arDome.Is2xSphericalProjectionActive}), SwimmerFog={arDome.IsNaturalSwimmerFogMode} (Vis={arDome.SwimmerVisibilityMeters:F0}m, FarClip={camFarClip:F0}m), Capture={requestedRevision}->{arDome.PanoramaRevision}, DepthValid={arDome.HasValidDepthSonarData}, Dist(min/med/max)={arDome.LastMinDistanceMeters:F1}/{arDome.LastMedianDistanceMeters:F1}/{arDome.LastMaxDistanceMeters:F1}m, Pixels(NearColor={arDome.LastFullColorPixelRatio:P1}, MidFog={arDome.LastGradientPixelRatio:P1}, FarFog={arDome.LastMonochromeSonarPixelRatio:P1}), ReefDip={dippedForAr2x}",
                         new Dictionary<string, object>
                         {
                             ["fov_multiplier"] = Math.Round(arDome.FovMultiplier, 2),
@@ -1328,6 +1914,14 @@ namespace AlfaSubMod
                 {
                     decoys.LoadDecoy(2);
                     bool launched = decoys.LaunchDecoy(ignoreCooldown: true);
+                    float until = Time.realtimeSinceStartup + 3f;
+                    while (launched && !decoys.LastLaunchedDecoy && Time.realtimeSinceStartup < until) yield return null;
+                    yield return new WaitForSeconds(0.3f);
+                    var deployed = decoys.LastLaunchedDecoy;
+                    float below = deployed ? Vector3.Dot(decoys.launchDropPoint.position - deployed.transform.position, sub.transform.up) : 0f;
+                    bool native = deployed && deployed.GetComponent<CyclopsDecoy>();
+                    InGameTestHarness.AddCheck(report, "DECOY-OUTLET", "Native decoy stays outside the ventral outlet",
+                        native && below > 1f, $"native={native}, belowOutlet={below:F2}m");
                     decoyOk = launched && decoys.LaunchedDecoyCount >= 1;
                 }
 
@@ -1618,6 +2212,28 @@ namespace AlfaSubMod
                     }
                     contacts = scanner.TriggerMobileScan();
                     yield return new WaitForSeconds(0.25f);
+                    var center = rig.FindNode("Anchor_MobileScannerRoom_Center");
+                    Vector3 tablePoint = center ? center.position : sub.transform.TransformPoint(new Vector3(0f, .06f, 13f));
+                    int projectorFailures = 0;
+                    for (int repeat = 0; repeat < 30; repeat++)
+                    {
+                        scanner.SetProjectorView(tablePoint, true);
+                        if (!scanner.IsMiniWorldActive) projectorFailures++;
+                        yield return null;
+                        scanner.SetProjectorView(tablePoint, false);
+                        if (scanner.IsMiniWorldActive) projectorFailures++;
+                        scanner.SetProjectorView(tablePoint + sub.transform.forward * 35f, true);
+                        if (scanner.IsMiniWorldActive) projectorFailures++;
+                        yield return null;
+                    }
+                    scanner.SetProjectorView(tablePoint, true);
+                    var maps = scanner.GetComponentsInChildren<MiniWorld>(true);
+                    int cameraCount = maps.Length == 1
+                        ? maps[0].GetComponentsInChildren<Camera>(true).Count(camera => camera.enabled) : -1;
+                    InGameTestHarness.AddCheck(report, "FEEDBACK-SCANNER-PROJECTOR",
+                        "Thirty near/focus-loss/departure cycles suspend and restore the native map",
+                        projectorFailures == 0 && maps.Length == 1 && cameraCount == 0,
+                        $"State failures={projectorFailures}, native maps={maps.Length}, enabled map cameras={cameraCount}");
                     scanOk = scanner.IsVanillaScannerTableMounted &&
                              scanner.IsMiniWorldActive &&
                              Mathf.Abs(scanner.ScanRadiusMeters - 200f) < 1.5f &&
@@ -1877,7 +2493,7 @@ namespace AlfaSubMod
                                 if (col.gameObject.name.IndexOf("BulkheadDoor", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                     col.gameObject.name.IndexOf("WatertightGate", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                     col.gameObject.name.IndexOf("DoorLeaf", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                                blockedSegments.Add($"{pathLabel}[{s}->{s + 1}] blocked by {col.gameObject.name}@{h.distance:F2}m");
+                                blockedSegments.Add($"{pathLabel}[{s}->{s + 1}] blocked by {col.gameObject.name}@{h.distance:F2}m (parent={col.transform.parent?.name}, body={col.attachedRigidbody?.name}, root={col.transform.root.name}, onShip={col.transform.IsChildOf(sub.transform)}, at={sub.transform.InverseTransformPoint(h.point)})");
                                 break;
                             }
                         }
@@ -2207,398 +2823,7 @@ namespace AlfaSubMod
                     });
             }
 
-            // 15. COLLIDE-4X: Whole-Ship Live Player Physics Running, Anti-Floor-Drop, Anti-Wall/Equipment-Clip & Anti-Snag Gauntlet (#235)
-            {
-                int waypointsChecked = 0;
-                int floorDrops = 0;
-                int wallEscapes = 0;
-                int equipClips = 0;
-                int snagCount = 0;
-                int laddersClimbed = 0;
-                int doorsToggled = 0;
-                var collideFailures = new List<string>();
-
-                if (Player.main != null && interior != null && rig != null)
-                {
-                    // Keep submarine rigidly anchored (no post-NAV-4X Rigidbody interpolation drift!) during whole-ship player walking test
-                    bool prevCollideKin = rig.Rigidbody != null && rig.Rigidbody.isKinematic;
-                    RigidbodyInterpolation prevCollideInterp = rig.Rigidbody != null ? rig.Rigidbody.interpolation : RigidbodyInterpolation.None;
-                    if (rig.Rigidbody != null)
-                    {
-                        rig.Rigidbody.velocity = Vector3.zero;
-                        rig.Rigidbody.angularVelocity = Vector3.zero;
-                        rig.Rigidbody.interpolation = RigidbodyInterpolation.None;
-                        rig.Rigidbody.isKinematic = true;
-                    }
-                    Physics.SyncTransforms();
-                    yield return new WaitForFixedUpdate();
-
-                    // Helper: get real player boot local Y using verified 1.29m eye-to-boot offset or GroundMotor CharacterController
-                    float GetPlayerBootsLocalY()
-                    {
-                        Vector3 pw = Player.main.transform.position;
-                        CharacterController cc = Player.main.groundMotor != null
-                            ? Player.main.groundMotor.GetComponent<CharacterController>()
-                            : Player.main.GetComponentInChildren<CharacterController>();
-                        if (cc != null && cc.enabled && cc.bounds.size.y > 0.5f)
-                        {
-                            return sub.transform.InverseTransformPoint(new Vector3(pw.x, cc.bounds.min.y, pw.z)).y;
-                        }
-                        return sub.transform.InverseTransformPoint(pw).y - 1.29f;
-                    }
-
-                    // Helper: run real player step-by-step across a walkable deck route verifying zero floor drops & zero snags!
-                    IEnumerator RunWalkableRoute(string routeName, float expectedDeckY, Vector3[] localWaypoints)
-                    {
-                        if (localWaypoints.Length == 0) yield break;
-                        // Land player cleanly at route start (eye Y = expectedDeckY + 1.32m)
-                        Vector3 startEyeLocal = new Vector3(localWaypoints[0].x, expectedDeckY + 1.32f, localWaypoints[0].z);
-                        interior.EnterSubmarine(Player.main, startEyeLocal);
-                        yield return new WaitForFixedUpdate();
-                        yield return new WaitForFixedUpdate();
-
-                        for (int w = 0; w < localWaypoints.Length; w++)
-                        {
-                            Vector3 targetLocal = new Vector3(localWaypoints[w].x, expectedDeckY, localWaypoints[w].z);
-                            Vector3 curLocal = sub.transform.InverseTransformPoint(Player.main.transform.position);
-                            Vector3 planarDelta = new Vector3(targetLocal.x - curLocal.x, 0f, targetLocal.z - curLocal.z);
-                            float dist = planarDelta.magnitude;
-                            int steps = Mathf.Max(1, Mathf.CeilToInt(dist / 1.15f));
-
-                            bool segmentSnagged = false;
-                            for (int st = 1; st <= steps; st++)
-                            {
-                                Vector3 prevLocal = sub.transform.InverseTransformPoint(Player.main.transform.position);
-                                Vector3 nextXZ = Vector3.Lerp(new Vector3(curLocal.x, 0f, curLocal.z), new Vector3(targetLocal.x, 0f, targetLocal.z), (float)st / steps);
-                                Vector3 stepFromW = sub.transform.TransformPoint(new Vector3(prevLocal.x, expectedDeckY, prevLocal.z));
-                                Vector3 stepToW = sub.transform.TransformPoint(new Vector3(nextXZ.x, expectedDeckY, nextXZ.z));
-                                Vector3 stepVec = stepToW - stepFromW;
-                                float stepLen = stepVec.magnitude;
-
-                                if (stepLen > 0.04f)
-                                {
-                                    // Real player capsule sweep check along this stride (detects invisible ghost walls / snags!)
-                                    Vector3 capB = stepFromW + sub.transform.up * 0.40f;
-                                    Vector3 capT = stepFromW + sub.transform.up * 1.48f;
-                                    var hits = Physics.CapsuleCastAll(capB, capT, 0.26f, stepVec / stepLen, stepLen, ~0, QueryTriggerInteraction.Ignore);
-                                    for (int hi = 0; hi < hits.Length; hi++)
-                                    {
-                                        var hc = hits[hi].collider;
-                                        if (hc == null) continue;
-                                        if (hc.transform.IsChildOf(Player.main.transform)) continue;
-                                        if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
-                                        if (hc.gameObject.name.IndexOf("Exterior_Collider", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                                        if (hc.gameObject.name.IndexOf("BulkheadDoor", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            hc.gameObject.name.IndexOf("WatertightGate", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            hc.gameObject.name.IndexOf("Airlock_ReactorPrawn", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            hc.gameObject.name.IndexOf("Vault_Gate", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                            hc.gameObject.name.IndexOf("DoorLeaf", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                                        segmentSnagged = true;
-                                        snagCount++;
-                                        collideFailures.Add($"SNAG({routeName}[{w}] @ {nextXZ:F1} hit {hc.gameObject.name})");
-                                        break;
-                                    }
-                                }
-
-                                if (segmentSnagged) break;
-
-                                // Move real Player.main + rigidBody.position in lockstep and let real Unity gravity settle for 2 FixedUpdates!
-                                Vector3 strideW = sub.transform.TransformPoint(new Vector3(nextXZ.x, expectedDeckY + 1.31f, nextXZ.z));
-                                Player.main.SetPosition(strideW);
-                                if (Player.main.rigidBody != null && !Player.main.rigidBody.isKinematic)
-                                {
-                                    Player.main.rigidBody.position = strideW;
-                                    Player.main.rigidBody.velocity = Vector3.zero;
-                                }
-                                Physics.SyncTransforms();
-                                yield return new WaitForFixedUpdate();
-                                yield return new WaitForFixedUpdate();
-
-                                float bootsY = GetPlayerBootsLocalY();
-                                // Check floor directly underneath boots via solid raycast
-                                bool hasSolidFloor = false;
-                                var fHits = Physics.RaycastAll(Player.main.transform.position, -sub.transform.up, 2.2f, ~0, QueryTriggerInteraction.Ignore);
-                                for (int fi = 0; fi < fHits.Length; fi++)
-                                {
-                                    var fc = fHits[fi].collider;
-                                    if (fc == null || fc.transform.IsChildOf(Player.main.transform)) continue;
-                                    if (fc.gameObject.layer == LayerID.Useable || fc.gameObject.layer == LayerID.NotUseable) continue;
-                                    hasSolidFloor = true;
-                                    break;
-                                }
-
-                                if (!hasSolidFloor || bootsY < expectedDeckY - 0.35f || Player.main.IsUnderwater())
-                                {
-                                    floorDrops++;
-                                    collideFailures.Add($"DROP({routeName}[{w}] @ {nextXZ:F1} bootsY={bootsY:F2}m vs deck={expectedDeckY:F2}m, floor={hasSolidFloor}, wet={Player.main.IsUnderwater()})");
-                                    break;
-                                }
-                            }
-                            waypointsChecked++;
-                        }
-                    }
-
-                    // USER-FIX-97: Suspend auto-close and explicitly open all 10 submarine doors (8 bulkhead + 2 C-09) before walkable route sweep
-                    ladders?.SetAutoCloseSuspended(true);
-                    prawnBay?.SetAutoCloseSuspended(true);
-                    if (ladders != null)
-                    {
-                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
-                        {
-                            ladders.SetBulkheadDoorOpen(di, true, immediate: true);
-                        }
-                    }
-                    prawnBay?.SetAirlockVestibuleDoors(1f, 1f);
-                    Physics.SyncTransforms();
-                    yield return new WaitForFixedUpdate();
-
-                    // 15a. Run REAL Player across 58+ waypoints covering EVERY compartment on BOTH decks (USER-FIX-15/31/32: Scanner Room aisles + Both X=42m Gates + Depressed Airlock!)
-                    Vector3[] upperFullRoute =
-                    {
-                        new Vector3(0.0f, 0f, 20.5f), new Vector3(0.0f, 0f, 17.5f),
-                        new Vector3(1.80f, 0f, 15.0f), new Vector3(1.80f, 0f, 13.0f), new Vector3(1.80f, 0f, 11.0f),
-                        new Vector3(0.0f, 0f, 9.2f), new Vector3(-1.80f, 0f, 11.0f), new Vector3(-1.80f, 0f, 13.0f),
-                        new Vector3(-1.80f, 0f, 15.0f), new Vector3(-1.80f, 0f, 13.0f), new Vector3(-1.80f, 0f, 11.0f),
-                        new Vector3(0.0f, 0f, 9.2f),
-                        new Vector3(0.0f, 0f, 6.0f), new Vector3(1.5f, 0f, 3.0f),
-                        new Vector3(-1.5f, 0f, 0.0f), new Vector3(0.0f, 0f, -4.0f), new Vector3(0.0f, 0f, -8.5f),
-                        new Vector3(1.65f, 0f, -10.2f), new Vector3(1.65f, 0f, -12.8f), new Vector3(1.65f, 0f, -10.2f),
-                        // IT19-02: Route cleanly inboard around the real open Aft Ladder 4 floor hatch (-1.45, -9.85) toward Stbd X=42m gate!
-                        new Vector3(0.0f, 0f, -8.5f), new Vector3(-0.55f, 0f, -10.2f), new Vector3(-1.65f, 0f, -10.85f), new Vector3(-1.65f, 0f, -12.8f)
-                    };
-                    yield return RunWalkableRoute("UpperDeck_Main_BothX42Gates", 0.0f, upperFullRoute);
-
-                    // USER-FIX-76 + USER-FIX-92: Trimmed Reactor Upper Catwalks stop before theta = +-60 deg helical stair descent (Z_u = -17.05m)
-                    Vector3[] reactorCatwalkRoute =
-                    {
-                        new Vector3(1.65f, 0f, -12.50f), new Vector3(3.22f, 0f, -12.60f), new Vector3(3.22f, 0f, -15.65f),
-                        new Vector3(3.22f, 0f, -17.05f), new Vector3(3.22f, 0f, -15.65f), new Vector3(3.22f, 0f, -12.60f),
-                        new Vector3(1.65f, 0f, -12.50f), new Vector3(-1.65f, 0f, -12.50f), new Vector3(-3.22f, 0f, -12.60f),
-                        new Vector3(-3.22f, 0f, -15.65f), new Vector3(-3.22f, 0f, -17.05f)
-                    };
-                    yield return RunWalkableRoute("Reactor_UpperCatwalks", -0.05f, reactorCatwalkRoute);
-
-                    // #543 P0-01 + P0-02 + P0-03 Forensic Stair-Transition & Torpedo Overhead Headroom Audit
-                    {
-                        float SampleFloorLocalY(Vector3 localProbeOrigin)
-                        {
-                            Vector3 pw = sub.transform.TransformPoint(localProbeOrigin);
-                            var hits = Physics.RaycastAll(pw, -sub.transform.up, 2.5f, ~0, QueryTriggerInteraction.Ignore);
-                            Array.Sort(hits, (a, b) => a.distance.CompareTo(b.distance));
-                            for (int i = 0; i < hits.Length; i++)
-                            {
-                                var hc = hits[i].collider;
-                                if (hc == null) continue;
-                                if (Player.main != null && hc.transform.IsChildOf(Player.main.transform)) continue;
-                                if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
-                                string hcn = hc.gameObject.name;
-                                if (hcn.IndexOf("Solid_PrawnRail_", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                    hcn.IndexOf("Solid_ReactorPitRail_", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                                return sub.transform.InverseTransformPoint(hits[i].point).y;
-                            }
-                            return -99f;
-                        }
-
-                        // P0-01 (USER-FIX-92): Continuous helical arc descent on BOTH Port & Starboard staircases (R = 3.20m, theta = +-60 -> +-22 deg) -> C-09 (-1.26m)
-                        float[] helicalThetasDeg = { 60f, 52f, 44f, 36f, 28f, 22f };
-                        foreach (float sideSign in new[] { 1f, -1f })
-                        {
-                            float prevStairY = SampleFloorLocalY(new Vector3(sideSign * 3.20f * Mathf.Sin(helicalThetasDeg[0] * Mathf.Deg2Rad), 0.65f, -15.65f - 3.20f * Mathf.Cos(helicalThetasDeg[0] * Mathf.Deg2Rad)));
-                            for (int si = 1; si < helicalThetasDeg.Length; si++)
-                            {
-                                float rad = helicalThetasDeg[si] * Mathf.Deg2Rad;
-                                float px = sideSign * 3.20f * Mathf.Sin(rad);
-                                float pz = -15.65f - 3.20f * Mathf.Cos(rad);
-                                float curY = SampleFloorLocalY(new Vector3(px, 0.65f, pz));
-                                if (curY < -1.40f || Math.Abs(curY - prevStairY) > 0.34f)
-                                {
-                                    floorDrops++;
-                                    collideFailures.Add($"STAIR_GAP(P0-01 ReactorToC09 side={sideSign:+0;-0} theta={helicalThetasDeg[si]:F0} prevY={prevStairY:F2} curY={curY:F2})");
-                                }
-                                prevStairY = curY;
-                            }
-                            float apronToC09Y = SampleFloorLocalY(new Vector3(0.00f, 0.65f, -18.55f));
-                            if (apronToC09Y < -1.40f || Math.Abs(apronToC09Y - prevStairY) > 0.34f)
-                            {
-                                floorDrops++;
-                                collideFailures.Add($"STAIR_GAP(P0-01 ApronToC09 side={sideSign:+0;-0} prevY={prevStairY:F2} curY={apronToC09Y:F2})");
-                            }
-                        }
-
-                        // P0-02: Continuous level transition from C-09 (-1.26m) -> Prawn Catwalk (-1.26m)
-                        float[] prStairZs = { -19.65f, -20.52f, -20.80f, -21.05f };
-                        float prevPrY = SampleFloorLocalY(new Vector3(0.00f, 0.15f, prStairZs[0]));
-                        for (int pi = 1; pi < prStairZs.Length; pi++)
-                        {
-                            float curY = SampleFloorLocalY(new Vector3(0.00f, 0.15f, prStairZs[pi]));
-                            if (curY < -2.0f || Math.Abs(curY - prevPrY) > 0.28f)
-                            {
-                                snagCount++;
-                                collideFailures.Add($"STAIR_CLIFF(P0-02 C09ToPrawn Z={prStairZs[pi]:F2} prevY={prevPrY:F2} curY={curY:F2})");
-                            }
-                            prevPrY = curY;
-                        }
-
-                        // P0-03: Lower Torpedo Bay overhead headroom beneath Scanner Room table at (0, -2.35, +13.0) must be >= 2.15m (ZERO CapsuleCollider hanging down!)
-                        Vector3 torpFloorW = sub.transform.TransformPoint(new Vector3(0.00f, -2.35f, 13.00f));
-                        var ceilHits = Physics.RaycastAll(torpFloorW, sub.transform.up, 2.50f, ~0, QueryTriggerInteraction.Ignore);
-                        Array.Sort(ceilHits, (a, b) => a.distance.CompareTo(b.distance));
-                        for (int ci = 0; ci < ceilHits.Length; ci++)
-                        {
-                            var hc = ceilHits[ci].collider;
-                            if (hc == null) continue;
-                            if (Player.main != null && hc.transform.IsChildOf(Player.main.transform)) continue;
-                            if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
-                            if (ceilHits[ci].distance < 2.15f)
-                            {
-                                snagCount++;
-                                collideFailures.Add($"LOW_HEADROOM(P0-03 TorpedoBay hit {hc.gameObject.name}@{ceilHits[ci].distance:F2}m)");
-                            }
-                            break;
-                        }
-                    }
-
-                    // Unified Y=-1.26m C-09 spacecraft airlock vestibule & 360-deg Prawn Bay ring catwalk!
-                    Vector3[] c09VestibuleRoute =
-                    {
-                        new Vector3(0.0f, 0f, -18.35f), new Vector3(0.0f, 0f, -19.65f)
-                    };
-                    yield return RunWalkableRoute("C09_DepressedAirlockVestibule", -1.26f, c09VestibuleRoute);
-
-                    Vector3[] prawnCatwalkRoute =
-                    {
-                        new Vector3(0.0f, 0f, -20.80f), new Vector3(1.12f, 0f, -20.82f),
-                        new Vector3(1.56f, 0f, -21.44f), new Vector3(2.20f, 0f, -23.00f), new Vector3(1.56f, 0f, -24.56f),
-                        new Vector3(0.0f, 0f, -25.15f), new Vector3(-1.56f, 0f, -24.56f), new Vector3(-2.20f, 0f, -23.00f),
-                        new Vector3(-1.56f, 0f, -21.44f), new Vector3(-1.12f, 0f, -20.82f), new Vector3(0.0f, 0f, -20.80f)
-                    };
-                    yield return RunWalkableRoute("PrawnBay_RingCatwalk", -1.26f, prawnCatwalkRoute);
-
-                    Vector3[] lowerFullRoute =
-                    {
-                        new Vector3(0.0f, 0f, 24.5f), new Vector3(0.0f, 0f, 22.0f), new Vector3(0.0f, 0f, 19.2f),
-                        new Vector3(0.0f, 0f, 15.5f), new Vector3(0.0f, 0f, 12.0f), new Vector3(0.0f, 0f, 7.5f),
-                        new Vector3(0.0f, 0f, 3.0f), new Vector3(0.0f, 0f, -1.5f), new Vector3(0.0f, 0f, -6.5f),
-                        new Vector3(0.0f, 0f, -9.65f), new Vector3(1.22f, 0f, -10.35f), new Vector3(1.72f, 0f, -11.20f),
-                        new Vector3(1.72f, 0f, -12.70f), new Vector3(2.72f, 0f, -14.0f), new Vector3(2.72f, 0f, -15.65f),
-                        new Vector3(2.72f, 0f, -14.0f), new Vector3(1.72f, 0f, -12.70f), new Vector3(1.72f, 0f, -11.20f),
-                        new Vector3(1.22f, 0f, -10.35f), new Vector3(0.0f, 0f, -9.65f), new Vector3(-1.22f, 0f, -10.35f),
-                        new Vector3(-1.72f, 0f, -11.20f), new Vector3(-1.72f, 0f, -12.70f), new Vector3(-2.72f, 0f, -14.0f),
-                        new Vector3(-2.72f, 0f, -15.65f)
-                    };
-                    yield return RunWalkableRoute("LowerDeck_FullBowToReactorBothSides", -2.44f, lowerFullRoute);
-
-                    // 15b. 16 Hard Wall / Hull / Equipment Ram Tests (verify ZERO wall escapes & ZERO equipment clip-through!)
-                    var ramTests = new (string name, Vector3 startLocal, Vector3 ramTargetLocal, bool isOuterWall)[]
-                    {
-                        ("UpperPortWall",      new Vector3(2.0f, 0.2f, 0.0f),    new Vector3(4.8f, 0.2f, 0.0f),    true),
-                        ("UpperStbdWall",      new Vector3(-2.0f, 0.2f, 0.0f),   new Vector3(-4.8f, 0.2f, 0.0f),   true),
-                        ("LowerPortWall",      new Vector3(0.5f, -2.2f, 20.0f),  new Vector3(4.8f, -2.2f, 20.0f),  true),
-                        ("LowerStbdWall",      new Vector3(-0.5f, -2.2f, 20.0f), new Vector3(-4.8f, -2.2f, 20.0f), true),
-                        ("FwdARDomeWall",      new Vector3(0.0f, -2.2f, 24.0f),  new Vector3(0.0f, -2.2f, 27.5f),  true),
-                        ("UpperBalconyRail",   new Vector3(1.8f, 0.2f, 20.8f),   new Vector3(1.8f, 0.2f, 23.6f),   false),
-                        ("PortLockerBank",     new Vector3(0.0f, -2.2f, 2.0f),   new Vector3(2.8f, -2.2f, 2.0f),   false),
-                        ("StbdLockerBank",     new Vector3(0.0f, -2.2f, 2.0f),   new Vector3(-2.8f, -2.2f, 2.0f),  false),
-                        ("PortTorpedoDrum",    new Vector3(0.0f, -2.2f, 13.5f),  new Vector3(2.9f, -2.2f, 13.5f),  false),
-                        ("StbdTorpedoDrum",    new Vector3(0.0f, -2.2f, 13.5f),  new Vector3(-2.9f, -2.2f, 13.5f), false),
-                        ("GlassLogisticsChute",new Vector3(0.0f, -2.2f, -8.5f),  new Vector3(0.0f, -2.2f, -12.0f), false),
-                        ("UpperCenterX42Chute",new Vector3(0.0f, 0.2f, -9.0f),   new Vector3(0.0f, 0.2f, -12.6f),  false),
-                        ("ReactorCoreVessel",  new Vector3(2.72f, -2.2f, -15.65f),new Vector3(0.0f, -2.2f, -15.65f), false),
-                        ("PrawnRailFwd",       new Vector3(0.0f, -1.10f, -20.5f), new Vector3(0.0f, -1.10f, -22.5f), false),
-                        ("PrawnRailSide",      new Vector3(2.15f, -1.10f, -23.0f),new Vector3(0.5f, -1.10f, -23.0f), false),
-                        ("TacticalConsole",    new Vector3(0.8f, 0.2f, 19.65f),  new Vector3(3.2f, 0.2f, 19.65f),  false),
-                        ("ScannerRoomTable",   new Vector3(1.8f, 0.2f, 13.0f),   new Vector3(0.0f, 0.2f, 13.0f),   false),
-                        ("BridgeWingConsole",  new Vector3(-0.8f, 0.2f, 20.95f), new Vector3(-3.2f, 0.2f, 20.95f), false)
-                    };
-
-                    for (int r = 0; r < ramTests.Length; r++)
-                    {
-                        var rt = ramTests[r];
-                        Vector3 w0 = sub.transform.TransformPoint(rt.startLocal);
-                        Vector3 w1 = sub.transform.TransformPoint(rt.ramTargetLocal);
-                        Vector3 dv = w1 - w0;
-                        float dLen = dv.magnitude;
-                        Vector3 capB = w0 + sub.transform.up * 0.35f;
-                        Vector3 capT = w0 + sub.transform.up * 1.25f;
-
-                        bool blockedBySolid = false;
-                        var hits = Physics.CapsuleCastAll(capB, capT, 0.24f, dv / dLen, dLen, ~0, QueryTriggerInteraction.Ignore);
-                        for (int hi = 0; hi < hits.Length; hi++)
-                        {
-                            var hc = hits[hi].collider;
-                            if (hc == null || hc.transform.IsChildOf(Player.main.transform)) continue;
-                            if (hc.gameObject.layer == LayerID.Useable || hc.gameObject.layer == LayerID.NotUseable) continue;
-                            if (hc.gameObject.name.IndexOf("Exterior_Collider", StringComparison.OrdinalIgnoreCase) >= 0) continue;
-                            blockedBySolid = true;
-                            break;
-                        }
-
-                        if (!blockedBySolid)
-                        {
-                            if (rt.isOuterWall) wallEscapes++;
-                            else equipClips++;
-                            collideFailures.Add($"CLIP({rt.name}: ram {rt.startLocal:F1}->{rt.ramTargetLocal:F1} NOT blocked!)");
-                        }
-                    }
-
-                    // 15c. Climb ALL 5 Vertical Ladders UP & DOWN + Toggle ALL 6 Bulkhead Doors + Trigger KUKA Arms
-                    if (ladders != null)
-                    {
-                        for (int li = 0; li < Math.Min(5, ladders.LadderCount); li++)
-                        {
-                            if (ladders.ClimbLadder(li, true, instantForTest: true)) laddersClimbed++;
-                            if (ladders.ClimbLadder(li, false, instantForTest: true)) laddersClimbed++;
-                        }
-                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
-                        {
-                            if (ladders.ToggleBulkheadDoor(di)) doorsToggled++;
-                            ladders.ToggleBulkheadDoor(di); // restore
-                        }
-                    }
-                    logistics?.AutoSortAllLockers();
-
-                    // USER-FIX-97: Restore all 10 doors to closed default and re-enable auto-close
-                    if (ladders != null)
-                    {
-                        for (int di = 0; di < ladders.BulkheadDoorCount; di++)
-                        {
-                            ladders.SetBulkheadDoorOpen(di, false, immediate: true);
-                        }
-                        ladders.SetAutoCloseSuspended(false);
-                    }
-                    if (prawnBay != null)
-                    {
-                        prawnBay.SetAirlockVestibuleDoors(0f, 0f);
-                        prawnBay.SetAutoCloseSuspended(false);
-                    }
-
-                    if (rig.Rigidbody != null)
-                    {
-                        rig.Rigidbody.isKinematic = prevCollideKin;
-                        rig.Rigidbody.interpolation = prevCollideInterp;
-                    }
-                }
-
-                bool collidePass = floorDrops == 0 && wallEscapes == 0 && equipClips == 0 && snagCount == 0 && waypointsChecked >= 50;
-                if (collideFailures.Count > 0)
-                {
-                    Log?.LogWarning($"[Plugin] COLLIDE-4X Detailed Failure List ({collideFailures.Count}): {string.Join(" | ", collideFailures)}");
-                }
-                string failDetail = collideFailures.Count > 0 ? $" | FAILURES: {string.Join("; ", collideFailures)}" : "";
-                int expectedLadderClimbs = Math.Min(5, ladders?.LadderCount ?? 4) * 2;
-                InGameTestHarness.AddCheck(report, "COLLIDE-4X", "Whole-Ship Live Player Running, Collision & Anti-Snag Gauntlet", collidePass,
-                    $"Waypoints={waypointsChecked}, FloorDrops={floorDrops}, WallEscapes={wallEscapes}, EquipClips={equipClips}, Snags={snagCount}, Ladders={laddersClimbed}/{expectedLadderClimbs}, Doors={doorsToggled}/{ladders?.BulkheadDoorCount ?? 6}{failDetail}",
-                    new Dictionary<string, object>
-                    {
-                        ["waypoints_checked"] = waypointsChecked,
-                        ["floor_drops"] = floorDrops,
-                        ["wall_escapes"] = wallEscapes,
-                        ["equip_clips"] = equipClips,
-                        ["snag_count"] = snagCount,
-                        ["ladders_climbed"] = laddersClimbed,
-                        ["doors_toggled"] = doorsToggled
-                    });
-            }
+            yield return RunWalkChecks(sub, report);
 
             // 16. COLLIDE-5X (#402): P0-BOARD-01/04/05 Forensic Audit — UV/Texture Integrity, 4-Ladder Vertical Shaft Clearance & Real Lower->Upper Climb, 12-Assembly Solid Collider Coverage!
             {
@@ -3000,6 +3225,52 @@ namespace AlfaSubMod
                     doorFailures.Add("C09_Airlock_FwdAft:MISSING_PIVOT");
                 }
 
+                if (ladders != null)
+                {
+                    // Animate all hinges and measure actual frame intervals; the passage checks above exercise both directions.
+                    int testedDoors = Math.Min(8, ladders.BulkheadDoorCount);
+                    int failures = 0, frames = 0, longFrames = 0;
+                    float worstMs = 0f;
+                    var originalOpen = new bool[testedDoors];
+                    for (int i = 0; i < testedDoors; i++) originalOpen[i] = ladders.IsBulkheadDoorOpen(i);
+                    bool previousSuspension = ladders.AutoCloseSuspended;
+                    ladders.SetAutoCloseSuspended(true);
+                    try
+                    {
+                        yield return new WaitForSecondsRealtime(.4f);
+                        for (int sweep = 0; sweep < 40; sweep++)
+                        {
+                            bool open = (sweep & 1) != 0;
+                            float previousFrame = Time.realtimeSinceStartup;
+                            for (int i = 0; i < testedDoors; i++)
+                                if (!ladders.SetBulkheadDoorOpen(i, open, immediate: false)) failures++;
+                            float end = previousFrame + .38f;
+                            do
+                            {
+                                yield return null;
+                                float now = Time.realtimeSinceStartup;
+                                float ms = (now - previousFrame) * 1000f;
+                                worstMs = Mathf.Max(worstMs, ms);
+                                if (ms >= 1000f) longFrames++;
+                                previousFrame = now;
+                                frames++;
+                            } while (previousFrame < end);
+                            for (int i = 0; i < testedDoors; i++)
+                            {
+                                var seal = sub.transform.Find($"BulkheadDoorSeal_{i + 1}")?.GetComponent<BoxCollider>();
+                                if (!seal || seal.enabled == open) failures++;
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        for (int i = 0; i < testedDoors; i++) ladders.SetBulkheadDoorOpen(i, originalOpen[i]);
+                        ladders.SetAutoCloseSuspended(previousSuspension);
+                    }
+                    InGameTestHarness.AddCheck(report, "FEEDBACK-DOOR-CYCLES", "Twenty animated open/close cycles per bulkhead",
+                        testedDoors == 8 && failures == 0 && longFrames == 0,
+                        $"Doors={testedDoors}, failures={failures}, sampled frames={frames}, worst frame={worstMs:F1}ms, frames >=1s={longFrames}");
+                }
                 if (rig.Rigidbody != null)
                 {
                     rig.Rigidbody.isKinematic = prev5xKin;
@@ -3215,45 +3486,7 @@ namespace AlfaSubMod
                     }
                 }
 
-                // Follow the stern boarding route without resetting the player between the hatch and ladder.
-                bool sternBoarded = false;
-                bool sternClimbed = false;
-                bool sternReturned = false;
-                if (prawnBay != null)
-                {
-                    Vector3 sternWater = sub.transform.TransformPoint(new Vector3(0f, -4.25f, -23f));
-                    interior.ExitSubmarine(Player.main, sternWater);
-                    if (ClickLiveTarget(FindLiveHandTarget("Interact_PrawnBottomGate_Exterior"), "SternBoard"))
-                    {
-                        float deadline = Time.realtimeSinceStartup + 10f;
-                        while (prawnBay.IsPersonnelTransitActive && Time.realtimeSinceStartup < deadline) yield return null;
-                        yield return new WaitForSeconds(0.6f);
-                        sternBoarded = AtSternLanding(false);
-                    }
-                    bool AtSternLanding(bool upper)
-                    {
-                        Vector3 offset = sub.transform.InverseTransformPoint(Player.main.transform.position)
-                            - ladders.GetLadderLandingLocal(3, upper);
-                        return Player.main.GetCurrentSub() == subRootComp && interior.IsPlayerInside
-                            && !Player.main.IsUnderwater() && Mathf.Abs(offset.y) < 0.55f
-                            && new Vector2(offset.x, offset.z).magnitude < 1.1f;
-                    }
-                    for (int leg = 0; leg < 2; leg++)
-                    {
-                        bool up = leg == 0;
-                        int count = ladders.TotalLadderClimbs;
-                        if (!ClickLiveTarget(FindLiveHandTarget(up ? "Interact_Ladder_4_Bottom" : "Interact_Ladder_4_Top"), "SternLadder")) break;
-                        float deadline = Time.realtimeSinceStartup + 5f;
-                        while (ladders.IsTransitAnimating && Time.realtimeSinceStartup < deadline) yield return null;
-                        yield return new WaitForSeconds(0.6f);
-                        bool reached = AtSternLanding(up) && ladders.TotalLadderClimbs == count + 1;
-                        if (up) sternClimbed = reached;
-                        else sternReturned = reached;
-                    }
-                }
-                InGameTestHarness.AddCheck(report, "R2-STERN", "Bottom gate and ladder 4 round trip",
-                    sternBoarded && sternClimbed && sternReturned,
-                    $"Board={sternBoarded}, Climb={sternClimbed}, Return={sternReturned}");
+                yield return RunSternBoardingChecks(sub, report);
                 yield return R2ChairExitTest.Run(ctrl, report);
 
                 // --- Phase 4: Real Animated Ladder 1 Climb Up & Down (OnHandClick, instantForTest=false -> 0.80s anim + 1.0s free physics!) ---
@@ -3557,6 +3790,23 @@ namespace AlfaSubMod
                     logistics.ResetShowcasePose();
                     Physics.SyncTransforms();
                     var solids = logistics.GetComponentsInChildren<BoxCollider>().Where(c => c.name == "Solid_LogisticsArm").ToArray();
+                    // Check the actual occupied corners in the moving ship's frame. The
+                    // deck-to-deck envelope is tighter than a world AABB on a tilted sub.
+                    float lowestArmY = float.PositiveInfinity, highestArmY = float.NegativeInfinity;
+                    foreach (var shape in solids)
+                    {
+                        for (int corner = 0; corner < 8; corner++)
+                        {
+                            var signs = new Vector3((corner & 1) == 0 ? -1 : 1, (corner & 2) == 0 ? -1 : 1, (corner & 4) == 0 ? -1 : 1);
+                            var localCorner = shape.center + Vector3.Scale(shape.size * .5f, signs);
+                            float y = sub.transform.InverseTransformPoint(shape.transform.TransformPoint(localCorner)).y;
+                            lowestArmY = Mathf.Min(lowestArmY, y);
+                            highestArmY = Mathf.Max(highestArmY, y);
+                        }
+                    }
+                    InGameTestHarness.AddCheck(report, "FEEDBACK-ARM-CLEARANCE", "Stowed solid arm links clear both walking decks",
+                        solids.Length == 12 && lowestArmY >= -.36f && highestArmY <= .015f,
+                        $"solids={solids.Length}, lowest={lowestArmY:F3}, highest={highestArmY:F3}, lower-deck clearance={lowestArmY + 2.44f:F3}m");
                     var startCenters = solids.Select(c => c.bounds.center).ToArray();
                     int confirmed = 0;
                     int movingJaws = 0;

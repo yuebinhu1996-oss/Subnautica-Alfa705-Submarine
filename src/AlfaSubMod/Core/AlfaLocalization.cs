@@ -66,6 +66,7 @@ namespace AlfaSubMod.Core
                 return;
             }
             _registered = true;
+            Reg("Alfa_MedKitProduction", "First-aid kit production", "急救包生产进度", "Изготовление аптечки");
 
             // Submarine Identity & Encyclopedia
             Reg("AlfaSubmarine", "Project 705 Alfa-Class Submarine", "705工程“阿尔法级”核动力移动基地潜艇");

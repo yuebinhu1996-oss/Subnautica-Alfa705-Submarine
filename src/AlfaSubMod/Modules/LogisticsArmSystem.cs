@@ -51,11 +51,10 @@ namespace AlfaSubMod.Modules
         public const float ArmLinkL2 = 1.12f;
         public const float ArmWristToTip = 0.34f;
 
-        // Stowed Aisle Transit Pose (max radial extent 0.684m -> +98cm clear of walls during 360-deg turret yaw!)
-        // Park along the ceiling rail. The previous folded elbow hung more than a metre into the aisle.
-        private const float StowedShoulderDeg = -4f;
-        private const float StowedElbowDeg = 4f;
-        private const float StowedWristDeg = 0f;
+        // The links retract against the ceiling for transit. The carriage remains on
+        // the rail, and the turret lowers to its authored height for locker service.
+        private const float DeployedTurretLocalY = -0.12f;
+        private const float StowedLiftMeters = 0.30f;
 
         // Parallel servo gripper jaw half-gaps (meters)
         private const float JawClosedHalfGap = 0.115f;
@@ -115,6 +114,7 @@ namespace AlfaSubMod.Modules
             public float elbowDeg;
             public float wristDeg;
             public float jawHalfGap;
+            public float liftMeters;
         }
 
         [Header("Ceiling KUKA Robotic Arms (auto-discovered if null)")]
@@ -334,9 +334,7 @@ namespace AlfaSubMod.Modules
             return new ArmPoseAngles
             {
                 yawDeg = yawDeg,
-                shoulderDeg = StowedShoulderDeg,
-                elbowDeg = StowedElbowDeg,
-                wristDeg = StowedWristDeg,
+                liftMeters = StowedLiftMeters,
                 jawHalfGap = jawGap
             };
         }
@@ -1538,6 +1536,7 @@ namespace AlfaSubMod.Modules
                 shoulderDeg = Mathf.MoveTowardsAngle(current.shoulderDeg, target.shoulderDeg, degStep),
                 elbowDeg = Mathf.MoveTowardsAngle(current.elbowDeg, target.elbowDeg, degStep * 1.15f),
                 wristDeg = Mathf.MoveTowardsAngle(current.wristDeg, target.wristDeg, degStep * 1.15f),
+                liftMeters = Mathf.MoveTowards(current.liftMeters, target.liftMeters, degStep / 120f),
                 jawHalfGap = Mathf.MoveTowards(current.jawHalfGap, target.jawHalfGap, jawStep)
             };
         }
@@ -1556,7 +1555,12 @@ namespace AlfaSubMod.Modules
             Quaternion turretBase = isAft ? _aftTurretHomeLocalRot : _fwdTurretHomeLocalRot;
 
             if (turret != null)
+            {
+                Vector3 mount = turret.localPosition;
+                mount.y = DeployedTurretLocalY + pose.liftMeters;
+                turret.localPosition = mount;
                 turret.localRotation = turretBase * Quaternion.Euler(0f, pose.yawDeg, 0f);
+            }
             if (shoulder != null)
                 shoulder.localRotation = Quaternion.Euler(pose.shoulderDeg, 0f, 0f);
             if (elbow != null)
@@ -1594,7 +1598,7 @@ namespace AlfaSubMod.Modules
             tipSubRot = Quaternion.Euler(t3 * Mathf.Rad2Deg, p.yawDeg, 0f);
             return new Vector3(
                 rTip * Mathf.Sin(yawRad),
-                ArmShoulderSubY - dropTip,
+                ArmShoulderSubY + p.liftMeters - dropTip,
                 cz + rTip * Mathf.Cos(yawRad));
         }
 

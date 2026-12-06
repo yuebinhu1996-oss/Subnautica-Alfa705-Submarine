@@ -152,6 +152,13 @@ namespace AlfaSubMod.Modules
         private void Start()
         {
             BindPumpJetPivots();
+            var hull = GetComponent<AlfaHullContact>();
+            if (hull) TerrainGuard.OnImpact = (obstacle, speed, point) =>
+            {
+                if (speed < AlfaHullContact.MinImpactSpeed || !obstacle || obstacle.GetComponentInParent<Creature>()) return;
+                if (obstacle.attachedRigidbody && obstacle.attachedRigidbody.mass < AlfaHullContact.MinImpactMass) return;
+                hull.ReportImpact(speed, point);
+            };
             StartCoroutine(AlfaVanillaReuseLibrary.EnsureCyclopsPrefabAsync(CalibrateCruise));
         }
 

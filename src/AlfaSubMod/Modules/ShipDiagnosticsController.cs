@@ -98,13 +98,13 @@ namespace AlfaSubMod.Modules
         private readonly List<Renderer> _damageMarkerRenderers = new List<Renderer>(MaxDamageMarkerPoolSize);
         private readonly PooledThreatBlip[] _threatBlipPool = new PooledThreatBlip[ThreatBlipPoolSize];
         private bool _threatBlipPoolCreated;
-        private readonly Collider[] _radarOverlapBuffer = new Collider[512];
-        private readonly HashSet<AggressiveWhenSeeTarget> _visitedAggressors = new HashSet<AggressiveWhenSeeTarget>();
         private readonly List<ThreatRadarContact> _threatContacts = new List<ThreatRadarContact>(32);
         private static readonly Comparison<ThreatRadarContact> ThreatContactSorter = CompareThreatContacts;
 
         private float _scanTimer;
         private bool _initialized;
+        private float _nextWorkshopRetry;
+        private Vector3 _workshopMountPosition;
 
         private void Awake()
         {
@@ -390,6 +390,8 @@ namespace AlfaSubMod.Modules
             // on Cinema_C03_Bridge_Tactical_Desk so Tactical_Holo_MiniSub_Alfa705_Replica hovers coaxially right above the top ring
             // without hardcoding tabletop coordinates or clipping into any of the 3 curved tactical monitors!
             Vector3 c03RingTopSub = ResolveC03HologramRingTopSubLocal(out float clearMonitorSpanZ);
+            _workshopMountPosition = c03RingTopSub;
+            _nextWorkshopRetry = Time.unscaledTime + 5f;
             StartCoroutine(Assets.AlfaWorkshop.Mount(transform, c03RingTopSub));
             for (int i = 0; i < allSubRenderers.Length; i++)
             {
@@ -793,6 +795,12 @@ namespace AlfaSubMod.Modules
         private void Update()
         {
             if (!_initialized) InitializeHologramAndRadar();
+            if (_initialized && Time.unscaledTime >= _nextWorkshopRetry)
+            {
+                _nextWorkshopRetry = Time.unscaledTime + 5f;
+                if (transform.Find("Alfa705Workshop") == null)
+                    StartCoroutine(Assets.AlfaWorkshop.Mount(transform, _workshopMountPosition));
+            }
 
             float dt = Time.deltaTime;
             UpdateAcousticNoiseSphere(dt);
@@ -963,6 +971,16 @@ namespace AlfaSubMod.Modules
             if (!markerGo.activeSelf) markerGo.SetActive(true);
         }
 
+        internal static bool IsLeviathanAttackingShip(AttackCyclops attack, AlfaSubController ship)
+        {
+            if (!ship || !attack || !attack.isActiveAndEnabled) return false;
+            var creature = attack.creature;
+            if (!(creature is ReaperLeviathan || creature is GhostLeviathan || creature is SeaDragon)) return false;
+            // The native attack action locks its target on StartPerform and unlocks on StopPerform.
+            return attack.lastTarget && attack.lastTarget.targetLocked && attack.lastTarget.target == ship.gameObject &&
+                attack.IsAggressiveTowardsCyclops(ship.gameObject);
+        }
+
         private static int CompareThreatContacts(ThreatRadarContact a, ThreatRadarContact b)
         {
             int sevCmp = ((int)b.Severity).CompareTo((int)a.Severity);
@@ -971,96 +989,42 @@ namespace AlfaSubMod.Modules
         }
 
         /// <summary>
-        /// Scans 150m radius for aggressive predators & Leviathans using Physics.OverlapSphereNonAlloc
-        /// (0 FindObjectsOfType, 0 GC array allocations), updating 3D pooled hologram radar blips
-        /// and raising AI Creature Attack voice warnings when a hostile closes within noise radius.
+        /// Uses the native predator registry and target to distinguish a contact from a pursuing attacker.
         /// </summary>
         public void ScanThreatRadar()
         {
             _threatContacts.Clear();
-            _visitedAggressors.Clear();
             HasHostileLeviathanInRange = false;
 
-            float noiseRadius = _sub != null ? _sub.GetNoiseRadiusMeters() : 35f;
-            bool silentRunning = _sub != null && _sub.SilentRunning;
-            float subSpeed = (_sub != null && _sub.SubRigidbody != null) ? _sub.SubRigidbody.velocity.magnitude : 0f;
-            bool hostileInsideNoise = false;
-
-            // [B2-03] Broadcast genuine Subnautica NoiseManager ping when running loud propulsion so nearby predators react authentically
-            if (!silentRunning && _sub != null && _sub.EngineRunning && subSpeed > 1.2f)
+            float range = Mathf.Min(RadarScanRadius, MaxSonarRadarRangeMeters);
+            Vector3 origin = transform.position;
+            foreach (var candidate in AttackCyclops.attackCyclopsCreatureHashSet)
             {
-                try
-                {
-                    FMODUWE.PlayOneShotImpl("event:/sub/cyclops/sonar", transform.position, 0.0f);
-                }
-                catch { }
-            }
-
-            float effectiveRadarRadius = Mathf.Min(RadarScanRadius, MaxSonarRadarRangeMeters);
-            Vector3 subPos = transform.position;
-            int hitCount = Physics.OverlapSphereNonAlloc(
-                subPos, effectiveRadarRadius, _radarOverlapBuffer, ~0, QueryTriggerInteraction.Collide);
-
-            for (int i = 0; i < hitCount; i++)
-            {
-                Collider col = _radarOverlapBuffer[i];
-                if (col == null) continue;
-
-                AggressiveWhenSeeTarget agg = col.GetComponentInParent<AggressiveWhenSeeTarget>();
-                if (agg == null || !agg.gameObject.activeInHierarchy) continue;
-                if (!_visitedAggressors.Add(agg)) continue;
-
-                Vector3 aggPos = agg.transform.position;
-                float dist = Vector3.Distance(subPos, aggPos);
-                if (dist > effectiveRadarRadius) continue;
-
-                // [B2-03] Silent Running stealth de-aggro for distant predators (> 28m) when creeping slowly or stopped
-                if (silentRunning && subSpeed < 4.5f && dist > 28f && agg.creature != null && agg.creature.Aggression != null)
-                {
-                    agg.creature.Aggression.Value = Mathf.Max(0f, agg.creature.Aggression.Value - 0.14f);
-                }
-                else if (!silentRunning && dist <= noiseRadius && subSpeed > 3.5f && agg.creature != null && agg.creature.Aggression != null)
-                {
-                    agg.creature.Aggression.Value = Mathf.Min(1f, agg.creature.Aggression.Value + 0.08f);
-                }
-
-                string cname = agg.gameObject.name;
-                bool isLeviathan = cname.IndexOf("Leviathan", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                   cname.IndexOf("Reaper", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                   cname.IndexOf("Ghost", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                   cname.IndexOf("SeaDragon", StringComparison.OrdinalIgnoreCase) >= 0;
-
-                ThreatSeverity sev = (isLeviathan || dist <= noiseRadius)
-                    ? ThreatSeverity.HostileLeviathan
-                    : ThreatSeverity.Caution;
-
-                if (sev == ThreatSeverity.HostileLeviathan)
-                {
-                    HasHostileLeviathanInRange = true;
-                    if (dist <= noiseRadius) hostileInsideNoise = true;
-                }
-
+                if (!candidate) continue;
+                Vector3 pos = candidate.transform.position;
+                float distance = Vector3.Distance(origin, pos);
+                if (distance > range) continue;
+                var attack = candidate.GetComponent<AttackCyclops>();
+                if (!attack || !attack.isActiveAndEnabled || candidate.GetComponent<Reefback>()) continue;
+                var health = candidate.GetComponent<LiveMixin>();
+                if (health && !health.IsAlive()) continue;
+                bool attacking = IsLeviathanAttackingShip(attack, _sub);
+                HasHostileLeviathanInRange |= attacking;
                 _threatContacts.Add(new ThreatRadarContact
                 {
-                    CreatureName = cname,
-                    WorldPosition = aggPos,
-                    LocalRelativePosition = transform.InverseTransformPoint(aggPos),
-                    DistanceMeters = dist,
-                    Severity = sev
+                    CreatureName = candidate.name,
+                    WorldPosition = pos,
+                    LocalRelativePosition = transform.InverseTransformPoint(pos),
+                    DistanceMeters = distance,
+                    Severity = attacking ? ThreatSeverity.HostileLeviathan : ThreatSeverity.Caution
                 });
             }
-
             if (_threatContacts.Count > 1)
             {
                 _threatContacts.Sort(ThreatContactSorter);
             }
 
             UpdateThreatRadarBlips();
-
-            if (hostileInsideNoise && _sub != null)
-            {
-                _sub.PlayVoiceAlert(AlfaVoiceAlert.CreatureAttack);
-            }
         }
 
         /// <summary>

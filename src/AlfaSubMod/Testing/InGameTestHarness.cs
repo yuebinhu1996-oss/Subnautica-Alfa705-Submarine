@@ -353,8 +353,40 @@ namespace AlfaSubMod.Testing
             Application.runInBackground = true;
         }
 
+        internal static Texture2D CaptureProbeImage()
+        {
+            if (!Application.isBatchMode) return ScreenCapture.CaptureScreenshotAsTexture();
+            var camera = Camera.main;
+            var oldTarget = camera.targetTexture;
+            var oldActive = RenderTexture.active;
+            var target = RenderTexture.GetTemporary(640, 360, 24, RenderTextureFormat.ARGB32);
+            try
+            {
+                camera.targetTexture = target;
+                camera.Render();
+                RenderTexture.active = target;
+                var image = new Texture2D(target.width, target.height, TextureFormat.RGB24, false);
+                image.ReadPixels(new Rect(0, 0, target.width, target.height), 0, 0);
+                image.Apply();
+                return image;
+            }
+            finally
+            {
+                camera.targetTexture = oldTarget;
+                RenderTexture.active = oldActive;
+                RenderTexture.ReleaseTemporary(target);
+            }
+        }
+        private readonly bool _quietTest = Environment.GetEnvironmentVariable("ALFA_LOW_IMPACT_TEST") == "1";
+
         private void Update()
         {
+            if (_quietTest)
+            {
+                if (QualitySettings.vSyncCount != 0) QualitySettings.vSyncCount = 0;
+                if (Application.targetFrameRate != 15) Application.targetFrameRate = 15;
+                if (AudioListener.volume > 0f) AudioListener.volume = 0f;
+            }
             LaunchAudioCapture.StopExpired();
             if (!Application.runInBackground)
             {
@@ -455,6 +487,11 @@ namespace AlfaSubMod.Testing
                     else if (now - _mainMenuReadySince >= 1.0f)
                     {
                         _mainMenuTriggered = true;
+                        if (ColdRestoreProbe.Enabled)
+                        {
+                            UWE.CoroutineHost.StartCoroutine(ColdRestoreProbe.Enter());
+                            return;
+                        }
                         Log?.LogInfo("[AlfaTestHarness] Triggering uGUI_MainMenu.OnButtonCreative() (hosts StartNewGame safely on UWE.CoroutineHost)...");
                         try
                         {
@@ -497,7 +534,7 @@ namespace AlfaSubMod.Testing
                 if (_streamerReadySince < 0f) _streamerReadySince = now;
 
                 // Safety net: if loading/wait screen hangs > 8s after streamer is ready, dismiss and proceed
-                if ((loadingScreen || waitScreen) && now - _streamerReadySince >= 8.0f)
+                if (!_quietTest && !ColdRestoreProbe.Enabled && (loadingScreen || waitScreen) && now - _streamerReadySince >= 8.0f)
                 {
                     Log?.LogWarning("[AlfaTestHarness] Loading/Wait screen still active 8s after LargeWorldStreamer.IsReady(); forcing dismissal to run suite.");
                     try
@@ -511,7 +548,7 @@ namespace AlfaSubMod.Testing
                 }
             }
 
-            if (hasPlayer && streamerReady && !loadingScreen && !waitScreen)
+            if (hasPlayer && streamerReady && !loadingScreen && !waitScreen && ((!ColdRestoreProbe.Enabled && !_quietTest) || (!saveBusy && Time.timeScale > 0f)))
             {
                 if (_worldReadySince < 0f)
                 {
@@ -860,6 +897,30 @@ namespace AlfaSubMod.Testing
                 Log?.LogWarning($"[AlfaTestHarness] Could not set DayNightCycle: {ex.Message}");
             }
 
+            bool paired = Environment.GetEnvironmentVariable("ALFA_PAIRED_SUITE") == "1";
+            if (ColdRestoreProbe.Phase == "load")
+            {
+                if (Environment.GetEnvironmentVariable("ALFA_PLAYER_SLOT_CHECK") == "1")
+                {
+                    yield return PlayerConstructionProbe.Run(report);
+                    FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                    _worldSuiteRunning = false;
+                    yield break;
+                }
+                yield return ColdRestoreProbe.Load(report);
+                if (paired && report.features.Exists(f => f.id == "COLD-IDENTITY" && f.passed))
+                {
+                    var restored = FindObjectOfType<AlfaSubMod.Core.AlfaSubController>();
+                    ActiveSubmarine = restored.gameObject;
+                    _lastSubSpawnPos = restored.transform.position;
+                    _lastSubSpawnRot = restored.transform.rotation;
+                    yield return RunSystemsOnShip(ActiveSubmarine, report, outputDir, quitWhenFinished);
+                    yield break;
+                }
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
             // Step 2b: Stream and verify a 100% sunlit, overhang-free, rock/kelp-free open water spawn location!
             Vector3 subSpawnPos = DefaultTestWaterPos;
             Quaternion subSpawnRot = Quaternion.Euler(0f, -25f, 0f);
@@ -940,11 +1001,133 @@ namespace AlfaSubMod.Testing
             AddCheck(report, "CORE-00", "Submarine Spawn", true, $"Spawned '{sub.name}' in {report.spawn_time_ms:F1} ms at {subSpawnPos}",
                 new Dictionary<string, object> { ["spawn_time_ms"] = report.spawn_time_ms });
 
+            if (paired && ColdRestoreProbe.Phase == "save" && ColdRestoreProbe.Extended)
+            {
+                yield return RunSystemsOnShip(sub, report, outputDir, quitWhenFinished);
+                yield break;
+            }
+            if (ColdRestoreProbe.Phase == "save")
+            {
+                yield return new WaitForSeconds(5f);
+                if (ColdRestoreProbe.Equipped)
+                {
+                    yield return Plugin.PrepareFullyEquippedPlaytestSubmarine(sub);
+                    var before = sub.GetComponent<AlfaSubMod.Core.AlfaPersistence>().CaptureState();
+                    AddCheck(report, "EQUIPPED-SEED", "Loaded ship before save",
+                        before.PrawnDocked && before.InstalledUpgradeModules.Count >= 7 && before.TotalLockerItemCount >= 4,
+                        $"prawn={before.DockedPrawnUid}, modules={before.InstalledUpgradeModules.Count}, inventory={before.TotalLockerItemCount}");
+                }
+                yield return ColdRestoreProbe.Save(sub, report);
+                if (!paired)
+                {
+                    FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                    _worldSuiteRunning = false;
+                    yield break;
+                }
+            }
+            yield return RunSystemsOnShip(sub, report, outputDir, quitWhenFinished);
+        }
+
+        private IEnumerator RunSystemsOnShip(GameObject sub, InGameTestReport report, string outputDir, bool quitWhenFinished)
+        {
+            if (Environment.GetEnvironmentVariable("ALFA_FURNISHED_WALK") == "1")
+            {
+                yield return SafeRunCoroutine(ColdRestoreProbe.WalkWithWallLocker(sub, report), "FurnishedWalk");
+                yield return SafeRunCoroutine(R2ChairExitTest.Run(sub.GetComponent<AlfaSubMod.Core.AlfaSubController>(), report), "ChairExit");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_PAIRED_OPTICS") == "1")
+            {
+                yield return SafeRunCoroutine(BowArrayProbe.Run(sub, report, outputDir), "ArrayOptics");
+                yield return SafeRunCoroutine(TorpedoVisualProbe.Run(sub, report, outputDir), "LaunchWakeImpact");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (ColdRestoreProbe.Extended)
+            {
+                yield return SafeRunCoroutine(BowArrayProbe.Run(sub, report, outputDir), "ArrayOptics");
+                yield return SafeRunCoroutine(CreaturePassProbe.Run(sub, report), "WorkshopAndRound");
+                yield return SafeRunCoroutine(TorpedoVisualProbe.Run(sub, report, outputDir), "LaunchWakeImpact");
+                if (ColdRestoreProbe.Phase == "save")
+                {
+                    var control = sub.GetComponent<AlfaSubMod.Core.AlfaSubController>();
+                    control.SetSpeedMode(AlfaSubMod.Core.AlfaSpeedMode.AheadStandard, false);
+                    yield return ColdRestoreProbe.Save(sub, report);
+                }
+                yield return SafeRunCoroutine(ColdRestoreProbe.WalkWithWallLocker(sub, report), "FurnishedWalk");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_RESTORE_PROBE") == "1")
+                yield return RestoreProbe.Run(sub.GetComponent<AlfaSubMod.Core.AlfaSubController>(), report);
+
             // Wait a few frames for Awake/Start/SkyApplier/MarmosetUBER/Colliders to settle
             yield return new WaitForSeconds(1.5f);
 
             // Measure FPS over 1.5 seconds of live rendering
             yield return StartCoroutine(MeasureFps(report, 1.5f));
+
+            if (Environment.GetEnvironmentVariable("ALFA_BOW_ARRAY_PROBE") == "1")
+                yield return SafeRunCoroutine(BowArrayProbe.Run(sub, report, outputDir), "BowArrayProbe");
+            if (Environment.GetEnvironmentVariable("ALFA_BOW_ARRAY_PROBE") == "only")
+            {
+                yield return SafeRunCoroutine(BowArrayProbe.Run(sub, report, outputDir), "BowArrayProbe");
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_PASS_ROUND_ONLY") == "1")
+            {
+                yield return SafeRunCoroutine(CreaturePassProbe.Run(sub, report), "CreaturePassRound");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_VFX_ONLY") == "1")
+            {
+                yield return SafeRunCoroutine(TorpedoVisualProbe.Run(sub, report, outputDir), "TorpedoVisualProbe");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_WALK_ONLY") == "1")
+            {
+                Plugin.IsAutomatedTestRunning = true;
+                try
+                {
+                    yield return SafeRunCoroutine(Plugin.RunAirlockChecks(sub, report), "AirlockChecks");
+                    yield return SafeRunCoroutine(Plugin.RunWalkChecks(sub, report), "WalkChecks");
+                    yield return SafeRunCoroutine(Plugin.RunSternBoardingChecks(sub, report), "SternBoardingChecks");
+                    yield return SafeRunCoroutine(R2ChairExitTest.Run(sub.GetComponent<AlfaSubMod.Core.AlfaSubController>(), report), "ChairExit");
+                }
+                finally { Plugin.IsAutomatedTestRunning = false; }
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_CONTACT_ONLY") == "1")
+            {
+                yield return SafeRunCoroutine(FaunaNaturalProbe.Run(sub, report, contactsOnly: true), "FaunaContactOnly");
+                report.caught_exceptions.AddRange(_caughtExceptions);
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
+            if (Environment.GetEnvironmentVariable("ALFA_FAUNA_NATURAL") == "1")
+                yield return SafeRunCoroutine(FaunaNaturalProbe.Run(sub, report), "FaunaNaturalProbe");
+
+            if (Environment.GetEnvironmentVariable("ALFA_FAUNA_PROBE") == "1")
+                yield return SafeRunCoroutine(FaunaContactProbe.Run(sub, report), "FaunaContactProbe");
 
             // Audit Meshes / Renderers / Materials / Shaders / Textures
             AuditSubmarineAssets(sub, report);
@@ -963,7 +1146,8 @@ namespace AlfaSubMod.Testing
 
             // Step 5: Capture ALL 76 real in-game 1920x1080 PNG screenshots across Zones A-H (USER-TEST-4X #233!)
             Log?.LogInfo($"[AlfaTestHarness] Step 5/6: Capturing ALL 76 real in-game 1920x1080 screenshots (Zones A-H) into {outputDir}...");
-            yield return StartCoroutine(CaptureAll10Screenshots(sub, outputDir, report));
+            if (Environment.GetEnvironmentVariable("ALFA_TEST_SKIP_SCREENSHOTS") != "1")
+                yield return StartCoroutine(CaptureAll10Screenshots(sub, outputDir, report));
 
             // Step 6: Write report, remove trigger, quit cleanly
             report.caught_exceptions.AddRange(_caughtExceptions);
@@ -1146,13 +1330,20 @@ namespace AlfaSubMod.Testing
 
             foreach (var r in renderers)
             {
-                if (r.sharedMaterials == null) continue;
-                foreach (var m in r.sharedMaterials)
+                var materials = r.sharedMaterials;
+                for (int slot = 0; slot < materials.Length; slot++)
                 {
+                    var m = materials[slot];
+                    // Unity reserves the second particle material for trails, even when trails are disabled.
+                    if (m == null && slot == 1 && materials.Length == 2 && r is ParticleSystemRenderer psr &&
+                        psr.trailMaterial == null && psr.renderMode != ParticleSystemRenderMode.Mesh &&
+                        psr.TryGetComponent<ParticleSystem>(out var particles) && !particles.trails.enabled)
+                        continue;
                     if (m == null)
                     {
                         missingShaders++;
-                        string detail = $"<null material> on {GetTransformPath(r.transform, sub.transform)} ({r.GetType().Name})";
+                        string particleState = r is ParticleSystemRenderer particle ? $" mode={particle.renderMode} trails={particle.GetComponent<ParticleSystem>().trails.enabled}" : "";
+                        string detail = $"<null material {slot}/{materials.Length}{particleState}> on {GetTransformPath(r.transform, sub.transform)} ({r.GetType().Name})";
                         missingShaderNames.Add(detail);
                         Log?.LogWarning($"[AlfaTestHarness] {detail}");
                         continue;

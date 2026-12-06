@@ -61,6 +61,10 @@ namespace AlfaSubMod.Core
         private readonly List<AdoptedPickupEntry> _adoptedDroppedPickups = new List<AdoptedPickupEntry>(24);
         private readonly HashSet<Pickupable> _adoptedPickupSet = new HashSet<Pickupable>();
         private readonly HashSet<Collider> _knownSubStructuralColliders = new HashSet<Collider>();
+        private Collider[] _mountedFurnitureHull;
+        private readonly List<Rigidbody> _furnitureBodies = new List<Rigidbody>();
+        private readonly List<Constructable> _furnitureBuilds = new List<Constructable>();
+        private readonly List<PowerConsumer> _furnitureConsumers = new List<PowerConsumer>();
         private readonly Collider[] _pickupOverlapBuffer = new Collider[256];
         private float _pickupScanTimer;
         private float _pdaRecentDropGraceTimer;
@@ -306,7 +310,7 @@ namespace AlfaSubMod.Core
                 for (int i = 0; i < InteriorConstructablesRoot.childCount; i++)
                 {
                     Transform child = InteriorConstructablesRoot.GetChild(i);
-                    if (child != null && !_registeredConstructables.Contains(child.gameObject))
+                    if (child != null && child.GetComponent<Constructable>() != null && !_registeredConstructables.Contains(child.gameObject))
                     {
                         RegisterConstructable(child.gameObject);
                     }
@@ -410,12 +414,11 @@ namespace AlfaSubMod.Core
                     Quaternion rotDelta = transform.rotation * Quaternion.Inverse(_lastSubWorldRot);
                     Vector3 rel = player.transform.position - _lastSubWorldPos;
                     Vector3 targetWorldPos = _lastSubWorldPos + posDelta + (rotDelta * rel);
-                    Vector3 stepDelta = targetWorldPos - player.transform.position;
 
                     player.transform.position = targetWorldPos;
                     if (player.rigidBody != null && !player.rigidBody.isKinematic)
                     {
-                        player.rigidBody.position += stepDelta;
+                        player.rigidBody.position = targetWorldPos;
                     }
 
                     float yawDelta = rotDelta.eulerAngles.y;
@@ -516,7 +519,7 @@ namespace AlfaSubMod.Core
             if (needsRecovery)
             {
                 Vector3 safeWorld = transform.TransformPoint(safeLocal);
-                player.SetPosition(safeWorld);
+                PlaceWalkingPlayer(player, safeWorld);
                 localPos = safeLocal;
                 PlayerLocalPosition = safeLocal;
             }
@@ -528,11 +531,6 @@ namespace AlfaSubMod.Core
             if (_rig == null) _rig = GetComponent<AlfaSubRig>();
             try
             {
-                if (_rig != null)
-                {
-                    // P0-10 (#543): Always force re-assertion so stale cache can never leave Exterior_Collider blocking Player!
-                    _rig.SetExteriorCollisionWithPlayer(inside, force: true);
-                }
                 if (inside)
                 {
                     // [B4-06] Hide own-ship Cyclops beacon while inside cabin so blue HUD ping never floats across interior view!
@@ -544,8 +542,7 @@ namespace AlfaSubMod.Core
                         ping.SetVisible(false);
                     }
 
-                    IgnoreAllUseableCollidersWithPlayer(player, force: true);
-                    if (_sub != null && _sub.NativeSubRoot != null)
+                    if (_sub != null && _sub.NativeSubRoot != null && player.GetCurrentSub() != _sub.NativeSubRoot)
                     {
                         player.SetCurrentSub(_sub.NativeSubRoot, true);
                     }
@@ -573,6 +570,10 @@ namespace AlfaSubMod.Core
                     }
                     player.UpdateMotorMode();
                 }
+                // Switching motors can replace or re-enable the effective player collider.
+                // Apply the hull/floor pairs only after the destination motor is active.
+                _rig?.SetExteriorCollisionWithPlayer(inside, force: true);
+                if (inside) IgnoreAllUseableCollidersWithPlayer(player, force: true);
             }
             catch
             {
@@ -779,10 +780,36 @@ namespace AlfaSubMod.Core
 
             Vector3 targetLocal = localSpawnPos ?? UpperHallSpawnLocal;
             Vector3 worldPos = transform.TransformPoint(targetLocal);
-            player.SetPosition(worldPos);
             SetPlayerInsideState(player, true);
+            PlaceWalkingPlayer(player, worldPos);
             PlayerLocalPosition = targetLocal;
             CurrentPlayerDeck = targetLocal.y >= UpperDeckThresholdY ? AlfaDeckLevel.UpperDeck : AlfaDeckLevel.LowerDeck;
+        }
+
+        private static void PlaceWalkingPlayer(Player player, Vector3 target)
+        {
+            // SetPosition synchronizes the transform, but does not notify the dry
+            // motor about a teleport. Its previous moving platform is now stale.
+            var motor = player.groundMotor;
+            if (motor)
+            {
+                motor.OnTeleport();
+                motor.SetVelocity(Vector3.zero);
+                motor.movement.frameVelocity = Vector3.zero;
+                motor.movingPlatform.hitPlatform = null;
+                motor.movingPlatform.platformVelocity = Vector3.zero;
+            }
+            player.SetPosition(target);
+            var body = player.rigidBody;
+            if (body)
+            {
+                body.position = target;
+                if (!body.isKinematic)
+                {
+                    body.velocity = Vector3.zero;
+                    body.angularVelocity = Vector3.zero;
+                }
+            }
         }
 
         /// <summary>
@@ -818,20 +845,19 @@ namespace AlfaSubMod.Core
             {
                 Constructable c = allConstructables[i];
                 if (c == null || c.gameObject == null) continue;
-                if (c.transform.IsChildOf(transform))
+                if (_registeredConstructables.Contains(c.gameObject)) continue;
+                if (c.transform.parent != InteriorConstructablesRoot)
                 {
-                    bool wasRegistered = _registeredConstructables.Contains(c.gameObject);
-                    RegisterConstructable(c.gameObject);
-                    if (!wasRegistered) newlyAdopted++;
-                    continue;
+                    // Installed fixtures and objects belonging to a base or another ship
+                    // already have an owner. Only recover loose placements for this player.
+                    if (c.GetComponentInParent<SubRoot>() != null ||
+                        !IsPlayerInside || Player.main == null ||
+                        Player.main.currentSub != GetComponent<SubRoot>() ||
+                        !IsLocalPointInsideHull(transform.InverseTransformPoint(c.transform.position), 0.2f))
+                        continue;
                 }
-
-                Vector3 localPos = transform.InverseTransformPoint(c.transform.position);
-                if (IsLocalPointInsideHull(localPos, 0.2f))
-                {
-                    RegisterConstructable(c.gameObject);
-                    newlyAdopted++;
-                }
+                RegisterConstructable(c.gameObject);
+                newlyAdopted++;
             }
             return newlyAdopted;
         }
@@ -857,6 +883,7 @@ namespace AlfaSubMod.Core
             if (!_registeredConstructables.Contains(constructableObj))
                 _registeredConstructables.Add(constructableObj);
 
+            _sub?.Persistence?.RestoreConstructionProgress(constructableObj);
             ApplyConstructableInteriorBinding(constructableObj);
             AlfaVanillaReuseLibrary.RebindToSubSkyApplier(constructableObj, transform);
         }
@@ -865,11 +892,17 @@ namespace AlfaSubMod.Core
         {
             if (constructableObj == null) return;
 
+            var shipBody = GetComponent<Rigidbody>();
+            if (_mountedFurnitureHull == null && shipBody != null)
+                _mountedFurnitureHull = Array.FindAll(GetComponentsInChildren<Collider>(true),
+                    c => !c.isTrigger && c.attachedRigidbody == shipBody);
             // [A2-05 / B4-05] Set ContinuousSpeculative BEFORE isKinematic = true (zero PhysX warnings!)
-            Rigidbody[] rbs = constructableObj.GetComponentsInChildren<Rigidbody>(true);
-            for (int i = 0; i < rbs.Length; i++)
+            // Inventory objects are inactive and can number in the thousands.
+            // A later refresh handles any newly visible rigidbodies (e.g. chargers).
+            constructableObj.GetComponentsInChildren(false, _furnitureBodies);
+            for (int i = 0; i < _furnitureBodies.Count; i++)
             {
-                Rigidbody rb = rbs[i];
+                Rigidbody rb = _furnitureBodies[i];
                 if (rb == null) continue;
                 rb.collisionDetectionMode = CollisionDetectionMode.ContinuousSpeculative;
                 if (!rb.isKinematic)
@@ -878,15 +911,21 @@ namespace AlfaSubMod.Core
                     rb.angularVelocity = Vector3.zero;
                 }
                 rb.isKinematic = true;
+                if (_mountedFurnitureHull != null && rb != shipBody)
+                {
+                    var contacts = rb.GetComponent<AlfaMountedFurnitureContacts>() ??
+                                   rb.gameObject.AddComponent<AlfaMountedFurnitureContacts>();
+                    contacts.Bind(constructableObj.transform, InteriorConstructablesRoot, _mountedFurnitureHull);
+                }
             }
 
             // Mark Constructable as indoor so Planter Pots allow Marblemelons/land crops & Beds allow sleeping!
-            Constructable[] constructables = constructableObj.GetComponentsInChildren<Constructable>(true);
-            for (int i = 0; i < constructables.Length; i++)
+            constructableObj.GetComponentsInChildren(true, _furnitureBuilds);
+            for (int i = 0; i < _furnitureBuilds.Count; i++)
             {
-                if (constructables[i] != null)
+                if (_furnitureBuilds[i] != null)
                 {
-                    constructables[i].SetIsInside(true);
+                    _furnitureBuilds[i].SetIsInside(true);
                 }
             }
 
@@ -897,12 +936,12 @@ namespace AlfaSubMod.Core
                                 : GetComponent<PowerRelay>();
             if (subRelay != null)
             {
-                PowerConsumer[] consumers = constructableObj.GetComponentsInChildren<PowerConsumer>(true);
-                for (int i = 0; i < consumers.Length; i++)
+                constructableObj.GetComponentsInChildren(true, _furnitureConsumers);
+                for (int i = 0; i < _furnitureConsumers.Count; i++)
                 {
-                    if (consumers[i] != null)
+                    if (_furnitureConsumers[i] != null)
                     {
-                        consumers[i].powerRelay = subRelay;
+                        _furnitureConsumers[i].powerRelay = subRelay;
                     }
                 }
             }

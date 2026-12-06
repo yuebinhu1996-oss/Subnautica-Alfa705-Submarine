@@ -40,6 +40,9 @@ namespace AlfaSubMod.Core
     [Serializable]
     public class ConstructableSaveRecord
     {
+        public string ObjectId;
+        public bool? Constructed;
+        public float? ConstructedAmount;
         public string Name;
         public string TechTypeName;
         public Vec3Dto LocalPosition;
@@ -115,6 +118,8 @@ namespace AlfaSubMod.Core
         public int TotalLockerItemCount;
         public List<LockerItemSaveRecord> LockerItems = new List<LockerItemSaveRecord>();
         public List<ConstructableSaveRecord> InteriorConstructables = new List<ConstructableSaveRecord>();
+        // 0 is the original sidecar with no native parent on InteriorBuildRoot.
+        public int InteriorSaveVersion;
     }
 
     /// <summary>
@@ -123,7 +128,7 @@ namespace AlfaSubMod.Core
     /// and writes back full state across Nuclear Power (6 rods + 6 backup cells), 8 Upgrade slots, Dual Torpedo drums,
     /// Creature Decoys, Mobile Scanner upgrades, 30 Smart Lockers, and Docked Prawn Suit UID!
     /// </summary>
-    public class AlfaPersistence : MonoBehaviour
+    public partial class AlfaPersistence : MonoBehaviour
     {
         private static bool _globalHooksRegistered;
 
@@ -228,6 +233,8 @@ namespace AlfaSubMod.Core
 
         public string GetCurrentSlotSaveDirectory()
         {
+            if (AlfaSubMod.Testing.ColdRestoreProbe.Enabled)
+                return AlfaSubMod.Testing.ColdRestoreProbe.IsolatedModSaveDirectory();
             try
             {
                 string nautilusSlotDir = SaveUtils.GetCurrentSaveDataDir();
@@ -264,12 +271,13 @@ namespace AlfaSubMod.Core
         {
             try
             {
+                AlfaSubMod.Assets.AlfaWorkshop.RestoreFixturePhysics(transform);
                 string savePath = GetDefaultSaveFilePath();
                 if (!File.Exists(savePath)) return;
                 if (string.Equals(_autoLoadedSlotSignature, savePath, StringComparison.OrdinalIgnoreCase)) return;
 
-                _autoLoadedSlotSignature = savePath;
-                LoadFromJsonFile(savePath, applyToLiveSub: true, applyTransform: false);
+                if (LoadFromJsonFile(savePath, applyToLiveSub: true, applyTransform: false) != null)
+                    _autoLoadedSlotSignature = savePath;
             }
             catch (Exception ex)
             {
@@ -288,6 +296,7 @@ namespace AlfaSubMod.Core
             var state = new AlfaSubSaveState
             {
                 SubId = subId,
+                InteriorSaveVersion = 2,
                 SavedUnixUtc = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Position = new Vec3Dto(transform.position),
                 Rotation = new QuatDto(transform.rotation)
@@ -333,11 +342,15 @@ namespace AlfaSubMod.Core
                     {
                         GameObject g = items[i];
                         if (g == null) continue;
-                        TechTag tag = g.GetComponent<TechTag>();
+                        var build = g.GetComponent<Constructable>();
+                        if (!build || g.transform.parent != _sub.InteriorController.InteriorConstructablesRoot) continue;
                         state.InteriorConstructables.Add(new ConstructableSaveRecord
                         {
+                            ObjectId = g.GetComponent<PrefabIdentifier>()?.Id,
+                            Constructed = build.constructed,
+                            ConstructedAmount = build.constructed ? 1f : build.constructedAmount,
                             Name = g.name,
-                            TechTypeName = tag != null ? tag.type.ToString() : "Unknown",
+                            TechTypeName = ConstructionTypeName(build),
                             LocalPosition = new Vec3Dto(transform.InverseTransformPoint(g.transform.position)),
                             LocalRotation = new QuatDto(Quaternion.Inverse(transform.rotation) * g.transform.rotation)
                         });
@@ -472,8 +485,8 @@ namespace AlfaSubMod.Core
             var prawnBay = GetComponent<PrawnSphericalBayController>() ?? GetComponentInChildren<PrawnSphericalBayController>(true);
             if (prawnBay != null)
             {
-                state.PrawnDocked = prawnBay.IsPrawnDocked;
-                state.DockedPrawnUid = prawnBay.GetDockedPrawnUid();
+                state.PrawnDocked = prawnBay.HasSavedDockedPrawn;
+                state.DockedPrawnUid = prawnBay.SavedDockedPrawnUid;
             }
         }
 
@@ -614,13 +627,7 @@ namespace AlfaSubMod.Core
 
             // 7. Restore Docked Prawn Suit Binding & Collision Ignore via UniqueIdentifier.Id
             var prawnBay = GetComponent<PrawnSphericalBayController>() ?? GetComponentInChildren<PrawnSphericalBayController>(true);
-            if (prawnBay != null && state.PrawnDocked)
-            {
-                if (!TryBindDockedPrawnImmediate(prawnBay, state.DockedPrawnUid) && gameObject.activeInHierarchy)
-                {
-                    StartCoroutine(RebindDockedPrawnDeferredRoutine(prawnBay, state.DockedPrawnUid));
-                }
-            }
+            prawnBay?.RestoreSavedDock(state.PrawnDocked, state.DockedPrawnUid);
 
             // 8. Restore Core Submarine Controller, Customization, & Hull Damage / Breaches
             if (_sub != null)
@@ -791,7 +798,7 @@ namespace AlfaSubMod.Core
                     Destroy(inst);
                     continue;
                 }
-                pickup.Initialize();
+                pickup.Pickup(false);
                 if (entry.batteryCharge >= 0f)
                 {
                     IBattery bat = inst.GetComponent<IBattery>();
@@ -800,75 +807,6 @@ namespace AlfaSubMod.Core
                 if (sc.container.AddItem(pickup) == null)
                 {
                     Destroy(inst);
-                }
-            }
-        }
-
-        private bool TryBindDockedPrawnImmediate(PrawnSphericalBayController prawnBay, string targetUid)
-        {
-            if (prawnBay == null) return false;
-            if (prawnBay.DockedPrawn != null)
-            {
-                if (string.IsNullOrEmpty(targetUid) || string.Equals(prawnBay.GetDockedPrawnUid(), targetUid, StringComparison.Ordinal))
-                {
-                    prawnBay.ForceDockImmediateForShowcase(prawnBay.DockedPrawn);
-                    return true;
-                }
-            }
-
-            Exosuit[] allExosuits = FindObjectsOfType<Exosuit>();
-            Exosuit matched = null;
-            if (!string.IsNullOrEmpty(targetUid))
-            {
-                for (int i = 0; i < allExosuits.Length; i++)
-                {
-                    Exosuit exo = allExosuits[i];
-                    if (exo == null) continue;
-                    string pid = exo.GetComponent<PrefabIdentifier>()?.Id ?? exo.GetComponent<UniqueIdentifier>()?.Id;
-                    if (string.Equals(pid, targetUid, StringComparison.Ordinal))
-                    {
-                        matched = exo;
-                        break;
-                    }
-                }
-            }
-
-            if (matched == null)
-            {
-                Vector3 bayWorld = prawnBay.prawnDockCenter != null
-                    ? prawnBay.prawnDockCenter.position
-                    : transform.TransformPoint(new Vector3(0f, -0.55f, -23.0f));
-                float bestDist = 7.5f;
-                for (int i = 0; i < allExosuits.Length; i++)
-                {
-                    Exosuit exo = allExosuits[i];
-                    if (exo == null || exo.docked) continue;
-                    float d = Vector3.Distance(exo.transform.position, bayWorld);
-                    if (d < bestDist)
-                    {
-                        bestDist = d;
-                        matched = exo;
-                    }
-                }
-            }
-
-            if (matched != null)
-            {
-                return prawnBay.ForceDockImmediateForShowcase(matched);
-            }
-            return false;
-        }
-
-        private IEnumerator RebindDockedPrawnDeferredRoutine(PrawnSphericalBayController prawnBay, string targetUid)
-        {
-            float elapsed = 0f;
-            while (elapsed < 6.0f && prawnBay != null && !prawnBay.IsPrawnDocked)
-            {
-                yield return new WaitForSeconds(0.5f);
-                elapsed += 0.5f;
-                if (TryBindDockedPrawnImmediate(prawnBay, targetUid))
-                {
-                    yield break;
                 }
             }
         }
@@ -883,7 +821,19 @@ namespace AlfaSubMod.Core
 
                 AlfaSubSaveState state = CaptureState();
                 string json = JsonConvert.SerializeObject(state, Formatting.Indented);
-                File.WriteAllText(path, json);
+                string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try
+                {
+                    File.WriteAllText(temporary, json);
+                    if (File.Exists(path))
+                        File.Replace(temporary, path, null);
+                    else
+                        File.Move(temporary, path);
+                }
+                finally
+                {
+                    if (File.Exists(temporary)) File.Delete(temporary);
+                }
                 LastSavedFilePath = path;
                 return true;
             }
@@ -905,6 +855,15 @@ namespace AlfaSubMod.Core
                 AlfaSubSaveState state = JsonConvert.DeserializeObject<AlfaSubSaveState>(json);
                 if (state != null && applyToLiveSub)
                 {
+                    QueueConstructionProgress(state);
+                    if (state.InteriorSaveVersion == 0 && state.InteriorConstructables?.Count > 0 &&
+                        string.Equals(state.SubId, SyncSubIdWithPrefabIdentifier(), StringComparison.Ordinal))
+                    {
+                        string original = path + ".pre-native-interior.bak";
+                        if (!File.Exists(original)) File.Copy(path, original);
+                        if (_legacyInteriorRestore == null)
+                            _legacyInteriorRestore = StartCoroutine(ReattachLegacyInterior(state, path));
+                    }
                     ApplyState(state, applyTransform);
                 }
                 return state;

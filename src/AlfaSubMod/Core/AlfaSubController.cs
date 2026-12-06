@@ -156,6 +156,8 @@ namespace AlfaSubMod.Core
         private bool _syncingShield = false;
         private bool _rigInitialized = false;
         private bool _vanillaCyclopsPanelsRequested = false;
+        private float _nextBridgeMountCheck;
+        private const string BridgePanelRootName = "Alfa_OfficialVanillaCyclopsBridgePanels";
         // IT23-01 (Iter 24 Gold Master): Dedicated pure cool deep-ocean Sky + 64x64 procedural Cubemap + analytic L2 SH
         // (ZERO yellow/ochre sand bounce in -Y belly while preserving sunlit caustics + DayNight twilight!)
         // + dedicated Vanilla Cyclops SubRoot.interiorSky SkyApplier for interior ceilings/walls.
@@ -343,7 +345,7 @@ namespace AlfaSubMod.Core
             AlfaLoc.Reg("Alfa_Sub_HullDmg", "Hull damage detected.", "警告：船体受损。", "Обнаружено повреждение корпуса.");
             AlfaLoc.Reg("Alfa_Sub_HullCrit", "Warning: Hull integrity critical!", "严重警告：船体结构濒临崩溃！", "Критическое повреждение прочного корпуса!");
             AlfaLoc.Reg("Alfa_Sub_Crush", "Warning: Maximum crush depth exceeded. Hull damage imminent!", "警告：已突破极限潜深，耐压壳正在受损！", "Превышена предельная глубина. Возможно повреждение корпуса!");
-            AlfaLoc.Reg("Alfa_Sub_Attack", "Warning: Leviathan-class creature attack!", "警告：遭到深海巨型生物袭击！", "Внимание! Атака существа класса «Левиафан»!");
+            AlfaLoc.Reg("Alfa_Sub_Attack", "Warning: Creature attack!", "警告：船体受到生物攻击！", "Внимание! Существо атакует корпус!");
             AlfaLoc.Reg("Alfa_Sub_LowPower", "Warning: Reserve battery power low.", "警告：全艇剩余电力不足 15%。", "Внимание! Осталось менее 15% энергии.");
             AlfaLoc.Reg("Alfa_Sub_Abandon", "Hull failure imminent. All hands abandon ship!", "船体即将解体，全员立即弃舰！", "Корпус разрушается! Всем покинуть лодку!");
             AlfaLoc.Reg("Alfa_Sub_Decoy", "Acoustic creature decoy deployed.", "声学诱饵已发射。", "Акустическая приманка выпущена.");
@@ -387,6 +389,8 @@ namespace AlfaSubMod.Core
 
         private void OnDisable()
         {
+            if (!gameObject.activeInHierarchy)
+                _vanillaCyclopsPanelsRequested = false;
             ReleaseImeGuardIfOwned();
         }
 
@@ -405,11 +409,22 @@ namespace AlfaSubMod.Core
 
         private void TryStartOfficialVanillaCyclopsBridgePanels()
         {
-            if (!_vanillaCyclopsPanelsRequested && gameObject.activeInHierarchy)
+            if (!_vanillaCyclopsPanelsRequested && gameObject.activeInHierarchy && !HasBridgeScreenContents())
             {
+                _nextBridgeMountCheck = Time.unscaledTime + 5f;
                 _vanillaCyclopsPanelsRequested = true;
                 StartCoroutine(MountOfficialVanillaCyclopsBridgePanelsRoutine());
             }
+        }
+
+        internal bool HasBridgeScreenContents()
+        {
+            if (_bridgeConsoleHeaders.Count != 2 || _bridgeConsoleTiles.Count != 12) return false;
+            foreach (var header in _bridgeConsoleHeaders)
+                if (!header.HeaderText || !header.HeaderText.canvas) return false;
+            foreach (var tile in _bridgeConsoleTiles)
+                if (!tile.CardBg || !tile.TitleText || !tile.BadgeText) return false;
+            return true;
         }
 
         /// <summary>
@@ -1134,6 +1149,11 @@ namespace AlfaSubMod.Core
             if (dt <= 0f) return;
 
             SyncPowerWithGridBridge();
+            if (_rigInitialized && Time.unscaledTime >= _nextBridgeMountCheck)
+            {
+                _nextBridgeMountCheck = Time.unscaledTime + 5f;
+                TryStartOfficialVanillaCyclopsBridgePanels();
+            }
             UpdateEngineSpoolAndHeat(dt);
             UpdatePowerConsumption(dt);
             UpdateTransientNoise(dt);
@@ -2401,8 +2421,6 @@ namespace AlfaSubMod.Core
                 if (r == null) continue;
                 string goName = r.gameObject.name;
                 bool isIntegrityBar = goName.IndexOf("Integrity_Bar", StringComparison.OrdinalIgnoreCase) >= 0;
-                bool inBridge = transform.InverseTransformPoint(r.bounds.center).z > 12.0f;
-
                 Material[] mats = r.sharedMaterials;
                 if (mats == null) continue;
                 for (int i = 0; i < mats.Length; i++)
@@ -2414,9 +2432,7 @@ namespace AlfaSubMod.Core
                     bool isSwappable = isIntegrityBar ||
                                        mn.IndexOf("Interior_Cove", StringComparison.OrdinalIgnoreCase) >= 0 ||
                                        mn.IndexOf("Cyan_Accent", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                       mn.IndexOf("Bridge_Light", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                       (inBridge && (mn.IndexOf("Console_UI", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                                                     mn.IndexOf("Emissive_Tactical", StringComparison.OrdinalIgnoreCase) >= 0));
+                                       mn.IndexOf("Bridge_Light", StringComparison.OrdinalIgnoreCase) >= 0;
                     if (!isSwappable) continue;
 
                     if (!_originalEmissiveColors.ContainsKey(m))
@@ -2622,8 +2638,13 @@ namespace AlfaSubMod.Core
                 Debug.Log("[AlfaVanillaCyclops] Cyclops prefab not available yet; retaining clean Alterra fallback pedestals.");
             }
 
-            if (transform.Find("Alfa_OfficialVanillaCyclopsBridgePanels") == null)
-                MountOfficialCyclopsBridgePanelsFromPrefab(null);
+            if (!HasBridgeScreenContents())
+            {
+                try { MountOfficialCyclopsBridgePanelsFromPrefab(null); }
+                catch (Exception ex) { Debug.LogWarning($"[AlfaVanillaCyclops] Bridge fallback failed: {ex}"); }
+            }
+
+            _vanillaCyclopsPanelsRequested = false;
 
             // R-14 (BaseStatus / Sign wall screens) & R-18 (Tactical desk console module accents)
             yield return MountOfficialWallScreensAndTacticalAccentsRoutine();
@@ -2857,10 +2878,16 @@ namespace AlfaSubMod.Core
 
         private void MountOfficialCyclopsBridgePanelsFromPrefab(GameObject cyclopsPrefab)
         {
-            Transform existingRoot = transform.Find("Alfa_OfficialVanillaCyclopsBridgePanels");
-            if (existingRoot != null) return;
+            Transform existingRoot = transform.Find(BridgePanelRootName);
+            if (HasBridgeScreenContents()) return;
+            if (existingRoot != null)
+            {
+                existingRoot.gameObject.SetActive(false);
+                existingRoot.SetParent(null, false);
+                Destroy(existingRoot.gameObject);
+            }
 
-            GameObject panelsRoot = new GameObject("Alfa_OfficialVanillaCyclopsBridgePanels");
+            GameObject panelsRoot = new GameObject(BridgePanelRootName);
             panelsRoot.transform.SetParent(transform, false);
 
             // Discover official Unknown Worlds Cyclops bridge panel components

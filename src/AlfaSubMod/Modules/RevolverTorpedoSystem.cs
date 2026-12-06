@@ -140,7 +140,7 @@ namespace AlfaSubMod.Modules
         {
             if (type == TechType.None) return type;
             var rounds = AlfaWorkshop.Rounds;
-            if (type == rounds[0]) return Explosive;
+            if (type == rounds[0] || type == rounds[4]) return Explosive;
             if (type == rounds[1]) return TechType.GasTorpedo;
             if (type == rounds[3]) return TechType.WhirlpoolTorpedo;
             return type;
@@ -235,7 +235,12 @@ namespace AlfaSubMod.Modules
             _drumEventsAttached = false;
         }
 
-        private void OnDisable() => DetachDrumEvents();
+        private bool _rackVisualsMounted;
+        private void OnDisable()
+        {
+            DetachDrumEvents();
+            if (!gameObject.activeInHierarchy && !_rackVisualsMounted) _drumTorpedoesRequested = false;
+        }
         private void OnApplicationQuit() => DetachDrumEvents();
 
         private void TryStartDrumTorpedoVisuals()
@@ -275,6 +280,7 @@ namespace AlfaSubMod.Modules
 
             MountDrumSet(leftDrumTransform, true, vortexPrefab, gasPrefab, _leftWhirlpoolVisuals, _leftGasVisuals);
             MountDrumSet(rightDrumTransform, false, vortexPrefab, gasPrefab, _rightWhirlpoolVisuals, _rightGasVisuals);
+            _rackVisualsMounted = true;
             SyncDrumTorpedoVisuals();
         }
 
@@ -1009,6 +1015,8 @@ namespace AlfaSubMod.Modules
                 col.isTrigger = true;
                 torpedoObj.AddComponent<AlfaExplosiveImpact>().Initialize(transform, TorpedoLifetime,
                     shockOnly: torpedoType == AlfaWorkshop.Rounds[0]);
+                if (torpedoType == AlfaWorkshop.Rounds[4])
+                    AlfaCreaturePassEffect.Attach(torpedoObj);
             }
 
             // NEXT-06 (1): Replace tiny Seamoth dot visual with full-scale PBR 3D torpedo model cloned from the bow rack/drum!
@@ -1079,6 +1087,13 @@ namespace AlfaSubMod.Modules
 
             // NEXT-06 (2): Attach high-visibility underwater supercavitation ribbon + twin-helix corkscrew + bubble plume wake (0.00 Mat/s!)
             SpawnTorpedoSupercavitationWake(torpedoObj.transform, tailLocalZ, torpedoType);
+            AlfaUnderwaterEffects.Eject(muzzle != null ? muzzle.position : launchPos, launchRot, _sharedWakeBubbleMat, _sharedWakeVapourMat);
+            var impactVisual = torpedoObj.GetComponent<AlfaExplosiveImpact>();
+            if (impactVisual)
+            {
+                impactVisual.BubbleMaterial = _sharedWakeBubbleMat;
+                impactVisual.VapourMaterial = _sharedWakeVapourMat;
+            }
 
             // NEXT-06 (3 & 4): Attach live Pilot Reticle Beam-Riding Guidance at exact 30 m/s cruise speed
             // (with automatic fallback to acoustic lock target when fired outside pilot mode).
@@ -1595,6 +1610,9 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        private Material _sharedWakeVapourMat;
+        private Texture2D _sharedWakeVapourTex;
+
         private void EnsureSharedWakeMaterials()
         {
             if (_sharedWakeRibbonTex == null)
@@ -1646,7 +1664,8 @@ namespace AlfaSubMod.Modules
                         // Crisp bubble rim + translucent center
                         float softDisc = Mathf.Clamp01((1f - r) * 2.2f);
                         float rimBoost = Mathf.Exp(-Mathf.Pow((r - 0.68f) / 0.18f, 2f)) * 0.45f;
-                        float alpha = r > 1f ? 0f : Mathf.Clamp01(softDisc * 0.68f + rimBoost);
+                        float glint = Mathf.Exp(-45f * ((dx + 0.36f) * (dx + 0.36f) + (dy - 0.46f) * (dy - 0.46f)));
+                        float alpha = r > 1f ? 0f : Mathf.Clamp01(softDisc * 0.15f + rimBoost * (0.6f + dy * 0.45f) + glint * 0.9f);
                         px[y * sz + x] = new Color32(255, 255, 255, (byte)Mathf.RoundToInt(alpha * 255f));
                     }
                 }
@@ -1658,6 +1677,28 @@ namespace AlfaSubMod.Modules
                              ?? Shader.Find("Particles/Alpha Blended")
                              ?? Shader.Find("Legacy Shaders/Particles/Alpha Blended");
 
+            if (!_sharedWakeVapourMat)
+            {
+                const int side = 64;
+                _sharedWakeVapourTex = new Texture2D(side, side, TextureFormat.RGBA32, false);
+                _sharedWakeVapourTex.wrapMode = TextureWrapMode.Clamp;
+                var pixels = new Color32[side * side];
+                for (int i = 0; i < pixels.Length; i++)
+                {
+                    float x = (i % side + 0.5f) / side * 2f - 1f;
+                    float y = (i / side + 0.5f) / side * 2f - 1f;
+                    float grain = 0.64f * Mathf.PerlinNoise(7f + x * 3f, 11f + y * 3f)
+                                + 0.36f * Mathf.PerlinNoise(23f + x * 8f, 2f + y * 8f);
+                    float alpha = Mathf.Clamp01((0.94f - x*x - y*y + (grain - 0.5f) * 0.58f) * 1.52f) * grain;
+                    byte shade = (byte)(135 + 120 * Mathf.Clamp01(grain + y * 0.25f));
+                    pixels[i] = new Color32(shade, shade, shade, (byte)(255f * alpha));
+                }
+                _sharedWakeVapourTex.SetPixels32(pixels);
+                _sharedWakeVapourTex.Apply(false, true);
+                _sharedWakeVapourMat = wakeShader ? new Material(wakeShader) :
+                    AlfaSubController.CreateSafeParticleMaterial("Alfa_Vapour", Color.white, false);
+                _sharedWakeVapourMat.mainTexture = _sharedWakeVapourTex;
+            }
             if (_sharedWakeTrailMat == null)
             {
                 _sharedWakeTrailMat = wakeShader != null
@@ -1701,14 +1742,14 @@ namespace AlfaSubMod.Modules
             bool isVortex = torpedoType == TechType.WhirlpoolTorpedo;
             Color tintMid = isVortex
                 ? new Color(0.32f, 0.94f, 1.00f)
-                : new Color(0.58f, 0.98f, 0.86f);
+                : new Color(0.82f, 0.94f, 0.97f);
             Color tintTail = isVortex
                 ? new Color(0.14f, 0.76f, 0.98f)
-                : new Color(0.28f, 0.86f, 0.72f);
+                : new Color(0.48f, 0.74f, 0.82f);
 
             // 1. Thick long-persistence core supercavitation wake ribbon (~128m long at 30 m/s!)
             var coreTrail = wakeGo.AddComponent<TrailRenderer>();
-            coreTrail.time = 3.2f;
+            coreTrail.time = 0.85f;
             coreTrail.minVertexDistance = 0.25f;
             coreTrail.numCornerVertices = 4;
             coreTrail.numCapVertices = 4;
@@ -1720,8 +1761,8 @@ namespace AlfaSubMod.Modules
 
             var widthCurve = new AnimationCurve(
                 new Keyframe(0.00f, 0.46f),
-                new Keyframe(0.12f, 0.88f),
-                new Keyframe(0.45f, 1.08f),
+                new Keyframe(0.12f, 0.50f),
+                new Keyframe(0.45f, 0.66f),
                 new Keyframe(1.00f, 0.18f));
             coreTrail.widthCurve = widthCurve;
 
@@ -1735,9 +1776,9 @@ namespace AlfaSubMod.Modules
                 },
                 new[]
                 {
-                    new GradientAlphaKey(0.92f, 0.00f),
-                    new GradientAlphaKey(0.68f, 0.28f),
-                    new GradientAlphaKey(0.30f, 0.68f),
+                    new GradientAlphaKey(0.50f, 0.00f),
+                    new GradientAlphaKey(0.27f, 0.28f),
+                    new GradientAlphaKey(0.13f, 0.68f),
                     new GradientAlphaKey(0.00f, 1.00f)
                 });
             coreTrail.colorGradient = coreGrad;
@@ -1770,7 +1811,7 @@ namespace AlfaSubMod.Modules
                 tipGo.transform.SetParent(spinnerGo.transform, false);
                 tipGo.transform.localPosition = new Vector3(s == 0 ? 0.23f : -0.23f, 0f, 0f);
                 var tr = tipGo.AddComponent<TrailRenderer>();
-                tr.time = 1.45f;
+                tr.time = 0.50f;
                 tr.minVertexDistance = 0.14f;
                 tr.startWidth = 0.13f;
                 tr.endWidth = 0.015f;
@@ -1797,21 +1838,27 @@ namespace AlfaSubMod.Modules
             main.maxParticles = 460;
             main.startLifetime = new ParticleSystem.MinMaxCurve(1.6f, 2.9f);
             main.startSpeed = new ParticleSystem.MinMaxCurve(1.2f, 4.6f);
-            main.startSize = new ParticleSystem.MinMaxCurve(0.16f, 0.44f);
+            main.startSize = new ParticleSystem.MinMaxCurve(0.09f, 0.32f);
             main.gravityModifier = -0.07f; // Subtle underwater bubble buoyancy
             main.startColor = new ParticleSystem.MinMaxGradient(
                 new Color(0.88f, 0.98f, 1.00f, 0.88f),
                 new Color(tintMid.r, tintMid.g, tintMid.b, 0.72f));
 
             var em = ps.emission;
-            em.rateOverTime = 85f;
-            em.rateOverDistance = 4.2f;
+            em.rateOverTime = 12f;
+            em.rateOverDistance = 5.2f;
 
             var shape = ps.shape;
             shape.enabled = true;
             shape.shapeType = ParticleSystemShapeType.Cone;
-            shape.angle = 11f;
+            shape.angle = 17f;
             shape.radius = 0.22f;
+            var turbulence = ps.noise;
+            turbulence.enabled = true;
+            turbulence.quality = ParticleSystemNoiseQuality.Low;
+            turbulence.strength = 0.48f;
+            turbulence.frequency = 0.65f;
+            turbulence.scrollSpeed = 0.35f;
 
             var szLife = ps.sizeOverLifetime;
             szLife.enabled = true;
@@ -1876,7 +1923,7 @@ namespace AlfaSubMod.Modules
                 var c = hits[i];
                 if (c == null) continue;
                 Creature creature = c.GetComponentInParent<Creature>();
-                if (creature == null) continue;
+                if (creature == null || creature is Reefback) continue;
                 LiveMixin lm = creature.GetComponent<LiveMixin>();
                 if (lm != null && !lm.IsAlive()) continue;
 
@@ -2144,6 +2191,8 @@ namespace AlfaSubMod.Modules
                 Destroy(_sharedWakeBubbleMat);
                 _sharedWakeBubbleMat = null;
             }
+            if (_sharedWakeVapourMat) Destroy(_sharedWakeVapourMat);
+            if (_sharedWakeVapourTex) Destroy(_sharedWakeVapourTex);
             if (_sharedWakeRibbonTex != null)
             {
                 Destroy(_sharedWakeRibbonTex);

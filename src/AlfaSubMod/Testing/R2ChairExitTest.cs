@@ -28,6 +28,7 @@ namespace AlfaSubMod.Testing
             var previousConstraints = body != null ? body.constraints : RigidbodyConstraints.None;
             bool boarded = false;
             bool animatedExit = false;
+            string leaveHint = null;
             bool stable = true;
             bool moved = false;
             Vector3 finalLocal = Vector3.zero;
@@ -47,13 +48,16 @@ namespace AlfaSubMod.Testing
                 interior.EnterSubmarine(player, new Vector3(0f, -1.08f, 21.65f));
                 float deadline = Time.realtimeSinceStartup + 4f;
                 while (!cockpit.CanTogglePilotSeatNow && Time.realtimeSinceStartup < deadline) yield return null;
+                Debug.Log($"[AlfaChairTest] Boarding rotated hull, rendered portal frames={cockpit.ScheduledOceanFrames}");
                 target.OnHandClick(player.guiHand);
                 deadline = Time.realtimeSinceStartup + 12f;
                 while ((!cockpit.IsPlayerSeated || !cockpit.CanTogglePilotSeatNow) && Time.realtimeSinceStartup < deadline) yield return null;
                 boarded = cockpit.IsPlayerSeated && cockpit.CanTogglePilotSeatNow;
                 if (boarded)
                 {
+                    leaveHint = cockpit.VisibleLeaveSeatKey;
                     // This is the same entry point used by the seated player's exit hotkey.
+                    Debug.Log($"[AlfaChairTest] Exiting rotated hull, rendered portal frames={cockpit.ScheduledOceanFrames}");
                     cockpit.RequestExitPilotSeat(PilotChairDeckMode.LowerDeck);
                     animatedExit = cockpit.IsExitingPilotSeat;
                     deadline = Time.realtimeSinceStartup + 12f;
@@ -76,7 +80,10 @@ namespace AlfaSubMod.Testing
                                 && bootsHeight > -2.64f && bootsHeight < -2.16f
                                 && support;
                             if (!stable && firstFailure.Length == 0)
-                                firstFailure = $"root={finalLocal} boots={bootsHeight:F2} floor={support} sub={player.GetCurrentSub() == sub.NativeSubRoot} dry={!player.IsUnderwater()}";
+                            {
+                                Collider floor = sub.transform.Find("Alfa_InteriorColliders/Walk_LowerDeck_AirlockCover")?.GetComponent<Collider>();
+                                firstFailure = $"root={finalLocal} boots={bootsHeight:F2} floor={support} sub={player.GetCurrentSub() == sub.NativeSubRoot} dry={!player.IsUnderwater()} motor={controller.enabled}/{controller.detectCollisions} floorEnabled={floor?.enabled} ignored={(floor && Physics.GetIgnoreCollision(controller, floor))} rb={player.rigidBody?.isKinematic}";
+                            }
                             yield return null;
                         }
                         Vector3 before = player.transform.position;
@@ -86,6 +93,11 @@ namespace AlfaSubMod.Testing
                         stable &= interior.IsPlayerInside && !cockpit.IsPlayerSeated && !sub.IsPiloting;
                     }
                 }
+                var binding = Plugin.LeaveHelmKey?.Value ?? KeyCode.B;
+                var expected = binding == KeyCode.None ? "Esc" : binding.ToString();
+                InGameTestHarness.AddCheck(report, "R2-CHAIR-HINT", "Seated HUD shows current exit key and hides it on leaving",
+                    boarded && leaveHint == expected && cockpit.VisibleLeaveSeatKey == null,
+                    $"configured={expected}, seated={leaveHint}, afterExit={cockpit.VisibleLeaveSeatKey}");
                 InGameTestHarness.AddCheck(report, "R2-CHAIR", "Lower-deck chair exit on rotated hull",
                     boarded && animatedExit && stable && moved,
                     $"Boarded={boarded}, AnimatedExit={animatedExit}, Stable={stable}, Walked={moved}, First={firstLocal}, Local={finalLocal}, BootsY={bootsHeight:F2}, Move={horizontalMove:F2}, FirstFailure={firstFailure}");

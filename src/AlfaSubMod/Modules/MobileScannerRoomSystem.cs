@@ -425,6 +425,7 @@ namespace AlfaSubMod.Modules
         // Public Telemetry & FEAT-13 QA Hooks
         public bool IsVanillaScannerTableMounted { get; private set; }
         public bool IsMiniWorldActive => HasSubPower && _liveMiniWorld != null && _liveMiniWorld.active && _liveMiniWorld.isActiveAndEnabled;
+        internal int NativeMapChunks => _liveMiniWorld?.loadedChunks?.Count ?? 0;
         public float ScanRadiusMeters => Mathf.Min(500f, 200f + 75f * _rangeUpgradeCount);
         public bool HasSubPower => _subController == null || _subController.HasPower;
         public TechType SelectedScanTarget { get; private set; } = TechType.LimestoneChunk;
@@ -452,6 +453,9 @@ namespace AlfaSubMod.Modules
         private readonly List<TMPro.TextMeshProUGUI> _tableReadouts = new List<TMPro.TextMeshProUGUI>(4);
         private Transform _upgradeAnchor;
         private MiniWorld _liveMiniWorld;
+        private IEnumerator _topographyBuild;
+        private float _nextTopographyBuildTime;
+        private bool _projectorObserved;
         private Transform _blipContainer;
         private Transform _topoMeshTransform;
         private Transform _topoBlipContainer;
@@ -549,6 +553,9 @@ namespace AlfaSubMod.Modules
         private void OnDisable()
         {
             CloseScannerControlUI();
+            _projectorObserved = false;
+            _topographyBuild = null;
+            if (_liveMiniWorld != null) _liveMiniWorld.gameObject.SetActive(false);
             if (_hudOverlayGo != null && _hudOverlayGo.activeSelf)
             {
                 _hudOverlayGo.SetActive(false);
@@ -772,14 +779,14 @@ namespace AlfaSubMod.Modules
                 miniWorld.transform.localPosition = new Vector3(0f, 1.12f, 0f);
                 miniWorld.transform.localRotation = Quaternion.identity;
                 miniWorld.transform.localScale = Vector3.one;
-                miniWorld.mapWorldRadius = Mathf.RoundToInt(MaxMobileScanRangeMeters);
+                miniWorld.mapWorldRadius = Mathf.RoundToInt(ScanRadiusMeters);
                 miniWorld.hologramRadius = holoR;
                 miniWorld.fadeRadius = holoR * 1.12f;
                 miniWorld.fadeSharpness = 1.4f;
                 miniWorld.updatePosition = true;
                 miniWorld.active = true;
                 miniWorld.enabled = true;
-                miniWorld.gameObject.SetActive(true);
+                miniWorld.gameObject.SetActive(false);
                 _liveMiniWorld = miniWorld;
 
                 // Hide any stray cloned Seabase Canvas / TMP_Text (e.g. floating "SCAN RANGE: 200m") inside miniWorld
@@ -865,11 +872,7 @@ namespace AlfaSubMod.Modules
                 }
             }
 
-            if (_liveMiniWorld != null)
-            {
-                try { _liveMiniWorld.EnableMap(); } catch { }
-            }
-
+            UpdateProjectorVisibility();
             IsVanillaScannerTableMounted = true;
             TriggerMobileScan(SelectedScanTarget);
         }
@@ -2255,7 +2258,6 @@ namespace AlfaSubMod.Modules
             _blipLargeVeinGoldMat = CreateUnlitHoloMaterial(new Color(1.0f, 0.82f, 0.14f, 1.00f));
             _blipStemMat = CreateUnlitHoloMaterial(new Color(1.0f, 0.68f, 0.20f, 0.72f));
 
-            RebuildTopographySurface(transform.position);
         }
 
         private void BuildVisibleScannerUpgradeRack()
@@ -2477,13 +2479,26 @@ namespace AlfaSubMod.Modules
             mr.receiveShadows = false;
         }
 
-        private void RebuildTopographySurface(Vector3 subWorldPos)
+        private void UpdateProjectorVisibility()
         {
-            if (_topoMesh == null) return;
-            if (_hasBuiltTopo && (subWorldPos - _lastTopoWorldPos).sqrMagnitude < 9f)
-                return;
-            _hasBuiltTopo = true;
-            _lastTopoWorldPos = subWorldPos;
+            // The game's terrain streaming coroutine tests GameObject.activeInHierarchy.
+            // MiniWorld.active only fades the material; it does not suspend chunk requests.
+            var viewer = MainCamera.camera;
+            SetProjectorView(viewer ? viewer.transform.position : transform.position, viewer && Application.isFocused);
+        }
+
+        internal void SetProjectorView(Vector3 viewPosition, bool focused)
+        {
+            float radius = _projectorObserved ? 20f : 16f;
+            _projectorObserved = focused && HasSubPower && _centerAnchor &&
+                !IsPlayerPilotingOrInExtCam() &&
+                (viewPosition - _centerAnchor.position).sqrMagnitude <= radius * radius;
+            if (_liveMiniWorld && _liveMiniWorld.gameObject.activeSelf != _projectorObserved)
+                _liveMiniWorld.gameObject.SetActive(_projectorObserved);
+        }
+
+        private IEnumerator BuildTopographySurface(Vector3 subWorldPos)
+        {
 
             const int N = TopoGridN;
             const float maxR = 0.96f;
@@ -2528,6 +2543,9 @@ namespace AlfaSubMod.Modules
                     rawY[idx] = seabedY;
                     uvs[idx] = new Vector2(ix / (float)N, iz / (float)N);
                 }
+                // Spread the mobile seabed sample across frames. Keep displaying the
+                // last complete mesh until the new height field is ready.
+                yield return null;
             }
 
             float span = Mathf.Max(18f, maxHitY - minHitY);
@@ -2583,6 +2601,9 @@ namespace AlfaSubMod.Modules
                 _topoWireMesh.SetIndices(wireIndices.ToArray(), MeshTopology.Lines, 0);
                 _topoWireMesh.RecalculateBounds();
             }
+            _lastTopoWorldPos = subWorldPos;
+            _hasBuiltTopo = true;
+            UpdateTopographyDiamondBlips(transform.position);
         }
 
         private static void StripScannerPreserveMiniWorld(GameObject root)
@@ -2603,6 +2624,10 @@ namespace AlfaSubMod.Modules
                 }
             }
 
+            // The mobile display uses the main camera. An inherited prefab camera
+            // must never schedule another world render alongside the bridge portal.
+            foreach (var camera in root.GetComponentsInChildren<Camera>(true))
+                if (camera != null) camera.enabled = false;
             foreach (var col in root.GetComponentsInChildren<Collider>(true))
                 if (col != null) DestroyImmediate(col);
             foreach (var rb in root.GetComponentsInChildren<Rigidbody>(true))
@@ -2626,6 +2651,22 @@ namespace AlfaSubMod.Modules
         {
             if (!_initialized) Initialize();
             if (_subController == null) _subController = GetComponent<AlfaSubController>();
+
+            UpdateProjectorVisibility();
+            if (_projectorObserved && _topoMesh != null)
+            {
+                Vector3 position = transform.position;
+                if (_topographyBuild == null && Time.unscaledTime >= _nextTopographyBuildTime &&
+                    (!_hasBuiltTopo || (position - _lastTopoWorldPos).sqrMagnitude >= 9f))
+                {
+                    _topographyBuild = BuildTopographySurface(position);
+                    _nextTopographyBuildTime = Time.unscaledTime + ScanRefreshIntervalSeconds;
+                }
+                if (_topographyBuild != null && !_topographyBuild.MoveNext())
+                    _topographyBuild = null;
+            }
+            else
+                _topographyBuild = null;
 
             float dt = Time.deltaTime;
             if (dt <= 0f || dt > 0.5f) return;
@@ -3129,7 +3170,6 @@ namespace AlfaSubMod.Modules
             }
 
             LastScanContactCount = _scanNodes.Count;
-            RebuildTopographySurface(subPos);
             UpdateHologramBlips(subPos);
             UpdateTopographyDiamondBlips(subPos);
             UpdateLiveScreenStatusText();

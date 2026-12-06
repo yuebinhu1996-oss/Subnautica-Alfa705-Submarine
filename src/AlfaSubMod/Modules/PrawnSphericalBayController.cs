@@ -267,6 +267,43 @@ namespace AlfaSubMod.Modules
         public Exosuit DockedPrawn { get; private set; }
         public Exosuit LastUndockedExosuit => _lastUndockedExosuit;
         public bool HasDockedPrawn => DockedPrawn != null;
+        private string _pendingDockedUid;
+        private float _nextDockRestoreAttempt;
+        internal bool HasSavedDockedPrawn => HasDockedPrawn || _pendingDockedUid != null;
+        internal string SavedDockedPrawnUid => HasDockedPrawn ? GetDockedPrawnUid() : _pendingDockedUid ?? string.Empty;
+
+        internal void RestoreSavedDock(bool occupied, string uid)
+        {
+            _pendingDockedUid = occupied ? uid ?? string.Empty : null;
+            TryRestoreSavedDock();
+        }
+
+        private void TryRestoreSavedDock()
+        {
+            if (_pendingDockedUid == null) return;
+            _nextDockRestoreAttempt = Time.unscaledTime + 1f;
+            if (DockedPrawn != null)
+            {
+                _pendingDockedUid = null;
+                return;
+            }
+            Exosuit saved = null;
+            if (_pendingDockedUid.Length != 0)
+            {
+                if (UniqueIdentifier.TryGetIdentifier(_pendingDockedUid, out UniqueIdentifier id) && id)
+                    saved = id.GetComponent<Exosuit>();
+            }
+            else
+            {
+                // Legacy records without an ID can only claim an unambiguous native child.
+                var children = GetComponentsInChildren<Exosuit>(true);
+                if (children.Length == 1) saved = children[0];
+            }
+            if (!saved || !saved.gameObject.activeInHierarchy) return;
+            var owner = saved.GetComponentInParent<SubRoot>();
+            if (owner && owner.transform != transform) return;
+            ForceDockImmediateForShowcase(saved);
+        }
         public bool IsPrawnDocked => DockedPrawn != null;
         public float TotalEnergyTransferredToPrawn { get; private set; }
         public float TotalHealthRepairedOnPrawn { get; private set; }
@@ -308,6 +345,7 @@ namespace AlfaSubMod.Modules
         /// </summary>
         private IEnumerator MountNativeVehicleConsole()
         {
+            if (transform.Find("PrawnBay_VehicleUpgradeConsole") != null) yield break;
             GameObject piece = null;
             yield return AlfaVanillaReuseLibrary.LoadBasePiecePrefabAsync(Base.Piece.MoonpoolUpgradeConsoleShort, p => piece = p);
             if (piece == null)
@@ -392,6 +430,11 @@ namespace AlfaSubMod.Modules
             }
         }
 
+        private void OnDisable()
+        {
+            if (!gameObject.activeInHierarchy) _officialArmsRequested = false;
+        }
+
         private void TryStartOfficialVanillaRackArms()
         {
             if (!_officialArmsRequested && gameObject.activeInHierarchy)
@@ -432,6 +475,7 @@ namespace AlfaSubMod.Modules
                     for (int i = 0; i < 4; i++)
                     {
                         if (_moonpoolClampPistons[i] == null) continue;
+                        if (_moonpoolClampPistons[i].Find($"VanillaMoonpoolJawTrim_{i + 1}") != null) continue;
                         var tipAnchor = new GameObject($"VanillaMoonpoolJawTrim_{i + 1}");
                         tipAnchor.transform.SetParent(_moonpoolClampPistons[i], false);
                         // USER-FIX-71/73 (#534 REV-2): Anchor vanilla jaw trim directly at Clamp pivot (0mm detachment!)
@@ -2582,6 +2626,8 @@ namespace AlfaSubMod.Modules
         private void Update()
         {
             if (!_initialized) Initialize();
+            if (_pendingDockedUid != null && Time.unscaledTime >= _nextDockRestoreAttempt)
+                TryRestoreSavedDock();
 
             float dt = Time.deltaTime;
             if (dt <= 0f || dt > 0.5f) return;
@@ -2787,6 +2833,7 @@ namespace AlfaSubMod.Modules
         {
             if (!_initialized) Initialize();
             if (exosuit == null || DockedPrawn != null || _capturingExosuit != null) return false;
+            _pendingDockedUid = null;
 
             _undockCooldownTimer = 0f;
             _showcasePoseHoldTimer = 0f;
@@ -3365,20 +3412,21 @@ namespace AlfaSubMod.Modules
             if (exo == null) return;
             if (isDocked)
             {
-                // Subnautica's Vehicle.set_docked(true) checks GetComponentInParent<SubRoot>() and logs an error if unparented!
-                exo.transform.SetParent(transform, true);
+                // Match VehicleDockingBay.DockVehicle: the ship owns the native suit,
+                // including all its inventory and equipment, for the entire docking.
+                if (exo.transform.parent != transform)
+                {
+                    LargeWorldStreamer.main?.cellManager?.UnregisterEntity(exo.gameObject);
+                    exo.transform.SetParent(transform, true);
+                }
                 // The stock setter immediately makes its Rigidbody kinematic, including on a repeat docking.
                 MakeRigidbodyKinematicSafe(exo.useRigidbody);
                 exo.docked = true;
-                exo.transform.SetParent(null, true);
             }
             else
             {
                 exo.docked = false;
-                if (exo.transform.parent != null)
-                {
-                    exo.transform.SetParent(null, true);
-                }
+                // Vehicle.set_docked(false) already returns it to CellManager.
             }
         }
 
@@ -3390,6 +3438,7 @@ namespace AlfaSubMod.Modules
         {
             if (!_initialized) Initialize();
             if (exosuit == null) return false;
+            _pendingDockedUid = null;
             if (DockedPrawn == exosuit && State == BaySequenceState.DockedReady)
             {
                 SyncDockedPrawnWorldPose();
@@ -3425,10 +3474,6 @@ namespace AlfaSubMod.Modules
         private void SyncDockedPrawnWorldPose()
         {
             if (DockedPrawn == null || prawnDockCenter == null) return;
-            if (DockedPrawn.transform.parent != null)
-            {
-                DockedPrawn.transform.SetParent(null, true);
-            }
             DockedPrawn.transform.position = prawnDockCenter.TransformPoint(0f, _dockedLocalOffsetY, 0f);
             DockedPrawn.transform.rotation = prawnDockCenter.rotation;
             MakeRigidbodyKinematicSafe(DockedPrawn.GetComponent<Rigidbody>());
@@ -3891,7 +3936,17 @@ namespace AlfaSubMod.Modules
                     ?? NuclearPowerGridSystem.FindDeepChild(transform, $"Pivot_Prawn_Arm_Rack_Slot_{slot}")
                     ?? NuclearPowerGridSystem.FindDeepChild(transform, $"Prawn_Arm_Rack_Socket_{slot + 1}");
 
-                var mountAnchor = new GameObject($"OfficialPrawnArmSlot_{slot + 1}_{wantTech}");
+                string slotName = $"OfficialPrawnArmSlot_{slot + 1}_{wantTech}";
+                var oldAnchor = rackRoot.Find(slotName);
+                if (oldAnchor != null)
+                {
+                    var previous = oldAnchor.Find($"Vanilla_{wantTech}_Model");
+                    if (previous != null && _mountedOfficialRackArms.Contains(previous.gameObject)) continue;
+                    oldAnchor.SetParent(null, false);
+                    oldAnchor.gameObject.SetActive(false);
+                    Destroy(oldAnchor.gameObject);
+                }
+                var mountAnchor = new GameObject(slotName);
                 mountAnchor.transform.SetParent(rackRoot, false);
                 if (socketNode != null)
                 {
@@ -5074,7 +5129,8 @@ namespace AlfaSubMod.Modules
             for (int i = 0; i < subCols.Length; i++)
             {
                 // P0-10 (#543): NEVER touch LayerID.Useable interactable colliders!
-                if (subCols[i] == null || subCols[i].gameObject.layer == LayerID.Useable) continue;
+                if (subCols[i] == null || subCols[i].gameObject.layer == LayerID.Useable ||
+                    subCols[i].transform.IsChildOf(exosuit.transform)) continue;
                 for (int j = 0; j < exoCols.Length; j++)
                 {
                     if (exoCols[j] == null) continue;
