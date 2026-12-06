@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.3.0
+
+- Promotes the December 6 shipboard and save-recovery hotfix to version 1.3.0. The plugin and assembly both report the new version.
+
 ## v1.2.0-hotfix.20261206
 
 - Preserve player-built interior objects' completed or partial construction progress across saves. Medical cabinets identify the first-aid kit production timer in English, Chinese and Russian.

@@ -21,7 +21,7 @@ namespace AlfaSubMod
     {
         public const string PluginGuid = "com.user.subnautica.alfasubmod";
         public const string PluginName = "Project 705 Alfa-Class Mobile Base Submarine";
-        public const string PluginVersion = "1.2.0";
+        public const string PluginVersion = "1.3.0";
 
         internal static ManualLogSource Log { get; private set; }
         internal static bool IsAutomatedTestRunning { get; set; }
