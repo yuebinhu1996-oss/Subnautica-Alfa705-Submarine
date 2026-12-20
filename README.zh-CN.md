@@ -1,5 +1,7 @@
 # 705工程“阿尔法级”（`ALFA-705` / 里拉级）—《深海迷航》60米核动力移动基地潜艇模组
 
+[v1.4.0 船坞与出舱更新](CHANGELOG.md#v140)
+
 [![开源协议: MIT](https://img.shields.io/badge/License-MIT-00d2ff.svg)](LICENSE)
 [![适用版本: 深海迷航 2.0](https://img.shields.io/badge/Subnautica-2.0%20Living%20Large-0b5ed7.svg)](https://store.steampowered.com/app/264710/Subnautica/)
 [![前置框架: BepInEx 5 + Nautilus](https://img.shields.io/badge/Framework-BepInEx%205%20%2B%20Nautilus-198754.svg)](https://www.nexusmods.com/subnautica/mods/1262)

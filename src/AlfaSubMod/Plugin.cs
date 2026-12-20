@@ -21,7 +21,7 @@ namespace AlfaSubMod
     {
         public const string PluginGuid = "com.user.subnautica.alfasubmod";
         public const string PluginName = "Project 705 Alfa-Class Mobile Base Submarine";
-        public const string PluginVersion = "1.3.0";
+        public const string PluginVersion = "1.4.0";
 
         internal static ManualLogSource Log { get; private set; }
         internal static bool IsAutomatedTestRunning { get; set; }
@@ -2595,10 +2595,11 @@ namespace AlfaSubMod
                     {
                         Vector3 eye = cBotT + sub.transform.TransformDirection(offset);
                         // A swimming player's head must fit at the sampled viewpoint.
-                        if (Physics.CheckSphere(eye, 0.22f, Physics.DefaultRaycastLayers & ~(1 << LayerID.Useable),
-                            QueryTriggerInteraction.Ignore))
+                        var obstacles = Physics.OverlapSphere(eye, 0.22f, Physics.DefaultRaycastLayers & ~(1 << LayerID.Useable),
+                            QueryTriggerInteraction.Ignore);
+                        if (obstacles.Length > 0)
                         {
-                            bottomHits.Add($"blocked eye {offset}");
+                            bottomHits.Add($"blocked eye {offset} by {string.Join(", ", obstacles.Select(c => c.transform.root.name + "/" + c.name))}");
                             continue;
                         }
                         bool exact = TestRealTargeting(eye, cBotT, 3.0f, "Interact_ExteriorChuteBottomHatch", out _, out string hit);

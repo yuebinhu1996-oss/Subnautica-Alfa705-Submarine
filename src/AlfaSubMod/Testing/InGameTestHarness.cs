@@ -900,6 +900,13 @@ namespace AlfaSubMod.Testing
             bool paired = Environment.GetEnvironmentVariable("ALFA_PAIRED_SUITE") == "1";
             if (ColdRestoreProbe.Phase == "load")
             {
+                if (Environment.GetEnvironmentVariable("ALFA_CHUTE_CHECK") == "1")
+                {
+                    yield return CheckSavedVentralHatch(report);
+                    FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                    _worldSuiteRunning = false;
+                    yield break;
+                }
                 if (Environment.GetEnvironmentVariable("ALFA_PLAYER_SLOT_CHECK") == "1")
                 {
                     yield return PlayerConstructionProbe.Run(report);
@@ -1028,8 +1035,188 @@ namespace AlfaSubMod.Testing
             yield return RunSystemsOnShip(sub, report, outputDir, quitWhenFinished);
         }
 
+        private IEnumerator CheckSavedVentralHatch(InGameTestReport report)
+        {
+            const string name = "Interact_ExteriorChuteBottomHatch";
+            float deadline = Time.realtimeSinceStartup + 45f;
+            HandTarget hatch = null;
+            while (!hatch && Time.realtimeSinceStartup < deadline)
+            {
+                var sub = FindObjectOfType<AlfaSubMod.Core.AlfaSubController>();
+                if (sub) hatch = sub.GetComponentsInChildren<HandTarget>().FirstOrDefault(h => h.name == name);
+                if (!hatch) yield return new WaitForSecondsRealtime(0.25f);
+            }
+            if (!hatch || !Camera.main)
+            {
+                AddCheck(report, "CHUTE-AIM", "Saved ventral hatch is available", false, $"hatch={hatch}, camera={Camera.main}");
+                yield break;
+            }
+            yield return new WaitForSecondsRealtime(3f);
+            var hull = hatch.GetComponentInParent<AlfaSubMod.Core.AlfaSubController>().transform;
+            var center = hatch.GetComponent<Collider>().bounds.center;
+            var camera = Camera.main.transform;
+            var position = camera.position;
+            var rotation = camera.rotation;
+            var details = new List<string>();
+            int reachable = 0;
+            try
+            {
+                foreach (var offset in new[] { new Vector3(0,-2,0), new Vector3(-1.3f,-1.5f,0), new Vector3(1.3f,-1.5f,0) })
+                {
+                    var eye = center + hull.TransformDirection(offset);
+                    var blockers = Physics.OverlapSphere(eye, 0.22f, Physics.DefaultRaycastLayers & ~(1 << LayerID.Useable), QueryTriggerInteraction.Ignore);
+                    if (blockers.Length > 0)
+                    {
+                        details.Add($"{eye:F2} occupied by {string.Join(", ", blockers.Select(c => c.transform.root.name + "/" + c.name))}");
+                        continue;
+                    }
+                    camera.position = eye;
+                    camera.LookAt(center, hull.up);
+                    bool hit = Targeting.GetTarget(Player.main.gameObject, 3f, out var target, out var distance);
+                    if (hit && target && target.GetComponentInParent<HandTarget>() == hatch) reachable++;
+                    details.Add($"{eye:F2} hit={target?.name} distance={distance:F2}");
+                }
+            }
+            finally { camera.SetPositionAndRotation(position, rotation); }
+            AddCheck(report, "CHUTE-AIM", "Saved ventral hatch reachable from a swimming viewpoint", reachable > 0,
+                $"{reachable}/3 at hull {hull.position:F2}: {string.Join("; ", details)}");
+        }
+
+        private static void EnableBackgroundProbeInput(ref bool __result) => __result = true;
+
+        private static void HoldAscentInDockProbe(ref Vector3 __result) => __result = Vector3.up;
+
+        private IEnumerator CheckVehicleBays(GameObject ship, InGameTestReport report)
+        {
+            var player = Player.main;
+            var bay = ship.GetComponent<Modules.DualDockingBayController>();
+            var prefab = CraftData.GetPrefabForTechTypeAsync(TechType.Seamoth, false);
+            yield return prefab;
+            var moth = Instantiate(prefab.GetResult(), ship.transform.TransformPoint(Modules.DualDockingBayController.VentralApproachLocal), ship.transform.rotation).GetComponent<SeaMoth>();
+            moth.gameObject.SetActive(true);
+            moth.EnterVehicle(player, true, false);
+            float until = Time.time + 12f;
+            while (bay.State != Modules.DualDockingBayController.SeamothBayState.DockedShielded && Time.time < until) yield return null;
+            bool captured = bay.DockedSeamoth == moth;
+            var release = bay.seamothDockPoint.Find("Interact_DockedSeamoth");
+            var eye = release.position - ship.transform.up * 3f;
+            ship.GetComponent<Core.AlfaInteriorController>().ExitSubmarine(player, eye);
+            yield return null;
+            var cam = MainCamera.camera.transform;
+            cam.SetPositionAndRotation(eye, Quaternion.LookRotation(ship.transform.up, ship.transform.forward));
+            Physics.SyncTransforms();
+            bool released = Targeting.GetTarget(player.gameObject, 4f, out var target, out _) && target.GetComponentInParent<Core.AlfaBridgeButtonTarget>() == release.GetComponent<Core.AlfaBridgeButtonTarget>();
+            if (released) release.GetComponent<Core.AlfaBridgeButtonTarget>().OnHandClick(player.guiHand);
+            yield return new WaitForSeconds(1f);
+            AddCheck(report, "SEAMOTH-LAUNCH", "Piloted Seamoth capture and release", captured && released && player.GetVehicle() == moth && !moth.docked && !moth.useRigidbody.isKinematic,
+                $"capture={captured}, release={released}, seated={player.GetVehicle() == moth}, kinematic={moth.useRigidbody.isKinematic}");
+            if (player.GetVehicle() == moth) player.ToNormalMode(false);
+
+            var stern = ship.GetComponent<Modules.PrawnSphericalBayController>();
+            Exosuit suit = null;
+            yield return stern.SpawnPrawnBelowBayAsync(value => suit = value);
+            if (!suit) { AddCheck(report, "PRAWN-CAPTURE", "Spawn Prawn", false, "Missing Exosuit"); yield break; }
+            suit.energyInterface.GetValues(out float charge, out float capacity);
+            AddCheck(report, "PRAWN-POWER", "Spawn with charged cells", capacity > 0f && charge >= capacity - 0.1f, $"charge={charge}/{capacity}");
+            stern.ForceDockImmediateForShowcase(suit);
+            ship.GetComponent<Core.AlfaInteriorController>().EnterSubmarine(player, new Vector3(0f, 0.1f, -21f));
+            yield return new WaitForSeconds(1f);
+            stern.BoardDockedPrawnFromCatwalk();
+            yield return LaunchFromSeat();
+            AddCheck(report, "PRAWN-FIRST-LAUNCH", "Hold thrust immediately on boarding the prepared suit",
+                !stern.DockedPrawn && player.GetVehicle() == suit, $"state={stern.State}, pilot={player.GetVehicle() == suit}");
+            if (stern.DockedPrawn) yield break;
+            suit.transform.position = ship.transform.TransformPoint(0f, -18f, -23f);
+            yield return new WaitForSeconds(6f);
+            suit.useRigidbody.velocity = Vector3.zero;
+            suit.transform.position = ship.transform.TransformPoint(0f, -5f, -23f);
+            until = Time.time + 30f;
+            while (stern.State != Modules.PrawnSphericalBayController.BaySequenceState.DockedReady && Time.time < until) yield return null;
+            bool locked = stern.DockedPrawn == suit && suit.docked &&
+                stern.State == Modules.PrawnSphericalBayController.BaySequenceState.DockedReady;
+            AddCheck(report, "PRAWN-CAPTURE", "Capture and seal the piloted suit", locked, $"state={stern.State}, locked={locked}");
+            if (!locked) yield break;
+            yield return new WaitForSeconds(1.5f);
+            var interior = ship.GetComponent<Core.AlfaInteriorController>();
+            var local = ship.transform.InverseTransformPoint(player.transform.position);
+            bool onWalkway = Vector3.Distance(local, new Vector3(0f, 0.1f, -21f)) < 0.8f ||
+                Vector3.Distance(local, new Vector3(-1.65f, 0.1f, -21.5f)) < 0.8f;
+            bool transferred = !player.GetVehicle() && interior.IsPlayerInside && onWalkway &&
+                player.motorMode == Player.MotorMode.Walk && stern.DockedPrawn == suit;
+            AddCheck(report, "PRAWN-CATWALK", "Automatic transfer without exit input", transferred,
+                $"inside={interior.IsPlayerInside}, mode={player.motorMode}, local={local:F2}, vehicle={player.GetVehicle()}");
+            if (!transferred) yield break;
+            stern.BoardDockedPrawnFromCatwalk();
+            yield return new WaitForSeconds(1.5f);
+            AddCheck(report, "PRAWN-REBOARD", "Reboarding retains the pilot", player.GetVehicle() == suit && suit.docked,
+                $"pilot={player.GetVehicle() == suit}, docked={suit.docked}");
+            IEnumerator LaunchFromSeat()
+            {
+                var launchInput = AccessTools.Method(typeof(GameInput), nameof(GameInput.GetMoveDirection), Type.EmptyTypes);
+                var launchProbe = new Harmony("alfa.test.docking.launch");
+                try
+                {
+                    launchProbe.Patch(launchInput, postfix: new HarmonyMethod(typeof(InGameTestHarness), nameof(HoldAscentInDockProbe)));
+                    yield return new WaitForSeconds(0.8f);
+                }
+                finally { launchProbe.UnpatchSelf(); }
+
+                float deadline = Time.time + 20f;
+                while (stern.DockedPrawn && Time.time < deadline) yield return null;
+                yield return new WaitForSeconds(1f);
+            }
+            yield return LaunchFromSeat();
+            bool launch = !stern.DockedPrawn;
+            AddCheck(report, "PRAWN-LAUNCH", "Underwater release retains pilot and restores wet vehicle physics", launch && player.GetVehicle() == suit && !suit.precursorOutOfWater && !suit.docked && !suit.useRigidbody.isKinematic && !interior.IsPlayerInside,
+                $"launch={launch}, seated={player.GetVehicle() == suit}, dry={suit.precursorOutOfWater}, docked={suit.docked}, kinematic={suit.useRigidbody.isKinematic}, inside={interior.IsPlayerInside}");
+            if (player.GetVehicle() != suit) yield break;
+            suit.transform.position = ship.transform.TransformPoint(18f, -20f, -23f);
+            suit.useRigidbody.velocity = Vector3.zero;
+            var input = AccessTools.Method(typeof(GameInput), nameof(GameInput.GetMoveDirection), Type.EmptyTypes);
+            var injection = AccessTools.Method(typeof(InGameTestHarness), nameof(HoldAscentInDockProbe));
+            var probe = new Harmony("alfa.test.docking.ascent");
+            probe.Patch(input, postfix: new HarmonyMethod(injection));
+            var focus = AccessTools.Method(typeof(AvatarInputHandler), nameof(AvatarInputHandler.IsEnabled));
+            var background = AccessTools.Method(typeof(InGameTestHarness), nameof(EnableBackgroundProbeInput));
+            try
+            {
+                // The isolated batch process has no locked desktop cursor.
+                probe.Patch(focus, postfix: new HarmonyMethod(background));
+                float start = suit.transform.position.y;
+                yield return new WaitForSeconds(1.5f);
+                float middle = suit.transform.position.y;
+                yield return new WaitForSeconds(1.5f);
+                float end = suit.transform.position.y;
+                AddCheck(report, "PRAWN-ASCENT", "Sustained native jet ascent in open water", suit.jetsActive && end > middle && middle > start,
+                    $"heights={start:F2}/{middle:F2}/{end:F2}, active={suit.jetsActive}, powered={suit.IsPowered()}, underwater={suit.IsUnderwater()}, pilot={suit.GetPilotingMode()}, mode={player.GetMode()}, parent={player.transform.parent?.name}, input={AvatarInputHandler.main.IsEnabled()}, thrust={suit.thrustPower:F2}");
+            }
+            finally { probe.UnpatchSelf(); }
+            // Let the real suit settle under gravity, without teleporting it to the bottom.
+            float fallDeadline = Time.time + 32f;
+            while (!suit.onGround && Time.time < fallDeadline && suit.transform.position.y > -220f)
+                yield return new WaitForSeconds(0.2f);
+            // Measure after the suspension settles following first contact.
+            yield return new WaitForSeconds(2f);
+            float landingHeight = suit.transform.position.y;
+            yield return new WaitForSeconds(1f);
+            AddCheck(report, "PRAWN-LAND", "Released suit stops on natural terrain",
+                suit.onGround && suit.useRigidbody.detectCollisions && Mathf.Abs(suit.transform.position.y - landingHeight) < 1f,
+                $"ground={suit.onGround}, height={landingHeight:F2}, final={suit.transform.position.y:F2}, collisions={suit.useRigidbody.detectCollisions}");
+            player.ToNormalMode(false);
+            yield return new WaitForSeconds(1f);
+            AddCheck(report, "PRAWN-SWIM", "Swimming after ocean cockpit exit", player.GetVehicle() == null && player.motorMode == Player.MotorMode.Dive && !interior.IsPlayerInside,
+                $"motor={player.motorMode}, inside={interior.IsPlayerInside}, vehicle={player.GetVehicle()}");
+        }
         private IEnumerator RunSystemsOnShip(GameObject sub, InGameTestReport report, string outputDir, bool quitWhenFinished)
         {
+            if (Environment.GetEnvironmentVariable("ALFA_DOCK_CHECK") == "1")
+            {
+                yield return SafeRunCoroutine(CheckVehicleBays(sub, report), "VehicleBays");
+                AddCheck(report, "BAYS-COMPLETE", "All vehicle checks reached", report.features.Exists(item => item.id == "PRAWN-SWIM"), "Final underwater exit check reached");
+                FinalizeReportAndOptionallyQuit(report, outputDir, quitWhenFinished);
+                _worldSuiteRunning = false;
+                yield break;
+            }
             if (Environment.GetEnvironmentVariable("ALFA_FURNISHED_WALK") == "1")
             {
                 yield return SafeRunCoroutine(ColdRestoreProbe.WalkWithWallLocker(sub, report), "FurnishedWalk");

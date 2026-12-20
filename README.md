@@ -1,5 +1,7 @@
 # Project 705 "Alfa-Class" (`ALFA-705` / Lira) — 60m Mobile Base Submarine Mod for Subnautica
 
+[v1.4.0 docking and launch changes](CHANGELOG.md#v140)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-00d2ff.svg)](LICENSE)
 [![Game: Subnautica 2.0](https://img.shields.io/badge/Subnautica-2.0%20Living%20Large-0b5ed7.svg)](https://store.steampowered.com/app/264710/Subnautica/)
 [![Framework: BepInEx 5 + Nautilus](https://img.shields.io/badge/Framework-BepInEx%205%20%2B%20Nautilus-198754.svg)](https://www.nexusmods.com/subnautica/mods/1262)

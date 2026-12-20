@@ -1083,7 +1083,7 @@ namespace AlfaSubMod.Modules
 
         internal void ActivateIntercomTransit(int stationIdx)
         {
-            if (_isIntercomTransiting || _isClimbing || _isAirlockTransiting || Player.main == null) return;
+            if (_isIntercomTransiting || _isClimbing || _isAirlockTransiting || Player.main == null || Player.main.GetVehicle() != null) return;
             int destIdx = GetValidIntercomDest(stationIdx);
             StartCoroutine(IntercomBlinkTransitRoutine(destIdx));
         }
@@ -1215,7 +1215,7 @@ namespace AlfaSubMod.Modules
                 StepBulkheadDoorsSafe(animDt);
             }
 
-            if (!_initialized || Player.main == null || Time.time - _lastAirlockInteractTime < 0.45f) return;
+            if (!_initialized || Player.main == null || Player.main.GetVehicle() != null || Time.time - _lastAirlockInteractTime < 0.45f) return;
             if (Player.main.GetPDA() != null && Player.main.GetPDA().isOpen) return;
 
             bool inside = IsPlayerInsideSub || (Player.main.GetCurrentSub() != null && Player.main.GetCurrentSub().gameObject == gameObject);
@@ -1312,7 +1312,7 @@ namespace AlfaSubMod.Modules
         {
             if (!_initialized) Initialize();
             if (ladderIndex < 0 || ladderIndex >= _ladders.Count) return false;
-            if (Player.main == null) return false;
+            if (Player.main == null || Player.main.GetVehicle() != null) return false;
             if (_isClimbing && !instantForTest) return false;
 
             var def = _ladders[ladderIndex];
@@ -1581,7 +1581,7 @@ namespace AlfaSubMod.Modules
 
         private bool IsPlayerInDoorwayPinchZone(Vector3 doorLocalPos)
         {
-            if (Player.main == null) return false;
+            if (Player.main == null || Player.main.GetVehicle() != null) return false;
             Vector3 pLocal = transform.InverseTransformPoint(Player.main.transform.position);
             return Mathf.Abs(pLocal.z - doorLocalPos.z) < 0.50f &&
                    Mathf.Abs(pLocal.x - doorLocalPos.x) < 0.85f &&
@@ -1949,7 +1949,7 @@ namespace AlfaSubMod.Modules
         public bool EnterSubmarineViaAirlock(bool useConningHatch = false)
         {
             if (!_initialized) Initialize();
-            if (Player.main == null || _isAirlockTransiting) return false;
+            if (Player.main == null || Player.main.GetVehicle() != null || _isAirlockTransiting) return false;
 
             BindPersonnelHatchLidPivots();
 
@@ -1963,7 +1963,7 @@ namespace AlfaSubMod.Modules
         public bool ExitSubmarineViaAirlock(bool useConningHatch = false)
         {
             if (!_initialized) Initialize();
-            if (Player.main == null || _isAirlockTransiting) return false;
+            if (Player.main == null || Player.main.GetVehicle() != null || _isAirlockTransiting) return false;
 
             BindPersonnelHatchLidPivots();
             StartCoroutine(AnimatedPersonnelHatchTransitRoutine(useConningHatch, entering: false));

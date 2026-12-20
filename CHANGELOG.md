@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.4.0
+
+- The Prawn bay transfers the pilot to the catwalk after the hatch seals. Board again and hold Space or W to launch. Leave the capture zone before returning.
+- Restored underwater movement after leaving the suit. New demonstration suits start with charged cells.
+- Aim at a docked Seamoth from below to release and pilot it.
+- Stop propulsion loops on shutdown and load the scanner hologram closer to its table.
+
 ## v1.3.0
 
 - Promotes the December 6 shipboard and save-recovery hotfix to version 1.3.0. The plugin and assembly both report the new version.

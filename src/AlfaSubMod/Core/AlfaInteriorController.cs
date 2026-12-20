@@ -261,9 +261,15 @@ namespace AlfaSubMod.Core
             bool seatTransition = _sub != null && _sub.ARDomeController != null && _sub.ARDomeController.IsSeatTransitionActive;
             bool personnelTransiting = seatTransition || (_prawnBay != null && _prawnBay.IsPersonnelTransitActive) ||
                                        (_ladderSys != null && _ladderSys.IsTransitAnimating);
-            bool withinBounds = IsLocalPointInsideHull(localPos);
+            bool inVehicle = player.GetVehicle() != null;
+            bool withinBounds = !inVehicle && IsLocalPointInsideHull(localPos);
 
-            if (!personnelTransiting)
+            if (inVehicle && IsPlayerInside)
+            {
+                // The mounted vehicle owns seating and movement even while it crosses the hull.
+                SetPlayerInsideState(player, false);
+            }
+            else if (!inVehicle && !personnelTransiting)
             {
                 if (withinBounds && !IsPlayerInside)
                 {
@@ -292,7 +298,7 @@ namespace AlfaSubMod.Core
                 }
             }
 
-            UpdateProximityBoardingAndPilotFallback(player);
+            if (!inVehicle) UpdateProximityBoardingAndPilotFallback(player);
 
             if (Builder.isPlacing)
             {
@@ -402,7 +408,7 @@ namespace AlfaSubMod.Core
             // 2) When the submarine genuinely moves/turns, apply the exact incremental delta to BOTH transform.position
             //    AND rigidBody.position in lockstep!
             Player player = Player.main;
-            if (IsPlayerInside && player != null && (_sub == null || (!_sub.IsPiloting &&
+            if (IsPlayerInside && player != null && player.GetVehicle() == null && (_sub == null || (!_sub.IsPiloting &&
                 (_sub.ARDomeController == null || !_sub.ARDomeController.IsSeatTransitionActive))) &&
                 (_prawnBay == null || !_prawnBay.IsPersonnelTransitActive) && (_ladderSys == null || !_ladderSys.IsTransitAnimating))
             {
@@ -568,7 +574,7 @@ namespace AlfaSubMod.Core
                     {
                         player.SetCurrentSub(null, true);
                     }
-                    player.UpdateMotorMode();
+                    if (player.GetVehicle() == null) player.UpdateMotorMode();
                 }
                 // Switching motors can replace or re-enable the effective player collider.
                 // Apply the hull/floor pairs only after the destination motor is active.
@@ -776,7 +782,7 @@ namespace AlfaSubMod.Core
         public void EnterSubmarine(Player player = null, Vector3? localSpawnPos = null)
         {
             player = player ?? Player.main;
-            if (player == null) return;
+            if (player == null || player.GetVehicle() != null) return;
 
             Vector3 targetLocal = localSpawnPos ?? UpperHallSpawnLocal;
             Vector3 worldPos = transform.TransformPoint(targetLocal);
@@ -818,7 +824,7 @@ namespace AlfaSubMod.Core
         public void ExitSubmarine(Player player = null, Vector3? worldExitPos = null)
         {
             player = player ?? Player.main;
-            if (player == null) return;
+            if (player == null || player.GetVehicle() != null) return;
 
             if (_sub != null && _sub.IsPiloting && _sub.ARDomeController != null)
             {
@@ -828,6 +834,8 @@ namespace AlfaSubMod.Core
             Vector3 targetWorld = worldExitPos ?? transform.TransformPoint(ForwardAirlockExitLocal);
             SetPlayerInsideState(player, false);
             player.SetPosition(targetWorld);
+            // Re-evaluate water at the exit, after leaving the dry compartment.
+            player.UpdateMotorMode();
         }
 
         /// <summary>

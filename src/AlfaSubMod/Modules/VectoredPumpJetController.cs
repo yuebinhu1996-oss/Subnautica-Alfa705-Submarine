@@ -310,9 +310,13 @@ namespace AlfaSubMod.Modules
             _cavitationFX[index] = ps;
         }
 
-        private void OnDestroy()
+        private void OnDisable()
         {
             AlfaSoundscapeHarvester.ReleaseSubmarinePropulsionAudio(transform);
+        }
+
+        private void OnDestroy()
+        {
             if (_sharedCavitationMat != null)
             {
                 Destroy(_sharedCavitationMat);

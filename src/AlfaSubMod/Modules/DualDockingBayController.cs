@@ -63,6 +63,7 @@ namespace AlfaSubMod.Modules
         private PrawnSphericalBayController _prawnBay;
 
         private Transform _seamothApproachPoint;
+        private BoxCollider _releaseTarget;
         private SeaMoth _capturingSeamoth;
         private SeaMoth _lastUndockedSeamoth;
         private Vector3 _captureStartLocalPos;
@@ -117,6 +118,25 @@ namespace AlfaSubMod.Modules
             appGo.transform.localPosition = VentralApproachLocal;
             appGo.transform.localRotation = Quaternion.identity;
             _seamothApproachPoint = appGo.transform;
+
+            // The docked vehicle's own rigidbody disables all collision queries,
+            // including the swimmer's hand ray. The cradle owns this target instead.
+            var release = new GameObject("Interact_DockedSeamoth");
+            release.transform.SetParent(seamothDockPoint, false);
+            _releaseTarget = release.AddComponent<BoxCollider>();
+            _releaseTarget.size = new Vector3(2.8f, 2.0f, 4.4f);
+            // Vanilla Targeting.Filter accepts trigger hits on LayerID.Useable.
+            _releaseTarget.isTrigger = true;
+            _releaseTarget.enabled = false;
+            release.layer = LayerID.Useable;
+            var hand = release.AddComponent<AlfaBridgeButtonTarget>();
+            hand.isValidHandTarget = true;
+            hand.DynamicLabelProvider = () => AlfaLoc.Pick("Undock and pilot Seamoth", "解锁并驾驶海蛾号", "Отстыковать и пилотировать «Мотылёк»");
+            hand.OnActivated = () =>
+            {
+                if (Player.main && !Player.main.GetVehicle() && State == SeamothBayState.DockedShielded)
+                    UndockSeamoth(true);
+            };
 
             if (seamothTriggerZone == null)
             {
@@ -224,7 +244,7 @@ namespace AlfaSubMod.Modules
                 _undockCooldownTimer -= dt;
             }
 
-            if (State == SeamothBayState.IdleEmpty && DockedSeamoth == null && _capturingSeamoth == null && _undockCooldownTimer <= 0f)
+            if (State == SeamothBayState.IdleEmpty && DockedSeamoth == null && _capturingSeamoth == null)
             {
                 _approachScanTimer += dt;
                 if (_approachScanTimer >= 0.12f)
@@ -237,7 +257,7 @@ namespace AlfaSubMod.Modules
             {
                 UpdateMagneticCaptureTransition(dt);
             }
-            else if (State == SeamothBayState.DockedShielded && DockedSeamoth != null)
+            else if (State == SeamothBayState.DockedShielded)
             {
                 MaintainDockedSeamoth(dt);
             }
@@ -276,13 +296,18 @@ namespace AlfaSubMod.Modules
             SeaMoth pilotedMoth = player.GetVehicle() as SeaMoth;
             if (pilotedMoth == null) return;
             if (pilotedMoth == DockedSeamoth || pilotedMoth == _capturingSeamoth) return;
-            if (pilotedMoth == _lastUndockedSeamoth && _undockCooldownTimer > 0f) return;
 
             Vector3 approachWorld = _seamothApproachPoint != null
                 ? _seamothApproachPoint.position
                 : transform.TransformPoint(VentralApproachLocal);
 
-            if (Vector3.Distance(pilotedMoth.transform.position, approachWorld) <= SeamothCaptureRadius)
+            float distance = Vector3.Distance(pilotedMoth.transform.position, approachWorld);
+            if (pilotedMoth == _lastUndockedSeamoth)
+            {
+                if (distance <= SeamothCaptureRadius + 1f) return;
+                _lastUndockedSeamoth = null;
+            }
+            if (distance <= SeamothCaptureRadius && _undockCooldownTimer <= 0f)
             {
                 DockSeamoth(pilotedMoth);
             }
@@ -298,20 +323,13 @@ namespace AlfaSubMod.Modules
             if (!_initialized) Initialize();
             if (seamoth == null || DockedSeamoth != null || _capturingSeamoth != null) return false;
 
-            _undockCooldownTimer = 0f;
-            _capturingSeamoth = seamoth;
-
             // 1. If Player is piloting this SeaMoth, cleanly end pilot mode & enter dry submarine corridor on the SAME frame!
             Player player = Player.main;
             if (player != null && player.GetVehicle() == seamoth)
             {
-                try
-                {
-                    seamoth.OnPilotModeEnd();
-                    player.ToNormalMode(false);
-                    player.transform.SetParent(null, true);
-                }
-                catch { }
+                // Vehicle.FixedUpdate dispatches OnPilotModeEnd once on the seat
+                // transition. A second dispatch also exits physics sync twice.
+                if (!player.ToNormalMode(false) || player.GetVehicle() == seamoth) return false;
 
                 if (_interiorController == null) _interiorController = GetComponent<AlfaInteriorController>();
                 if (_interiorController != null)
@@ -333,6 +351,8 @@ namespace AlfaSubMod.Modules
                 }
             }
 
+            _undockCooldownTimer = 0f;
+            _capturingSeamoth = seamoth;
             // 2. Ignore collisions with submarine hull & set Rigidbody ContinuousSpeculative + isKinematic safely
             SetVehicleSubmarineCollisionIgnored(seamoth, true);
             MakeVehicleRigidbodyKinematicSafe(seamoth.GetComponent<Rigidbody>());
@@ -385,6 +405,7 @@ namespace AlfaSubMod.Modules
                 State = SeamothBayState.DockedShielded;
                 SeamothDockedCountTotal++;
                 LockSeamothToCradlePose(DockedSeamoth);
+                _releaseTarget.enabled = true;
 
                 AlfaSoundscapeHarvester.PlayBulkheadDoorSound(seamothDockPoint != null ? seamothDockPoint.position : transform.position);
                 AlfaSoundscapeHarvester.PostCustomSubtitle("Alfa_Sub_SeamothDocked", 2.0f);
@@ -395,6 +416,7 @@ namespace AlfaSubMod.Modules
         {
             if (DockedSeamoth == null)
             {
+                _releaseTarget.enabled = false;
                 _disabledCrushComponents.Clear();
                 State = SeamothBayState.IdleEmpty;
                 return;
@@ -403,7 +425,7 @@ namespace AlfaSubMod.Modules
             // If an exterior swimmer boards the docked Seamoth directly, release cleanly from the ventral cradle
             if (Player.main != null && Player.main.GetVehicle() == DockedSeamoth)
             {
-                UndockSeamoth(boardPlayer: true);
+                UndockSeamoth(boardPlayer: false);
                 return;
             }
 
@@ -461,6 +483,7 @@ namespace AlfaSubMod.Modules
 
             Vehicle released = DockedSeamoth;
             SeaMoth releasedMoth = released as SeaMoth;
+            _releaseTarget.enabled = false;
             DockedSeamoth = null;
             _capturingSeamoth = null;
             _lastUndockedSeamoth = releasedMoth;
@@ -531,10 +554,10 @@ namespace AlfaSubMod.Modules
 
         private Vector3 ComputeSeabedSafeDropWorldPosition(Vehicle releasingVehicle)
         {
-            Vector3 defaultDropWorld = transform.TransformPoint(new Vector3(0f, -4.85f, -6.50f));
             Vector3 originWorld = seamothDockPoint != null
                 ? seamothDockPoint.position
                 : transform.TransformPoint(VentralCradleLockedLocal);
+            Vector3 defaultDropWorld = originWorld + Vector3.down * UndockClearanceMeters;
 
             int hitCount = Physics.RaycastNonAlloc(originWorld, Vector3.down, _seabedCheckHits, 9.0f, ~0, QueryTriggerInteraction.Ignore);
             float highestSeabedY = float.NegativeInfinity;
@@ -661,11 +684,6 @@ namespace AlfaSubMod.Modules
             }
             _disabledCrushComponents.Clear();
 
-            if (vehicle != null && vehicle.crushDamage != null && !vehicle.crushDamage.enabled)
-            {
-                vehicle.crushDamage.enabled = true;
-                try { vehicle.crushDamage.UpdateDepthClassification(); } catch { }
-            }
         }
 
         private bool HasCherenkovCogenInstalled()
@@ -745,9 +763,19 @@ namespace AlfaSubMod.Modules
 
         private void OnDestroy()
         {
-            if (DockedSeamoth != null)
+            Vehicle attached = DockedSeamoth != null ? DockedSeamoth : _capturingSeamoth;
+            if (attached != null)
             {
-                RestoreCrushDamageAfterUndock(DockedSeamoth);
+                SetVehicleDockedFlagSafe(attached, false);
+                RestoreCrushDamageAfterUndock(attached);
+                SetVehicleSubmarineCollisionIgnored(attached, false);
+                var body = attached.GetComponent<Rigidbody>();
+                if (body)
+                {
+                    body.detectCollisions = true;
+                    body.isKinematic = false;
+                    body.collisionDetectionMode = CollisionDetectionMode.Continuous;
+                }
             }
             if (_cradleTitaniumMat != null) Destroy(_cradleTitaniumMat);
             if (_cradleDarkMat != null) Destroy(_cradleDarkMat);

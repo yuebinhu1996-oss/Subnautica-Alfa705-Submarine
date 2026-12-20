@@ -2489,7 +2489,7 @@ namespace AlfaSubMod.Modules
 
         internal void SetProjectorView(Vector3 viewPosition, bool focused)
         {
-            float radius = _projectorObserved ? 20f : 16f;
+            float radius = _projectorObserved ? 6f : 4f;
             _projectorObserved = focused && HasSubPower && _centerAnchor &&
                 !IsPlayerPilotingOrInExtCam() &&
                 (viewPosition - _centerAnchor.position).sqrMagnitude <= radius * radius;

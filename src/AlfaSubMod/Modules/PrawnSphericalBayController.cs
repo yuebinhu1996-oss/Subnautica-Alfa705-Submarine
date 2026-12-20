@@ -135,6 +135,7 @@ namespace AlfaSubMod.Modules
         private UpgradeConsoleSystem _upgradeConsole;
         private Exosuit _capturingExosuit;
         private Exosuit _lastUndockedExosuit;
+        private bool _releasedSuitMustLeaveApproach;
         private Quaternion _savedLeftArmRot = Quaternion.identity;
         private Quaternion _savedRightArmRot = Quaternion.identity;
         private bool _hasSavedArmRots;
@@ -143,7 +144,6 @@ namespace AlfaSubMod.Modules
         private float _approachScanTimer;
         private float _undockCooldownTimer;
         private float _showcasePoseHoldTimer;
-        private bool _dropPlayerInside;
         private bool _initialized;
         private bool _officialArmsRequested;
         private BaseUpgradeConsoleGeometry _nativeVehicleConsole;
@@ -2764,14 +2764,18 @@ namespace AlfaSubMod.Modules
                 : transform.TransformPoint(NuclearPowerGridSystem.ShipToUnityLocal(53.0f, -4.6f, 0f));
 
             Collider[] hits = Physics.OverlapSphere(probePos, ApproachDetectRadius);
+            if (_releasedSuitMustLeaveApproach)
+                _releasedSuitMustLeaveApproach = _lastUndockedExosuit != null &&
+                    Array.Exists(hits, hit => hit && hit.GetComponentInParent<Exosuit>() == _lastUndockedExosuit);
             for (int i = 0; i < hits.Length; i++)
             {
                 var c = hits[i];
                 if (c == null) continue;
                 var exo = c.GetComponentInParent<Exosuit>();
                 if (exo == null || exo == DockedPrawn) continue;
-                if (exo == _lastUndockedExosuit && _undockCooldownTimer > 0f) continue;
+                if (exo == _lastUndockedExosuit && _releasedSuitMustLeaveApproach) continue;
 
+                if (exo.docked || !exo.useRigidbody || exo.useRigidbody.isKinematic) continue;
                 DockExosuit(exo);
                 return;
             }
@@ -2827,7 +2831,7 @@ namespace AlfaSubMod.Modules
         /// <summary>
         /// Initiates the full 3-door double-hull pressure lock + 4-arm latching docking sequence for an Exosuit.
         /// Keeps any seated pilot inside the Exosuit while the 4 arms haul it up into the sphere and latch it,
-        /// so the pilot can press [E] once docked to step cleanly onto the Prawn Bay catwalk!
+        /// then transfers the pilot to the dry catwalk after sealing the hatch.
         /// </summary>
         public bool DockExosuit(Exosuit exosuit)
         {
@@ -2869,10 +2873,12 @@ namespace AlfaSubMod.Modules
                 return true;
             }
 
-            _dropPlayerInside = putPlayerInside || (Player.main != null && Player.main.GetVehicle() == DockedPrawn);
-            if (_dropPlayerInside && Player.main != null && Player.main.GetVehicle() != DockedPrawn)
+            bool boardForLaunch = putPlayerInside && Player.main != null;
+            if (boardForLaunch && Player.main.GetVehicle() != DockedPrawn)
             {
+                if (Player.main.GetVehicle() != null) return false;
                 BoardPlayerIntoDockedExosuit(DockedPrawn);
+                if (Player.main.GetVehicle() != DockedPrawn) return false;
             }
             _showcasePoseHoldTimer = 0f;
             State = (ReactorVaultGateOpen01 > 0.05f || ReactorAirlockFwdGateOpen01 > 0.05f)
@@ -2903,9 +2909,14 @@ namespace AlfaSubMod.Modules
             try
             {
                 SetExosuitDockedFlagSafe(exo, false);
-                exo.EnterVehicle(Player.main, true, false);
-                SetExosuitDockedFlagSafe(exo, true);
-                MakeRigidbodyKinematicSafe(exo.GetComponent<Rigidbody>());
+                try
+                {
+                    exo.EnterVehicle(Player.main, true, false);
+                }
+                finally
+                {
+                    SetExosuitDockedFlagSafe(exo, true);
+                }
                 _wasPlayerInBayPrawn = (Player.main.GetVehicle() == exo);
             }
             catch (Exception ex)
@@ -2960,11 +2971,12 @@ namespace AlfaSubMod.Modules
                         return;
                     }
 
-                    // 2. Press Thrust / Jump / Move while seated inside DockedPrawn -> trigger live ocean drop!
-                    Vector3 moveDir = GameInput.GetMoveDirection();
-                    if (moveDir.sqrMagnitude > 0.12f ||
-                        Input.GetKeyDown(KeyCode.Space) ||
-                        GameInput.GetButtonDown(GameInput.Button.MoveUp))
+                    // A pilot can already be holding thrust when the seat animation ends.
+                    Vector3 move = GameInput.GetMoveDirection();
+                    if (move.y > 0.3f || move.z > 0.3f ||
+                        GameInput.GetButtonHeld(GameInput.Button.MoveUp) ||
+                        GameInput.GetButtonHeld(GameInput.Button.MoveForward) ||
+                        Input.GetKey(KeyCode.Space) || Input.GetKey(KeyCode.W))
                     {
                         UndockPrawn(putPlayerInside: true);
                         return;
@@ -2983,19 +2995,19 @@ namespace AlfaSubMod.Modules
         public void ExitDockedPrawnToSafeCatwalk()
         {
             Player player = Player.main;
-            if (player == null || DockedPrawn == null) return;
+            if (player == null || DockedPrawn == null || player.GetVehicle() != DockedPrawn) return;
 
             Exosuit exo = DockedPrawn;
             try
             {
                 SetExosuitDockedFlagSafe(exo, false);
-                exo.OnPilotModeEnd();
                 player.ToNormalMode(false);
-                SetExosuitDockedFlagSafe(exo, true);
-                MakeRigidbodyKinematicSafe(exo.GetComponent<Rigidbody>());
             }
-            catch { }
-
+            finally
+            {
+                SetExosuitDockedFlagSafe(exo, true);
+            }
+            if (player.GetVehicle() != null) return;
             _wasPlayerInBayPrawn = false;
             PlacePlayerSafelyOnPrawnCatwalk(player);
         }
@@ -3098,6 +3110,19 @@ namespace AlfaSubMod.Modules
             GameObject go = Instantiate(prefab, spawnPos, transform.rotation);
             go.SetActive(true);
             var exo = go.GetComponent<Exosuit>();
+            // Only provision the new test suit. Saved and player-built suits own their batteries.
+            if (exo && exo.energyInterface && exo.energyInterface.sources != null)
+            {
+                foreach (var source in exo.energyInterface.sources)
+                {
+                    if (!source) continue;
+                    if (source.GetBattery() == null)
+                        yield return source.SpawnDefaultBatteryAsync();
+                    // Creative mode ignores ModifyCharge. Initialize only these newly spawned cells.
+                    var cell = source.GetBattery();
+                    if (cell != null) cell.charge = cell.capacity;
+                }
+            }
             onSpawned?.Invoke(exo);
         }
 
@@ -3186,18 +3211,6 @@ namespace AlfaSubMod.Modules
                         SyncDockedPrawnWorldPose();
                         ApplyDockedArmTuck(DockedPrawn, true);
                         CalibrateAndEnforceDockedPrawnClearance();
-                        // [SCEN-18] If player rode inside the Exosuit into the sphere, pre-sync dry sub state immediately!
-                        if (Player.main != null && Player.main.GetVehicle() == DockedPrawn)
-                        {
-                            DockedPrawn.precursorOutOfWater = true;
-                            Player.main.SetPrecursorOutOfWater(true);
-                            AlfaInteriorController.ApplyCameraDryState(true);
-                            if (_sub == null) _sub = GetComponent<AlfaSubController>();
-                            if (_sub != null && _sub.NativeSubRoot != null)
-                            {
-                                Player.main.SetCurrentSub(_sub.NativeSubRoot, true);
-                            }
-                        }
                         State = BaySequenceState.LatchingFourArms;
                         _sequenceTimer = 0f;
                     }
@@ -3238,6 +3251,8 @@ namespace AlfaSubMod.Modules
                     DockedCountTotal++;
                     SyncVanillaBayConsoleStatusText();
                     AlfaSoundscapeHarvester.PostCustomSubtitle("Alfa_Sub_PrawnDocked", 2.0f);
+                    // Transfer only on arrival. Boarding an already docked suit must stay possible.
+                    ExitDockedPrawnToSafeCatwalk();
                     OnPrawnDocked?.Invoke(DockedPrawn);
                     break;
 
@@ -3450,7 +3465,6 @@ namespace AlfaSubMod.Modules
 
             _capturingExosuit = null;
             _undockCooldownTimer = 0f;
-            _dropPlayerInside = false;
             _dockedLocalOffsetY = 0f;
             _dockedShoulderClampSlide = 0f;
             DockedPrawn = exosuit;
@@ -3521,6 +3535,7 @@ namespace AlfaSubMod.Modules
 
             DockedPrawn = null;
             _lastUndockedExosuit = released;
+            _releasedSuitMustLeaveApproach = true;
             _undockCooldownTimer = 5.0f;
             _dockedLocalOffsetY = 0f;
             _dockedShoulderClampSlide = 0f;
@@ -3531,6 +3546,10 @@ namespace AlfaSubMod.Modules
             SetExosuitDockedFlagSafe(released, false);
             released.transform.position = ComputeSeabedSafeDropWorldPosition();
             released.transform.rotation = prawnDockCenter != null ? prawnDockCenter.rotation : transform.rotation;
+            // Older versions wrote the alien-base dry flag while animating a docked suit.
+            // Clear that legacy state at an underwater launch before native jet physics resumes.
+            if (released.worldForces != null && released.transform.position.y < released.worldForces.waterDepth)
+                released.precursorOutOfWater = false;
 
             SetExosuitSubmarineCollisionIgnored(released, true);
             StartCoroutine(RestoreExosuitCollisionsAfterDelay(released, UndockColliderIgnoreSeconds));
@@ -3541,23 +3560,22 @@ namespace AlfaSubMod.Modules
                 rb.detectCollisions = true;
                 rb.isKinematic = false;
                 rb.collisionDetectionMode = CollisionDetectionMode.Continuous;
-                rb.velocity = -transform.up * 4.5f;
+                // Let gravity settle the suit. A forced drop can drive its feet through shallow terrain.
+                rb.velocity = Vector3.zero;
+                rb.angularVelocity = Vector3.zero;
             }
 
-            if ((_dropPlayerInside || playerAlreadyInside) && Player.main != null)
+            if (playerAlreadyInside)
             {
                 try
                 {
                     Player.main.SetPrecursorOutOfWater(false);
                     AlfaInteriorController.ApplyCameraDryState(false);
-                    if (Player.main.GetCurrentSub() != null)
+                    if (_sub != null && Player.main.GetCurrentSub() == _sub.NativeSubRoot)
                     {
                         Player.main.SetCurrentSub(null, true);
                     }
-                    if (!playerAlreadyInside)
-                    {
-                        released.EnterVehicle(Player.main, true, false);
-                    }
+
                 }
                 catch { }
             }
@@ -4261,24 +4279,10 @@ namespace AlfaSubMod.Modules
             {
                 if (docked)
                 {
-                    // NEXT-30: Keep Exosuit grounded & dry-flagged while docked so Exosuit.Update() and
-                    // Exosuit.UpdateAnimations() NEVER flip onGround=false into the dangling straight-leg jump loop!
-                    exo.onGround = true;
-                    exo.timeOnGround = Time.time;
-                    exo.precursorOutOfWater = true;
-
                     var smrs = exo.GetComponentsInChildren<SkinnedMeshRenderer>(true);
                     for (int i = 0; i < smrs.Length; i++)
                     {
                         if (smrs[i] != null) smrs[i].updateWhenOffscreen = true;
-                    }
-                }
-                else
-                {
-                    exo.onGround = false;
-                    if (Player.main == null || Player.main.GetVehicle() != exo || Player.main.GetCurrentSub() == null)
-                    {
-                        exo.precursorOutOfWater = false;
                     }
                 }
 
@@ -4875,7 +4879,7 @@ namespace AlfaSubMod.Modules
                     {
                         Player.main.SetPrecursorOutOfWater(false);
                         AlfaInteriorController.ApplyCameraDryState(false);
-                        if (Player.main.GetCurrentSub() != null) Player.main.SetCurrentSub(null, true);
+                        if (_sub != null && Player.main.GetCurrentSub() == _sub.NativeSubRoot) Player.main.SetCurrentSub(null, true);
                         Player.main.SetPosition(finalExitWorld);
                         Player.main.SetMotorMode(Player.MotorMode.Dive);
                     }

@@ -321,8 +321,7 @@ namespace AlfaSubMod.Core
                 }
                 catch
                 {
-                    rig.HasFmodRpmInstance = false;
-                    rig.FmodRpmPlaying = false;
+                    ReleaseFmodRpmInstance(rig);
                 }
             }
 
@@ -381,7 +380,17 @@ namespace AlfaSubMod.Core
             int id = subTransform.GetInstanceID();
             if (!_propulsionRigs.TryGetValue(id, out SubmarinePropulsionRig rig) || rig == null) return;
             _propulsionRigs.Remove(id);
+            ReleaseFmodRpmInstance(rig);
 
+            if (rig.AudioAnchorGo != null)
+            {
+                UnityEngine.Object.Destroy(rig.AudioAnchorGo);
+                rig.AudioAnchorGo = null;
+            }
+        }
+
+        private static void ReleaseFmodRpmInstance(SubmarinePropulsionRig rig)
+        {
             try
             {
                 if (rig.HasFmodRpmInstance && rig.FmodRpmInstance.isValid())
@@ -393,12 +402,7 @@ namespace AlfaSubMod.Core
             catch { }
             rig.HasFmodRpmInstance = false;
             rig.FmodRpmPlaying = false;
-
-            if (rig.AudioAnchorGo != null)
-            {
-                UnityEngine.Object.Destroy(rig.AudioAnchorGo);
-                rig.AudioAnchorGo = null;
-            }
+            rig.FmodRpmInstance = default;
         }
 
         private static SubmarinePropulsionRig CreatePropulsionRig(Transform subTransform)
